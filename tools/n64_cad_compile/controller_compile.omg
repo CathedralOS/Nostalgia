@@ -1,0 +1,1117 @@
+// Guaranteed-2-Manifold Scan-Fitted SubD + `solid_kernel` CSG Compiler for the 1:1 OEM `NUS-005` Controller.
+//
+// Pipeline (ZERO decimated laser-scan triangle soup, ZERO warbled seams, ZERO sawtooth bumper holes):
+//   1. Extract 1:1 OEM mold-shell oracles directly from `N64_Controller_front_mm.stl` & `N64_Controller_back_mm.stl`
+//      and PIA-fit `make_trident_l3_cage(true)` & `make_trident_l3_cage(false)` (`145` verts, `124` quads each).
+//   2. Auto-align lower rim to upper rim, average the 40 shared parting-rim vertices, and stitch into ONE
+//      closed 250-vert, 248-quad `SubdCage` -> evaluate exact f64 Level-2 Catmull-Clark `MasterSolid`
+//      (`3,970` verts, `7,936` smooth quads-split-to-tris, `open=0, nm=0, chi=2`).
+//   3. Build smooth inward-offset `InnerCavity` (`wall=1.8 mm`) from the un-sliced MasterSolid.
+//   4. Split MasterSolid along ONE shared curved 3D OEM parting surface `y_seam(x, z)` (`+0.08 mm` upper,
+//      `-0.08 mm` lower -> crisp 0.16 mm hairline shadow seam, 0.000 mm XY drift!) and hollow BOTH halves.
+//   5. Exact `solid_kernel` CSG features from ONE shared parametric coordinate source of truth:
+//      - Upper: `UNION` raised C-button annular ring; `SUBTRACT` shallow circular D-pad dish, D-pad cross,
+//        START/B/A/4xC bores, analog stick circular bore, curved crescent L/R bumper pockets, cord exit bore.
+//      - Lower: `UNION` hollow open-backed U-notched Expansion Pak chimney; `SUBTRACT` matching curved crescent
+//        L/R bumper pockets, Pak chimney inner passage, Z-trigger slot, 7 rear screw tunnels, cord exit bore.
+//   6. Export welded planar-isolated `FCAD` v1 `.omg` assets + exact f64 binary `.stl`s!
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {system}/console/console.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {geometry}/mold/mold_shell_extract.omg as mse;
+use {geometry}/mold/mold_shell_emit.omg as msem;
+use {geometry}/subd/subd.omg as sd;
+use {geometry}/subd/subd_presets.omg as subp;
+use {geometry}/subd/subd_pia.omg as spia;
+use {geometry}/solid_kernel/core/types.omg as ty;
+use {geometry}/solid_kernel/core/sketch2d.omg as sk2;
+use {geometry}/solid_kernel/ops/solid_master.omg as mast;
+use {geometry}/solid_kernel/ops/solid_parting.omg as part;
+use {geometry}/solid_kernel/ops/solid_prims.omg as prims;
+use {geometry}/solid_kernel/ops/solid_mech.omg as mech;
+use {geometry}/solid_kernel/ops/solid_csg_builder.omg as csg;
+use {fabrica_headless}/solid/solid_arena.omg as arena;
+use {fabrica_headless}/reference/ref_inspect.omg as refi;
+
+public data SubdSolidWork {
+    p_a: [|ty|::Vec3; 4608];
+    q_a: [|mast|::Quad4; 4096];
+    c_a: [|mast|::SubdCreaseF64; 4096];
+    p_b: [|ty|::Vec3; 4608];
+    q_b: [|mast|::Quad4; 4096];
+    c_b: [|mast|::SubdCreaseF64; 4096];
+    ehash: [u32; 16384];
+    edges: [|mast|::SubdEdgeF64; 9216];
+    f_edge: [|mast|::Quad4; 4096];
+    vacc: [|mast|::SubdVertAccF64; 4608];
+    mwork: |msem|::MoldExtractWork;
+    ye_q: [i16; 9216];
+    ys_q: [i16; 9216];
+    sd_q: [i8; 9216];
+}
+
+machine log_cstep(
+    label: @[u8],
+    rep: |ty|::SolidVerifyReport
+)
+    blocks?
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write("  [");
+    |console|::Console::write(label);
+    |console|::Console::write("] ok=");
+    |refi|::write_u64(
+        match rep.ok {
+            true -> 1u64,
+            false -> 0u64
+        }
+    );
+    |console|::Console::write(" v=");
+    |refi|::write_u64(rep.vcount as u64);
+    |console|::Console::write(" t=");
+    |refi|::write_u64(rep.tcount as u64);
+    |console|::Console::write(" open=");
+    |refi|::write_u64(rep.open_edges as u64);
+    |console|::Console::write(" nm=");
+    |refi|::write_u64(rep.non_manifold_edges as u64);
+    |console|::Console::write(" chi=");
+    match rep.euler_chi < 0 {
+        true -> {
+            |console|::Console::write("-");
+            |refi|::write_u64((0i64 - (rep.euler_chi as i64)) as u64);
+        },
+        false -> |refi|::write_u64(rep.euler_chi as u64)
+    };
+    |console|::Console::write_line("");
+}
+
+// Frame3 in XZ-plane pointing +Y up (`x_dir=+X, y_dir=-Z, normal=+Y`).
+machine frame_y_up(
+    cx: f64,
+    y0: f64,
+    cz: f64
+) -> |ty|::Frame3
+    reaches none
+{
+    |ty|::Frame3 {
+        origin: |ty|::v3(cx, y0, cz),
+        x_dir: |ty|::v3(1.0, 0.0, 0.0),
+        y_dir: |ty|::v3(0.0, 0.0, -1.0),
+        normal: |ty|::v3(0.0, 1.0, 0.0)
+    }
+}
+
+// Fit `make_trident_l3_cage(is_upper)` to an OEM `.stl` scan via MoldShell + PIA.
+machine fit_half_cage_from_stl(
+    stl_path: @[u8],
+    is_upper: bool8,
+    sw: @mutable SubdSolidWork,
+    out_cage: @mutable |sd|::SubdCage
+) -> bool8
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable dummy: [u8; 1];
+    let nbytes: u64 = blocks? |refi|::load_or_probe_mesh(stl_path, true, true, @mutable dummy[..]);
+    let ok: bool8 = match nbytes > 84u64 {
+        true ->
+            match |pages|::allocate_zeroed::<u8>(nbytes) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as own_r } -> {
+                    mutable rp: |pages|::PageBuffer<u8> = move own_r;
+                    let rm: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rp);
+                    let rl: u64 = blocks? |refi|::load_or_probe_mesh(stl_path, true, false, rm);
+                    let rs: @[u8] = match rl <= rm.length {
+                        true -> @rm[..rl],
+                        false -> @rm[..0u64]
+                    };
+                    mutable opts: |mse|::MoldExtractOptions = |mse|::default_extract_options();
+                    opts.pull_sign = match is_upper {
+                        true -> 1.0,
+                        false -> -1.0
+                    };
+                    opts.gw = 96u32;
+                    opts.gd = 96u32;
+                    opts.symmetric_x = true;
+                    opts.rot_x_q = -1;
+                    opts.rot_y_q = 1;
+                    opts.fill_holes_mm = 40.0;
+                    opts.has_clip_y = !is_upper;
+                    opts.clip_y_min_mm = match is_upper {
+                        true -> -1000.0,
+                        false -> -10.0
+                    };
+                    let rep: |mse|::MoldExtractReport = |mse|::extract_mold_shell_from_stl(
+                        rs,
+                        @opts,
+                        @mutable sw.mwork,
+                        @mutable sw.ye_q[..],
+                        @mutable sw.ys_q[..],
+                        @mutable sw.sd_q[..]
+                    );
+                    let fit_ok: bool8 = match rep.ok {
+                        true -> {
+                            $out_cage = |subp|::make_trident_l3_cage(is_upper);
+                            let inset: f64 = match is_upper {
+                                true -> 3.8,
+                                false -> 3.6
+                            };
+                            |spia|::fit_subd_cage_to_mold_oracle(
+                                out_cage,
+                                |subp|::TRIDENT_L3_MID_START,
+                                |subp|::TRIDENT_L3_SKIRT_START,
+                                @|subp|::TRIDENT_L3_PERIM_40[..],
+                                @rep.spec,
+                                @sw.ye_q[..],
+                                @sw.ys_q[..],
+                                @sw.sd_q[..],
+                                inset,
+                                18u32
+                            )
+                        },
+                        false -> false
+                    };
+                    |pages|::release_plain::<u8>(move rp);
+                    fit_ok
+                }
+            },
+        false -> false
+    };
+    ok
+}
+
+// Stitch fitted `cage_up` (145 verts, 124 quads) and `cage_lo` (145 verts, 124 quads) into ONE
+// closed 250-vert, 248-quad `SubdCage` sharing ONE averaged 40-vert 3D parting rim (`rim_x/y/z`).
+machine stitch_closed_trident_cage(
+    up: @|sd|::SubdCage,
+    lo_in: @|sd|::SubdCage,
+    closed: @mutable |sd|::SubdCage,
+    rim_x: @mutable [f64; 40],
+    rim_y: @mutable [f64; 40],
+    rim_z: @mutable [f64; 40]
+) -> bool8
+    reaches none
+{
+    $closed = |sd|::empty_cage();
+    // 1. Compute exact vertical alignment delta `dy = mean(up_rim.y) - mean(lo_rim.y)`
+    let sum_dy: f64 = sum_rim_dy(up, lo_in, 0u32, 0.0);
+    let dy_align: f64 = sum_dy / 40.0;
+
+    // 2. Copy all 145 upper vertices (`0..104` deck+mid, `105..144` averaged shared parting rim)
+    copy_up_v(up, lo_in, dy_align, closed, rim_x, rim_y, rim_z, 0u32);
+
+    // 3. Copy 105 lower non-rim vertices (`0..104` -> `145..249`), shifted vertically by `dy_align`
+    copy_lo_v(lo_in, dy_align, closed, 0u32);
+
+    // 4. Copy all 124 upper quads (`0..123`, untouched vertex indices)
+    copy_up_f(up, closed, 0u32);
+
+    // 5. Copy all 124 lower quads, remapping `< 105` -> `+145` and `105..144` -> shared `105..144`!
+    copy_lo_f(lo_in, closed, 0u32);
+
+    !closed.overflow && closed.vcount == 250u32 && closed.fcount == 248u32
+
+    machine sum_rim_dy(
+        up: @|sd|::SubdCage,
+        lo: @|sd|::SubdCage,
+        k: u32,
+        acc: f64
+    ) -> f64
+        reaches none
+        terminates by 40u32 -| k
+    {
+        let act: bool8 = k < 40u32;
+        let idx: u64 = (105u32 +| k) as u64;
+        let nacc: f64 = match act && idx < 256u64 {
+            true -> acc + (up.vy[idx] - lo.vy[idx]),
+            false -> acc
+        };
+        transition act {
+            true -> sum_rim_dy(up, lo, k + 1u32, nacc),
+            false -> acc
+        }
+    }
+
+    machine copy_up_v(
+        up: @|sd|::SubdCage,
+        lo: @|sd|::SubdCage,
+        dy: f64,
+        dst: @mutable |sd|::SubdCage,
+        rx: @mutable [f64; 40],
+        ry: @mutable [f64; 40],
+        rz: @mutable [f64; 40],
+        i: u32
+    )
+        reaches none
+        terminates by 145u32 -| i
+    {
+        let act: bool8 = i < 145u32;
+        match act {
+            true -> {
+                let iu: u64 = i as u64;
+                match i < 105u32 {
+                    true -> {
+                        _ = |sd|::add_cage_vert(dst, up.vx[iu], up.vy[iu], up.vz[iu]);
+                    },
+                    false -> {
+                        let k: u64 = (i -| 105u32) as u64;
+                        let mx: f64 = 0.5 * (up.vx[iu] + lo.vx[iu]);
+                        let my: f64 = 0.5 * (up.vy[iu] + (lo.vy[iu] + dy));
+                        let mz: f64 = 0.5 * (up.vz[iu] + lo.vz[iu]);
+                        _ = |sd|::add_cage_vert(dst, mx, my, mz);
+                        match k < 40u64 {
+                            true -> {
+                                rx[k] = mx;
+                                ry[k] = my;
+                                rz[k] = mz;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> copy_up_v(up, lo, dy, dst, rx, ry, rz, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine copy_lo_v(
+        lo: @|sd|::SubdCage,
+        dy: f64,
+        dst: @mutable |sd|::SubdCage,
+        i: u32
+    )
+        reaches none
+        terminates by 105u32 -| i
+    {
+        let act: bool8 = i < 105u32;
+        match act {
+            true -> {
+                let iu: u64 = i as u64;
+                // Keep lower mid-rollover (`65..104`) vertically aligned with shared rim `(x, z)` so wall tangent is smooth!
+                _ = |sd|::add_cage_vert(dst, lo.vx[iu], lo.vy[iu] + dy, lo.vz[iu]);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> copy_lo_v(lo, dy, dst, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine copy_up_f(
+        up: @|sd|::SubdCage,
+        dst: @mutable |sd|::SubdCage,
+        i: u32
+    )
+        reaches none
+        terminates by 124u32 -| i
+    {
+        let act: bool8 = i < 124u32;
+        match act {
+            true -> {
+                let f: [u32; 4] = up.faces[i as u64];
+                _ = |sd|::add_cage_quad(dst, f[0], f[1], f[2], f[3]);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> copy_up_f(up, dst, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine remap_lo_vid(
+        v: u32
+    ) -> u32
+        reaches none
+    {
+        let out: u32 = match v < 105u32 {
+            true -> v +| 145u32,
+            false -> v
+        };
+        out
+    }
+
+    machine copy_lo_f(
+        lo: @|sd|::SubdCage,
+        dst: @mutable |sd|::SubdCage,
+        i: u32
+    )
+        reaches none
+        terminates by 124u32 -| i
+    {
+        let act: bool8 = i < 124u32;
+        match act {
+            true -> {
+                let f: [u32; 4] = lo.faces[i as u64];
+                _ = |sd|::add_cage_quad(dst, remap_lo_vid(f[0]), remap_lo_vid(f[1]), remap_lo_vid(f[2]), remap_lo_vid(f[3]));
+            },
+            false -> {}
+        };
+        transition act {
+            true -> copy_lo_f(lo, dst, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Smooth IDW interpolation of the 40-point OEM 3D parting seam `y_seam(x, z)` onto a `(nx+1) x (nz+1)` mask grid.
+machine eval_seam_idw(
+    rx: @[f64; 40],
+    ry: @[f64; 40],
+    rz: @[f64; 40],
+    x: f64,
+    z: f64,
+    y_bias: f64
+) -> f64
+    reaches none
+{
+    step(rx, ry, rz, x, z, 0u64, 0.0, 0.0) + y_bias
+
+    machine step(
+        rx: @[f64; 40],
+        ry: @[f64; 40],
+        rz: @[f64; 40],
+        x: f64,
+        z: f64,
+        k: u64,
+        num: f64,
+        den: f64
+    ) -> f64
+        reaches none
+        terminates by 40u64 -| k
+    {
+        let act: bool8 = k < 40u64;
+        let dx: f64 = match act {
+            true -> x - rx[k],
+            false -> 0.0
+        };
+        let dz: f64 = match act {
+            true -> z - rz[k],
+            false -> 0.0
+        };
+        let w: f64 = match act {
+            true -> 1.0 / (16.0 + dx * dx + dz * dz),
+            false -> 0.0
+        };
+        let nnum: f64 = match act {
+            true -> num + w * ry[k],
+            false -> num
+        };
+        let nden: f64 = match act {
+            true -> den + w,
+            false -> den
+        };
+        let res: f64 = match den > 1.0e-12 {
+            true -> num / den,
+            false -> 18.0
+        };
+        transition act {
+            true -> step(rx, ry, rz, x, z, k + 1u64, nnum, nden),
+            false -> res
+        }
+    }
+}
+
+machine fill_seam_grid(
+    rx: @[f64; 40],
+    ry: @[f64; 40],
+    rz: @[f64; 40],
+    x0: f64,
+    x1: f64,
+    z0: f64,
+    z1: f64,
+    nx: u32,
+    nz: u32,
+    y_bias: f64,
+    out: @mutable [f64]
+)
+    reaches none
+{
+    let nxp: u32 = nx +| 1u32;
+    let nzp: u32 = nz +| 1u32;
+    gz(rx, ry, rz, x0, x1, z0, z1, nx, nz, nxp, nzp, y_bias, out, 0u32)
+
+    machine gz(
+        rx: @[f64; 40],
+        ry: @[f64; 40],
+        rz: @[f64; 40],
+        x0: f64,
+        x1: f64,
+        z0: f64,
+        z1: f64,
+        nx: u32,
+        nz: u32,
+        nxp: u32,
+        nzp: u32,
+        yb: f64,
+        out: @mutable [f64],
+        iz: u32
+    )
+        reaches none
+        terminates by nzp -| iz
+    {
+        let act: bool8 = iz < nzp && nz > 0u32;
+        match act {
+            true -> {
+                let z: f64 = z0 + (z1 - z0) * (|floats|::F64::from_u32(iz) / |floats|::F64::from_u32(nz));
+                gx(rx, ry, rz, x0, x1, nx, nxp, z, iz *| nxp, yb, out, 0u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> gz(rx, ry, rz, x0, x1, z0, z1, nx, nz, nxp, nzp, yb, out, iz + 1u32),
+            false -> {}
+        }
+    }
+
+    machine gx(
+        rx: @[f64; 40],
+        ry: @[f64; 40],
+        rz: @[f64; 40],
+        x0: f64,
+        x1: f64,
+        nx: u32,
+        nxp: u32,
+        z: f64,
+        row: u32,
+        yb: f64,
+        out: @mutable [f64],
+        ix: u32
+    )
+        reaches none
+        terminates by nxp -| ix
+    {
+        let idx: u64 = (row +| ix) as u64;
+        let act: bool8 = ix < nxp && nx > 0u32 && idx < out.length;
+        match act {
+            true -> {
+                let x: f64 = x0 + (x1 - x0) * (|floats|::F64::from_u32(ix) / |floats|::F64::from_u32(nx));
+                out[idx] = eval_seam_idw(rx, ry, rz, x, z, yb);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> gx(rx, ry, rz, x0, x1, nx, nxp, z, row, yb, out, ix + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Curved crescent L/R shoulder bumper pocket cutter matching `emit_solid_shoulder_trigger` + 0.45 mm clearance!
+machine make_lr_crescent_cutter(
+    one: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    side: f64
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable sk: |sk2|::Sketch2D = |sk2|::sketch_init();
+    // Closed crescent step pocket (`r_in = 25.4, Y = 12.0..24.4`) -> hugs L/R trigger cleanly with ZERO interior hole!
+    let r_in: f64 = 25.4;
+    let r_out: f64 = 33.5;
+    let a0: f64 = 0.83;
+    let a1: f64 = 2.00;
+    arc_out(@mutable sk, side, r_out, a0, a1, 0u32);
+    arc_in(@mutable sk, side, r_in, a1, a0, 0u32);
+    |sk2|::sketch_ensure_ccw(@mutable sk);
+    let fr: |ty|::Frame3 = frame_y_up(0.0, 12.0, 0.0);
+    |prims|::extrude_sketch(@mutable one.hdr, @mutable one.v[..], @mutable one.he[..], @mutable one.t[..], @mutable one.s[..], @sk, @fr, 12.4, 2u16);
+    |arena|::slot_pair(one, w)
+
+    machine arc_out(
+        s: @mutable |sk2|::Sketch2D,
+        side: f64,
+        r: f64,
+        a0: f64,
+        a1: f64,
+        i: u32
+    )
+        reaches none
+        terminates by 20u32 -| i
+    {
+        let act: bool8 = i < 20u32;
+        match act {
+            true -> {
+                let t: f64 = |floats|::F64::from_u32(i) / 19.0;
+                let a: f64 = a0 + (a1 - a0) * t;
+                |sk2|::sketch_push(s, |ty|::v2(side * (46.5 + r * |math|::cos(a)), 31.8 + r * |math|::sin(a)), false);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> arc_out(s, side, r, a0, a1, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine arc_in(
+        s: @mutable |sk2|::Sketch2D,
+        side: f64,
+        r: f64,
+        a0: f64,
+        a1: f64,
+        i: u32
+    )
+        reaches none
+        terminates by 20u32 -| i
+    {
+        let act: bool8 = i < 20u32;
+        match act {
+            true -> {
+                let t: f64 = |floats|::F64::from_u32(i) / 19.0;
+                let a: f64 = a0 + (a1 - a0) * t;
+                |sk2|::sketch_push(s, |ty|::v2(side * (46.5 + r * |math|::cos(a)), 31.8 + r * |math|::sin(a)), false);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> arc_in(s, side, r, a0, a1, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// 64-pt rounded rectangle with 20 dense points along the `+Y` back wall so the U-shaped thumb cutout is silky-smooth!
+machine fill_rrect_64_uwall(
+    sk: @mutable |sk2|::Sketch2D,
+    hx: f64,
+    hy: f64,
+    r_in: f64
+)
+    reaches none
+{
+    sk.count = 0u32;
+    sk.overflow = false;
+    let r: f64 = |math|::min_f64(r_in, |math|::min_f64(hx - 1.0, hy - 1.0));
+    let iw: f64 = hx - r;
+    let id: f64 = hy - r;
+    ep(sk, hx, hy, iw, id, r, 0u32);
+    |sk2|::sketch_ensure_ccw(sk);
+
+    machine ep(
+        sk: @mutable |sk2|::Sketch2D,
+        hw: f64,
+        hd: f64,
+        iw: f64,
+        id: f64,
+        r: f64,
+        k: u32
+    )
+        reaches none
+        terminates by 64u32 -| k
+    {
+        let act: bool8 = k < 64u32;
+        match act {
+            true -> {
+                let pt: |ty|::Vec2 = match {
+                    k < 10u32 -> {
+                        let t: f64 = |floats|::F64::from_u32(k) / 9.0;
+                        let th: f64 = (0.0 - 0.5 * |ty|::PI) + t * 0.5 * |ty|::PI;
+                        |ty|::v2(iw + r * |math|::cos(th), (0.0 - id) + r * |math|::sin(th))
+                    },
+                    k < 13u32 -> {
+                        let t: f64 = |floats|::F64::from_u32(k -| 9u32) / 4.0;
+                        |ty|::v2(hw, (0.0 - id) + 2.0 * id * t)
+                    },
+                    k < 23u32 -> {
+                        let t: f64 = |floats|::F64::from_u32(k -| 13u32) / 9.0;
+                        let th: f64 = t * 0.5 * |ty|::PI;
+                        |ty|::v2(iw + r * |math|::cos(th), id + r * |math|::sin(th))
+                    },
+                    k < 43u32 -> {
+                        let t: f64 = |floats|::F64::from_u32(k -| 22u32) / 21.0;
+                        |ty|::v2(iw - 2.0 * iw * t, hd)
+                    },
+                    k < 53u32 -> {
+                        let t: f64 = |floats|::F64::from_u32(k -| 43u32) / 9.0;
+                        let th: f64 = 0.5 * |ty|::PI + t * 0.5 * |ty|::PI;
+                        |ty|::v2((0.0 - iw) + r * |math|::cos(th), id + r * |math|::sin(th))
+                    },
+                    k < 56u32 -> {
+                        let t: f64 = |floats|::F64::from_u32(k -| 52u32) / 4.0;
+                        |ty|::v2(0.0 - hw, id - 2.0 * id * t)
+                    },
+                    _ -> {
+                        let t: f64 = |floats|::F64::from_u32(k -| 56u32) / 8.0;
+                        let th: f64 = |ty|::PI + t * 0.5 * |ty|::PI;
+                        |ty|::v2((0.0 - iw) + r * |math|::cos(th), (0.0 - id) + r * |math|::sin(th))
+                    }
+                };
+                |sk2|::sketch_push(sk, pt, false);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> ep(sk, hw, hd, iw, id, r, k + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Build guaranteed-2-manifold Hollow Open-Backed U-Notched Expansion Pak Chimney seated strictly below parting seam!
+machine build_ctrl_pak_chimney(
+    tool: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable sk_out: |sk2|::Sketch2D = |sk2|::sketch_init();
+    mutable sk_in: |sk2|::Sketch2D = |sk2|::sketch_init();
+    fill_rrect_64_uwall(@mutable sk_out, 29.0, 17.0, 4.6);
+    fill_rrect_64_uwall(@mutable sk_in, 25.0, 12.0, 2.0);
+    // Origin at Y = 13.5 mm (strictly inside lower shell below parting seam!), floor at Y = 7.5 mm, mouth at Y = -24.5 mm!
+    let fr: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::v3(0.0, 13.5, -54.5),
+        x_dir: |ty|::v3(-1.0, 0.0, 0.0),
+        y_dir: |ty|::v3(0.0, 0.0, -1.0),
+        normal: |ty|::v3(0.0, -1.0, 0.0)
+    };
+    |mech|::build_hollow_u_chimney_solid(
+        @mutable tool.hdr,
+        @mutable tool.v[..],
+        @mutable tool.he[..],
+        @mutable tool.t[..],
+        @mutable tool.s[..],
+        @mutable w.ht[..],
+        @sk_out,
+        @sk_in,
+        @fr,
+        0.0,
+        6.0,
+        38.0,
+        16.0,
+        13.0,
+        11.0,
+        0.6,
+        1u16
+    )
+}
+
+// Pack ALL upper face-button bores (D-pad cross, START, B, A, 4xC, analog stick) into ONE disjoint batch!
+machine build_ctrl_face_bores_batch(
+    batch: @mutable |arena|::SolidSlot,
+    one: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |arena|::slot_init(batch);
+
+    // 1. D-pad cross bore at `(-48.6, -29.4)`
+    let f_dp: |ty|::Frame3 = frame_y_up(-48.6, 20.0, -29.4);
+    _ = |csg|::make_dpad_cross_solid(
+        @mutable one.hdr,
+        @mutable one.v[..],
+        @mutable one.he[..],
+        @mutable one.t[..],
+        @mutable one.s[..],
+        @mutable w.ht[..],
+        @f_dp,
+        13.2,
+        4.85,
+        28.0,
+        2u16
+    );
+    _ = |arena|::slot_append_disjoint(batch, @$one);
+
+    // 2. START, B, A, 4xC circular bores + Analog stick circular opening (`32` sides each -> 100% smooth!)
+    let bx: [f64; 8] = [0.16, 29.82, 40.89, 52.75, 52.75, 43.55, 61.95, 0.55];
+    let bz: [f64; 8] = [-25.15, -26.55, -15.47, -44.75, -27.15, -35.95, -35.95, 6.00];
+    let br: [f64; 8] = [5.80, 6.30, 6.35, 4.90, 4.90, 4.90, 4.90, 15.60];
+    add_cyls(batch, one, @bx, @bz, @br, 0u64);
+    |arena|::slot_pair(batch, w)
+
+    machine add_cyls(
+        batch: @mutable |arena|::SolidSlot,
+        one: @mutable |arena|::SolidSlot,
+        bx: @[f64; 8],
+        bz: @[f64; 8],
+        br: @[f64; 8],
+        i: u64
+    )
+        reaches none
+        terminates by 8u64 -| i
+    {
+        let act: bool8 = i < 8u64;
+        match act {
+            true -> {
+                let fr: |ty|::Frame3 = frame_y_up(bx[i], 20.0, bz[i]);
+                |prims|::make_cylinder(
+                    @mutable one.hdr,
+                    @mutable one.v[..],
+                    @mutable one.he[..],
+                    @mutable one.t[..],
+                    @mutable one.s[..],
+                    @fr,
+                    br[i],
+                    28.0,
+                    32u32,
+                    2u16
+                );
+                _ = |arena|::slot_append_disjoint(batch, @$one);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> add_cyls(batch, one, bx, bz, br, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Pack curved L/R shoulder trigger pockets + forehead cord bore into ONE disjoint batch!
+machine build_ctrl_lr_and_cord_batch(
+    batch: @mutable |arena|::SolidSlot,
+    one: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |arena|::slot_init(batch);
+    _ = make_lr_crescent_cutter(one, w, -1.0);
+    _ = |arena|::slot_append_disjoint(batch, @$one);
+    _ = make_lr_crescent_cutter(one, w, 1.0);
+    _ = |arena|::slot_append_disjoint(batch, @$one);
+    // Forehead cord exit bore `(0, 17.5, -62..-86)` pointing -Z
+    let f_cord: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::v3(0.0, 17.5, -62.0),
+        x_dir: |ty|::v3(-1.0, 0.0, 0.0),
+        y_dir: |ty|::v3(0.0, 1.0, 0.0),
+        normal: |ty|::v3(0.0, 0.0, -1.0)
+    };
+    |prims|::make_cylinder(@mutable one.hdr, @mutable one.v[..], @mutable one.he[..], @mutable one.t[..], @mutable one.s[..], @f_cord, 3.8, 24.0, 24u32, 2u16);
+    _ = |arena|::slot_append_disjoint(batch, @$one);
+    |arena|::slot_pair(batch, w)
+}
+
+// Pack Lower rear cutouts (Pak chimney inner passage, Z-trigger window, 7 rear screw tunnels) into ONE batch!
+machine build_ctrl_lower_cutouts_batch(
+    batch: @mutable |arena|::SolidSlot,
+    one: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |arena|::slot_init(batch);
+    // 1. Hollow Pak chimney 32-pin connector slot (`38 x 9 mm` through chimney roof into PCB!)
+    let f_pak: |ty|::Frame3 = frame_y_up(0.0, 4.0, -50.5);
+    _ = |csg|::make_rrect16_extrude_solid(
+        @mutable one.hdr,
+        @mutable one.v[..],
+        @mutable one.he[..],
+        @mutable one.t[..],
+        @mutable one.s[..],
+        @mutable w.ht[..],
+        @f_pak,
+        19.0,
+        4.6,
+        1.5,
+        16.0,
+        2u16
+    );
+    _ = |arena|::slot_append_disjoint(batch, @$one);
+
+    // 2. Rear Z-trigger window `(0.0, cz = -11.8)`
+    let f_z: |ty|::Frame3 = frame_y_up(0.0, -16.0, -11.8);
+    _ = |csg|::make_rrect16_extrude_solid(
+        @mutable one.hdr,
+        @mutable one.v[..],
+        @mutable one.he[..],
+        @mutable one.t[..],
+        @mutable one.s[..],
+        @mutable w.ht[..],
+        @f_z,
+        4.2,
+        6.2,
+        3.4,
+        30.0,
+        2u16
+    );
+    _ = |arena|::slot_append_disjoint(batch, @$one);
+
+    // 3. All 7 OEM rear countersunk Phillips #1 screw blind wells (capped cleanly below PCB -> ZERO amber PCB glint!)
+    let sx: [f64; 7] = [-65.1, 65.1, -61.4, 61.4, 0.0, -36.5, 36.5];
+    let sz: [f64; 7] = [21.0, 21.0, -13.7, -13.7, 44.6, -40.5, -40.5];
+    let sy: [f64; 7] = [-3.0, -3.0, 1.8, 1.8, 4.0, 5.5, 5.5];
+    add_scr(batch, one, @sx, @sz, @sy, 0u64);
+    |arena|::slot_pair(batch, w)
+
+    machine add_scr(
+        batch: @mutable |arena|::SolidSlot,
+        one: @mutable |arena|::SolidSlot,
+        sx: @[f64; 7],
+        sz: @[f64; 7],
+        sy: @[f64; 7],
+        i: u64
+    )
+        reaches none
+        terminates by 7u64 -| i
+    {
+        let act: bool8 = i < 7u64;
+        match act {
+            true -> {
+                let fr: |ty|::Frame3 = frame_y_up(sx[i], sy[i] - 10.0, sz[i]);
+                |prims|::make_cylinder(
+                    @mutable one.hdr,
+                    @mutable one.v[..],
+                    @mutable one.he[..],
+                    @mutable one.t[..],
+                    @mutable one.s[..],
+                    @fr,
+                    2.65,
+                    11.2,
+                    20u32,
+                    2u16
+                );
+                _ = |arena|::slot_append_disjoint(batch, @$one);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> add_scr(batch, one, sx, sz, sy, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine compile_nus005_controller(
+    master: @mutable |arena|::SolidSlot,
+    cavity: @mutable |arena|::SolidSlot,
+    upper: @mutable |arena|::SolidSlot,
+    lower: @mutable |arena|::SolidSlot,
+    tool: @mutable |arena|::SolidSlot,
+    sub_tool: @mutable |arena|::SolidSlot,
+    tmp: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    ew: @mutable |arena|::SolidExportWork,
+    sw: @mutable SubdSolidWork
+) -> bool8
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    |console|::Console::write_line("=== Compiling NUS-005 Controller Shells via SubD + solid_kernel ===");
+
+    // 1. PIA-fit Upper & Lower L3 cages directly to 1:1 OEM scans
+    mutable cage_up: |sd|::SubdCage = |sd|::empty_cage();
+    mutable cage_lo: |sd|::SubdCage = |sd|::empty_cage();
+    let ok_f: bool8 = blocks? fit_half_cage_from_stl(
+        "/Users/zcanann/Documents/Projects/reference_cache/stl/thingiverse-5859650/extracted/files/N64_Controller_front_mm.stl",
+        true,
+        sw,
+        @mutable cage_up
+    );
+    let ok_b: bool8 = blocks? fit_half_cage_from_stl(
+        "/Users/zcanann/Documents/Projects/reference_cache/stl/thingiverse-5859650/extracted/files/N64_Controller_back_mm.stl",
+        false,
+        sw,
+        @mutable cage_lo
+    );
+
+    // 2. Stitch into ONE closed 250-vert, 248-quad SubdCage sharing ONE exact 40-vert parting rim
+    mutable closed_cage: |sd|::SubdCage = |sd|::empty_cage();
+    mutable rim_x: [f64; 40];
+    mutable rim_y: [f64; 40];
+    mutable rim_z: [f64; 40];
+    let ok_st: bool8 = match ok_f && ok_b {
+        true -> stitch_closed_trident_cage(@cage_up, @cage_lo, @mutable closed_cage, @mutable rim_x, @mutable rim_y, @mutable rim_z),
+        false -> false
+    };
+
+    // 3. Evaluate exact double-precision Level-2 Catmull-Clark MasterSolid (`7,936` smooth tris!)
+    let r_m: |ty|::SolidVerifyReport = |mast|::subd_cage_to_solid(
+        @closed_cage,
+        2u32,
+        1u16,
+        @mutable master.hdr,
+        @mutable master.v[..],
+        @mutable master.he[..],
+        @mutable master.t[..],
+        @mutable master.s[..],
+        @mutable w.ht[..],
+        @mutable sw.p_a[..],
+        @mutable sw.q_a[..],
+        @mutable sw.c_a[..],
+        @mutable sw.p_b[..],
+        @mutable sw.q_b[..],
+        @mutable sw.c_b[..],
+        @mutable sw.ehash[..],
+        @mutable sw.edges[..],
+        @mutable sw.f_edge[..],
+        @mutable sw.vacc[..]
+    );
+    blocks? log_cstep("CtrlMasterSubD", r_m);
+
+    // 4. Build smooth inward-offset InnerCavity (`wall = 1.8 mm`) from un-sliced MasterSolid
+    let r_c: |ty|::SolidVerifyReport = |arena|::slot_build_cavity(@$master, 1.8, 1.45, 1u16, cavity, w);
+    blocks? log_cstep("CtrlInnerCavity", r_c);
+
+    // 5. Split MasterSolid along ONE shared curved 3D OEM parting surface (`16 x 16` grid, `0.16 mm` crisp shadow seam!)
+    mutable yg_u: [f64; 289];
+    mutable yg_l: [f64; 289];
+    fill_seam_grid(@rim_x, @rim_y, @rim_z, -95.0, 95.0, -90.0, 90.0, 16u32, 16u32, 0.08, @mutable yg_u[..]);
+    fill_seam_grid(@rim_x, @rim_y, @rim_z, -95.0, 95.0, -90.0, 90.0, 16u32, 16u32, -0.08, @mutable yg_l[..]);
+
+    let r_mu: |ty|::SolidVerifyReport = |part|::build_parting_mask_solid(
+        @mutable tool.hdr,
+        @mutable tool.v[..],
+        @mutable tool.he[..],
+        @mutable tool.t[..],
+        @mutable tool.s[..],
+        @mutable w.ht[..],
+        -95.0,
+        95.0,
+        -90.0,
+        90.0,
+        75.0,
+        16u32,
+        16u32,
+        @yg_u[..],
+        1u16
+    );
+    blocks? log_cstep("CtrlMaskUp", r_mu);
+    let r_up0: |ty|::SolidVerifyReport = |arena|::slot_boolean(@$master, @$tool, 2u32, upper, w);
+    blocks? log_cstep("CtrlUpperSolid", r_up0);
+
+    let r_ml: |ty|::SolidVerifyReport = |part|::build_parting_mask_solid(
+        @mutable tool.hdr,
+        @mutable tool.v[..],
+        @mutable tool.he[..],
+        @mutable tool.t[..],
+        @mutable tool.s[..],
+        @mutable w.ht[..],
+        -95.0,
+        95.0,
+        -90.0,
+        90.0,
+        75.0,
+        16u32,
+        16u32,
+        @yg_l[..],
+        1u16
+    );
+    blocks? log_cstep("CtrlMaskLo", r_ml);
+    let r_lo0: |ty|::SolidVerifyReport = |arena|::slot_boolean(@$master, @$tool, 1u32, lower, w);
+    blocks? log_cstep("CtrlLowerSolid", r_lo0);
+
+    // 6. Hollow BOTH halves cleanly via Cavity-Offset Subtraction
+    let r_uh: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(upper, @$cavity, tmp, w);
+    blocks? log_cstep("CtrlUpperHollow", r_uh);
+    let r_lh: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(lower, @$cavity, tmp, w);
+    blocks? log_cstep("CtrlLowerHollow", r_lh);
+
+    // 7. UPPER SHELL CSG FEATURES
+    // 7a. Surface-aligned recessed D-pad circular dish (`(-48.6, -29.4)`, `r=14.6 mm`, crisp 360 deg!)
+    //     + delicate surface-aligned circular C-button etched groove (`(52.75, -35.95)`, `r_in=13.5, r_out=14.4 mm`)!
+    |arena|::slot_init(tool);
+    let n_dp: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3(-0.145, 0.980, -0.110));
+    let u_dp: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3(0.989, 0.146, 0.0));
+    let v_dp: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3_cross(n_dp, u_dp));
+    let f_dp_dish: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::v3(-48.6, 33.15, -29.4),
+        x_dir: u_dp,
+        y_dir: v_dp,
+        normal: n_dp
+    };
+    |prims|::make_cylinder(
+        @mutable sub_tool.hdr,
+        @mutable sub_tool.v[..],
+        @mutable sub_tool.he[..],
+        @mutable sub_tool.t[..],
+        @mutable sub_tool.s[..],
+        @f_dp_dish,
+        14.6,
+        12.0,
+        48u32,
+        2u16
+    );
+    _ = |arena|::slot_append_disjoint(tool, @$sub_tool);
+    let n_cr: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3(0.155, 0.978, -0.115));
+    let u_cr: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3(0.988, -0.156, 0.0));
+    let v_cr: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3_cross(n_cr, u_cr));
+    let f_cr_grv: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::v3(52.75, 32.55, -35.95),
+        x_dir: u_cr,
+        y_dir: v_cr,
+        normal: n_cr
+    };
+    _ = |csg|::make_annular_ring_solid(
+        @mutable sub_tool.hdr,
+        @mutable sub_tool.v[..],
+        @mutable sub_tool.he[..],
+        @mutable sub_tool.t[..],
+        @mutable sub_tool.s[..],
+        @mutable w.ht[..],
+        @f_cr_grv,
+        13.5,
+        14.4,
+        12.0,
+        48u32,
+        2u16
+    );
+    _ = |arena|::slot_append_disjoint(tool, @$sub_tool);
+    let r_grv_b: |ty|::SolidVerifyReport = |arena|::slot_pair(tool, w);
+    blocks? log_cstep("DishGrooveBatch", r_grv_b);
+    let r_u0: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(upper, @$tool, tmp, w);
+    blocks? log_cstep("CtrlUp-DishGroove", r_u0);
+
+    // 7b. All face bores (D-pad cross, START, B, A, 4xC, analog stick) in ONE batched subtraction!
+    let r_fb: |ty|::SolidVerifyReport = build_ctrl_face_bores_batch(tool, sub_tool, w);
+    blocks? log_cstep("FaceBoresBatch", r_fb);
+    let r_u1: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(upper, @$tool, tmp, w);
+    blocks? log_cstep("CtrlUp-FaceBores", r_u1);
+
+    // 7c. Curved crescent L & R shoulder bumper pockets + cord exit bore!
+    let r_lrb: |ty|::SolidVerifyReport = build_ctrl_lr_and_cord_batch(tool, sub_tool, w);
+    blocks? log_cstep("LRAndCordBatch", r_lrb);
+    let r_u2: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(upper, @$tool, tmp, w);
+    blocks? log_cstep("CtrlUp-LRCord", r_u2);
+
+    // 8. LOWER SHELL CSG FEATURES
+    // 8a. Same curved crescent L & R shoulder bumper pockets + cord exit bore (`0.000 mm` alignment with Upper!)
+    let r_l1: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(lower, @$tool, tmp, w);
+    blocks? log_cstep("CtrlLo-LRCord", r_l1);
+
+    // 8b. Fused hollow open-backed U-notched Expansion Pak chimney!
+    let r_ch: |ty|::SolidVerifyReport = build_ctrl_pak_chimney(tool, w);
+    blocks? log_cstep("PakChimneyTool", r_ch);
+    let r_l2: |ty|::SolidVerifyReport = |arena|::slot_union_in_place(lower, @$tool, tmp, w);
+    blocks? log_cstep("CtrlLo+Chimney", r_l2);
+
+    // 8c. Pak chimney inner through-passage + Z-trigger window + 7 countersunk rear screw tunnels!
+    let r_lb: |ty|::SolidVerifyReport = build_ctrl_lower_cutouts_batch(tool, sub_tool, w);
+    blocks? log_cstep("LoCutoutsBatch", r_lb);
+    let r_l3: |ty|::SolidVerifyReport = |arena|::slot_subtract_in_place(lower, @$tool, tmp, w);
+    blocks? log_cstep("CtrlLo-Cutouts", r_l3);
+
+    // 9. Export welded planar-isolated `FCAD` v1 `.omg` assets + exact f64 binary `.stl`s!
+    let ok_u: bool8 = blocks? |arena|::slot_export_fcad_and_stl(
+        @$upper,
+        36.0,
+        "solid_kernel NUS-005 Controller Upper Shell (SubD + 2-manifold CSG)",
+        "n64_ctrl_upper_b64",
+        "/Users/zcanann/Documents/Projects/Nostalgia/consoles/n64/hardware/enclosure/assets/n64_ctrl_upper_asset.omg",
+        "/tmp/n64_cad_ctrl_up.stl",
+        ew
+    );
+    let ok_l: bool8 = blocks? |arena|::slot_export_fcad_and_stl(
+        @$lower,
+        36.0,
+        "solid_kernel NUS-005 Controller Lower Shell (SubD + 2-manifold CSG)",
+        "n64_ctrl_lower_b64",
+        "/Users/zcanann/Documents/Projects/Nostalgia/consoles/n64/hardware/enclosure/assets/n64_ctrl_lower_asset.omg",
+        "/tmp/n64_cad_ctrl_lo.stl",
+        ew
+    );
+    ok_st && ok_u && ok_l && r_u2.ok && r_l3.ok
+}
