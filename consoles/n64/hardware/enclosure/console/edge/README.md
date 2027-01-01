@@ -5,6 +5,7 @@ Use this eight-position prototype only for an **unpowered fit trial**. It exerci
 | Task | Source |
 | --- | --- |
 | Locate the toe, crown and guides or change the proposed spring | [fit.omg](fit.omg) |
+| Vary the sorted stock, rail and registration errors | [operating.omg](operating.omg) · [Fabrica card screen](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/structural/card_screen.omg) |
 | Follow the shell roll and size the dust-door spring | [doors.omg](doors.omg), [dust-door assembly](../README.md#game-pak-assumptions) |
 | Inspect the jaw sections and repeated seated contacts | [assembly.omg](assembly.omg) |
 | Create the free-state contact STEP and STL and check insertion | [Terminal compiler](../../../../../../tools/n64_cad_compile/cartridge/terminals.omg) |
@@ -31,23 +32,35 @@ The community [SummerCart64 board](https://github.com/Polprzewodnikowy/SummerCar
 
 ## Seat and load
 
-All lengths are millimetres. The shell faces +Z. Insert along −Y at Z = −35.50, with one 1.00 × 4.00 × 0.035 land per pad on the label side. The bare leading edge seats at Y = 30.50. Gold starts 1.00 from the edge. The ideal contact line at Y = 33.50 sweeps 2.00 along each track. The 0.70 strip width and 2.00 wipe describe the swept track. Contact pressure and patch size remain unknown.
+The label faces +Z. Insert along −Y at Z = −35.50 to a bare leading edge at Y = 30.50. The revised crown at Y = 34.05 provides 2.55 nominal wipe. The 3.55 crown depth lies midway between the 3.00 needed for the 2.00 stroke after the bare 1.00 tip and the 4.10 to the beam root. Use one 1.50 × 7.00 × 0.035 land on each of the eight existing axes. Gold runs from 1.00 to 8.00 above the tip. A common front mask opening spans the 64.50 tongue from Y = 0 to 7.06 in board coordinates. The 0.94 upper band of each land laps under mask. Feed centrelines end at 7.80, giving 0.20 nominal overlap. The closest edge of a 0.45-wide supply trace is 0.515 above the opening. There is no paste on this bank. Inspect actual registration and the lead-in before insertion.
 
-Proposed spring strip is 0.15 thick, 0.70 wide, with an effective elastic modulus of 110 GPa. A 4.10 span ends in a 1.50 lead. The 0.55 clamp precedes a jog and a 0.35 inside heel. Each 0.80 flat bears on a 1.00 × 1.20 pad at Y = 16.835, leaving 0.15 at either side and 0.20 at either end. The pad body represents 35 µm of copper. Plating stack, fillets and solder volume remain unspecified. The terminal uses the gold contact material throughout in previews.
+KiCad 10.0.9 writes `S3` for all eight EDGE1 pad records in IPC-D-356 because each pad specifies only its copper. The common wipe opening is a separate filled rectangle. Confirm the opening on the front mask plot, then check the finished part. Keep the rear bearing area free of copper and allow for the back mask. At minimum jaw spacing (1.330) and maximum bare core (1.220) the rails leave 0.110 total clearance. A centered tongue can use only 0.055 per face before deducting coating, bow or registration error.
+
+The previous 1.00-wide lands gave 0.030 lateral reserve at nominal guide travel. A new 2.30 opening in each jaw web accommodates the wider finger. The 4.00 pitch leaves a 1.70 web. At nominal dimensions the blade and each land have 0.280 lateral edge reserve after guide travel.
+
+Proposed spring strip is 0.15 thick, 0.70 wide, with an effective elastic modulus of 110 GPa. A 4.10 span ends in a 1.50 lead. A 0.65 straight precedes a 4.20 jog and a 0.35 inside heel. The clamp grips 0.45 and leaves 0.10 at each end. The longer jog keeps the bend inside the guide pocket at Y = 27.80. Each 0.80 flat bears on a 1.00 × 1.20 pad at Y = 16.835, leaving 0.15 at either side and 0.20 at either end. The pad body represents 35 µm of copper. Plating stack, fillets and solder volume remain unspecified. The terminal uses the gold contact material throughout in previews.
 
 The [compiler](../../../../../../tools/n64_cad_compile/cartridge/README.md) produces one free stamping on the first axis. Repeat at X = −28, −24, −20, −16, −12, −8, −4 and 0. Five load states must each give one closed face-connected shell with no unresolved non-neighbor triangle pairs. Finished-metal sections check the clamp, jog below the guide, crown, width and both ends of the foot. The housing uses touching jaw and clamp sections. The workbench stores centered seated deflection for rigid part motion. The compiler solves insertion independently.
 
 | Tested state | Ideal load per strip | Root stress |
 | --- | ---: | ---: |
 | Centered 1.20 card | 0.174 N | 272 MPa |
-| 1.20, opposite rail at −0.08 | 0.099 N | 155 MPa |
-| 1.14, opposite rail at −0.11 | 0.042 N | 66 MPa |
-| At the front stop | 0.250 N | 390 MPa |
+| 1.20, opposite rail at −0.07 | 0.108 N | 169 MPa |
+| 1.18, opposite rail at −0.08 | 0.090 N | 140 MPa |
+| At the front stop | 0.240 N | 375 MPa |
 
-The seven sweeps each sample 101 positions, every 0.05 from 0 to 5 withdrawn. At center, the last sampled plated contact is 2.20 and the last laminate load is 3.55. The defined 40 mN minimum for the 2 mm working wipe and 450 MPa stress ceiling are design screens. Measure force, insertion drag, fatigue, temperature rise, plating life, wear, retention and permanent set on real material before selecting a temper or releasing a die.
+These are straight-cantilever estimates. The seven nominal sweeps sample 101 positions, every 0.05 from 0 to 5 withdrawn. At centre, the last sampled plated contact occurs at 2.75 and the last laminate load at 4.10. The compiler also integrates compliance along the actual formed profile when seated. It checks both estimates against 40 mN minimum over the first 2.00 of withdrawal and a 450 MPa stress ceiling. These are screening targets only.
 
 ## Incoming dimensions and residual risks
 
-- Sort **unplated core thickness from 1.14 to 1.26** for this trial. The 1.36 slot bears on unplated margins, giving ±0.11 at the thin end and ±0.05 at the thick end. A 1.20 board ordered at ±10% falls outside the tested range. At 1.14 the weakest estimated contact has little force reserve. Unequal loading can bias a single bank toward its rear stop.
-- Target **finished tongue width 64.50** and trial 64.48 to 64.52 only after measuring the actual throat. Nominal ±0.12 play leaves 0.030 track edge reserve. At tongue width 64.48 and throat 64.76 this falls to 0.010 before placement, forming or artwork error. Require half the measured lateral clearance plus combined registration error below 0.150 for full track coverage. Reject or selectively fit outliers. This is a demanding trial specification.
-- The former 97.00 straight keyway and 1.60 jaw allowed excess displacement. A shift of −0.20 can fully unload the proposed contact. The new gauge rejects that state. The physical checks assume parallel insertion, nominal guide position, straight rails and a centered board in the cartridge. Verify bow, twist, taper capture, pin play, jaw retention and interference under combined tolerances separately. Consolidate the molded sections and verify tool access before ordering injection tooling.
+Use millimetres. The intervals below describe sorted dimensions for this unpowered study. Confirm each against the actual fixture, board and stamping process.
+
+- Select **bare core 1.20 ± 0.02** and **land buildup 0.035 ± 0.005**. The 1.20 dimension on this reduced board is the support stock used by the assembly and spacers. Do not order by nominal board thickness alone. Measure finished dimensions at the support and wipe. At the opposite bearing any rear coating can reduce clearance. Inspect mask and clamp stack separately. The [independent contact gauge](../../../../../../tools/n64_mechanics/edge/gauge/README.md) instead uses a 1.11 core and 1.20 nominal finished stack.
+- Measure 0.670 ± 0.005 from the centre plane to each rail. At nominal this gives 0.080 side play at the thin end and 0.060 at the thick end. Screen free gap 0.450 ± 0.010, width 0.700 ± 0.015, thickness 0.150 ± 0.005 and effective modulus 110 ± 5 GPa. The earlier 1.14 minimum core in the 1.36 slot left just 0.254 µm equivalent preload reserve. See [the old fit counterexample](../../../../../../tools/n64_mechanics/edge/socket/README.md).
+- Keep tongue width between 64.48 and 64.52 at a measured throat giving at most 0.140 play per side. Allow 0.050 artwork position error, 0.020 contact station position error, 0.010 window half-width error and 0.030 total pad width error. Charge 0.040 each for fixture location and formed toe location, with another 0.040 at the heel. Assume at most 0.150 combined depth error and 0.20° in-plane skew. The skew adds up to 0.026 lateral and 0.225 depth error.
+- At the selected limits the compiler gives 0.141 track margin, 0.139 jaw clearance and 0.048 side and 0.065 end margin on the foot. A 128-corner sweep over both stops and both depth extremes checks 51,712 sampled positions. Minimum load is 56.6 mN, peak stress 437.4 MPa and available wipe 2.175. The tip has 0.175 reserve before the beam root at maximum depth.
+- At the same gauge limits the ideal cubic jog has a minimum inside radius of 0.513. The earlier 2.80 jog gave only 0.142. The six straight chords in the faceted model can deviate laterally from the cubic by up to 0.092 on the sampled skin. The adjacent miter can use 0.034 of the clamp inset. Allow 0.040 for clamp registration along the jog, leaving 0.026 to the bend. The screen assumes fixed tail and clamp axes. Inspect the heel and the crown radii separately.
+
+These small computed reserves leave little room for additional error.
+
+An unpowered fit check must still address capture, tilt, bow, coating thickness, wear, forming radii, solder volume, friction, retention and travel under load. Check strain, fatigue, permanent set, plating life, drag and temperature rise on physical samples. Consolidate the molded sections and verify tool access before ordering tooling.
