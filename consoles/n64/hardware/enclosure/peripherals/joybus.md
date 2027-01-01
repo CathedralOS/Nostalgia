@@ -10,6 +10,9 @@ Use millimetres and the assembled NUS-001 frame. Local +Z points out along a por
 - The [console interior](https://github.com/borti4938/n64adv2_pcb/blob/fbdcbedef0db11190e296cecda44dcd484c24a69/doc/img/Screws_inside.jpg) shows paired housings with a common bridge and a flange near the case. The [board underside](https://github.com/TharathielCB/BR4N64/blob/47c54bb45c867b08b4c454006a9392df9af588cf/doc/img/Flex-PCB_installation_full.jpg) shows through-hole terminations. The [aftermarket footprint](https://github.com/loopj/n64-controller-port/tree/5251c52c45d809484b07b7851a892f735144e4fc/N64_ControllerPort.pretty) also uses plated holes, Ø2.20 on 4.00 pitch. These references do not establish a common variant.
 - The current [console board](../../board/nus_fabrica_pcb.omg) instead has three rectangular top lands per port. The proposed hardware uses those lands. An OEM or loopj part would require a different board. The copper-free gauge has no connector lands. The assembly still needs electrical qualification.
 
+- The [1600 pixel loaded photograph](https://github.com/miguel-grz/press-start/blob/main/public/assets/nintendo-64/console-1600.webp) shows a flat hand pad with a rounded thumb cut and a short turned boot. In [the registered camera](../../../../../tools/n64_mechanics/landmarks.omg), projection of the P1 axis advances about 31 px per 10 mm at the rim. The visible bezel-to-jacket span is roughly 100 px in the photograph. The former 34 mm grip, 11.20 mm relief and 1.65 mm gap projected to about 149 px. The proposed dimensions below project to about 102 px. The photograph is uncalibrated, with a 9.37 px global registration RMS. The comparison distinguishes a long tail from a short one. It cannot specify tolerances.
+- The vacant P2–P4 windows show narrow index recesses. At a green-channel threshold of 120 on the 8-bit rendition, individual P3 and P4 marks cover 5–9 pixels. The former Ø1.58 recesses occupied 18–19 pixels in the matched raster. Brightness depends on illumination and surface finish. The new oblongs keep the observed 2.25 pitch and clear the bearing strip. The photograph also shows darker wells and a different visible carrier position. Those features remain dependent on both illumination and the connector variant. Keep the pin setback, engagement and the three measured insertion levels independent of this visual comparison.
+
 ## Proposed assembly
 
 Install P1/P2 and P3/P4 as separate units. The [formed leads](joybus_board.omg) join a turned pin at the back of each stepped through bore. The Ø2.50 shoulder seats against the rear stop. A Ø2.12 guide admits the Ø2.00 shaft. This is a slip fit. The housing has one continuous guard over six conductors. Seat the U-shaped supports on the board at Y = 16.80, align each 0.64 × 0.70 foot over its 1.00 × 1.20 land and solder the tails. Verify pin numbers and nets before assembly. The order by increasing X is 3.3 V, port data and ground.
@@ -18,17 +21,19 @@ The proposed 0.30-thick strips bend through opposite quarter circles of centreli
 
 | Interface | Nominal seated relation |
 | --- | --- |
-| Grip and bezel | Grip front at Z = 4.50, bezel at 2.85 |
+| Grip and bezel | D stop from Z = 2.85 to the grip face at 3.45 |
 | Hollow shroud | Tip at −7.25, socket floor at −9.50 |
 | Raised carrier and plug floor | Carrier plane at −0.20, plug floor at +0.80 |
 | Sleeve and well | Ø2.80 spring in Ø3.52 bore, 0.36 radial clearance |
 | Pin and spring | 4.95 straight bearing length after the lead-ins |
 
+Bond a separate 0.60 mm elastomer stop to the handpiece around the shroud. The profile follows the D contour with 0.62 mm nominal bearing width. It registers the loaded axial distance at the bezel. This is a proposed design. Its unloaded thickness, compression, bonding process and service life require qualification. The lower index recesses have a nominal 1.44 × 0.68 opening and 0.48 depth below that land.
+
 The [receiving sleeve](joybus_contacts.omg) represents a split spring under load. The [plug, relief and cable](n64_plug_solid.omg) are assembly models. The socket exports stop at the PCB lands. Release requires physical checks of the 0.48 webs between wells, 0.06 radial pin clearance, housing process and shrinkage, plated contact fit, retention, insertion load, spring preload, bend and solder reliability, board mounting, insulation and strain relief.
 
 ## Laid-out controller lead
 
-The [studio](../n64_mesh.omg) uses the fitted controller pitch and P1 axis to place a [stationary cable](../controller/harness.omg). The nominal prototype has 1,800 mm of free Ø4.20 jacket between boot tips, 15.30 mm in the [controller sleeve](../controller/cord_exit.omg), and 11.20 mm in the [plug boot](n64_plug_solid.omg). The P1 boot has a nominal 0.04 mm radial bond line. Its cable end seats against the back plane of the grip. The grip is a solid overmould envelope. The split contact sleeves terminate at the shroud floor. Conductors inside the grip, conductor terminations and internal controller wiring are unresolved.
+The [studio](../n64_mesh.omg) uses the fitted controller pitch and P1 axis to place a [stationary cable](../controller/harness.omg). The nominal prototype has 1,800 mm of free Ø4.20 jacket between boot tips, 15.30 mm in the [controller sleeve](../controller/cord_exit.omg), and 4.25 mm in the [plug boot](n64_plug_solid.omg). The grip is 27.50 mm long, with a Ø11.90 boot and a flared exit. The P1 boot has a nominal 0.04 mm radial bond line on its straight bore. Its cable end seats against the back plane of the grip. The grip is a solid overmould envelope. The split contact sleeves terminate at the shroud floor. Conductors inside the grip, conductor terminations and internal controller wiring are unresolved.
 
 The left-side coil consumes the service length in 1¾ turns on the Y = −1 tabletop. Radius is solved twice before checking the resulting length interval. The jacket must clear itself by 0.50 mm between nonlocal runs, fit on the desk, respect console, grip and controller keep-out boxes, and maintain at least 21 mm centreline bend radius. This minimum of five diameters is a design assumption. Verify cable stiffness, bond and bend life against a real sample. This routing model does not solve elastic equilibrium or simulate unplugging.
 
