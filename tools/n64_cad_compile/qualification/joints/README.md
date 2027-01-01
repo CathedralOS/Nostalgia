@@ -11,7 +11,7 @@
 | What happens to remote contacts? | [position.omg](position.omg) projects loose seating and rotation onto SW1–SW11. [Tests](position_test.omg) include a printable pair that seats and loses registration. |
 | Does the whole board clear both shells? | [perimeter.omg](perimeter.omg) sweeps the closed profile between the stock faces and repeats with assembly tolerances. |
 | How can the spacing be checked on a physical part? | [fixture.omg](fixture.omg) emits the GO and NO-GO gauge. |
-| Does the D-pad avoid the shell as it moves? | [rocking.omg](rocking.omg) checks the finished pair over the tilt and plunge envelope. |
+| Does the D-pad avoid the shell as it moves? | [rocking.omg](rocking.omg) checks the finished pair over the tilt and plunge envelope, the routed seating area and all four switch webs. |
 
 ## Separate board location from clamp load
 
@@ -57,6 +57,23 @@ This screen assumes an initially seated board in the cavity. Check enclosed boss
 
 ## Rocker
 
-Preserve the measured board coordinates, proposed pivot and membrane plane. A 1.25 mm flange keeps a conservative 0.155 mm model clearance to the upper through the full ±0.069 rad tilt disk and independent 0–0.20 mm plunge. At least proportional plunge throughout a commanded stroke gives 0.241 mm. The 1.35 mm alternative certified only 0.069 mm in the independent case. A bound below the required 0.13 mm leaves clearance unresolved. These are rounded lower bounds. They do not identify the exact closest contact.
+The [rocker](../../controller/dpad.omg) preserves the board coordinates, proposed pivot and membrane plane. With its inclined land and 1.25 mm retaining flange, checks 4200 and 4201 give a conservative 0.2506 mm lower bound to the upper for both independent and proportional plunge over the ±0.069 rad tilt disk and 0–0.209 mm plunge. A bound below the required 0.13 mm leaves clearance unresolved. On the earlier straight key at `bf08a6dd` the two lower bounds were 0.2222 mm.
+
+Check 4202 compares the rise across the finished key at ±11.20 mm along X with the rise across the aperture rim at ±14.50 mm, scaled to the same 22.40 mm span. Check 4203 repeats along Z. The proposed 0.40 mm difference limit corresponds to about one degree of misalignment. The flat key at `bf08a6dd` still cleared the aperture yet failed both checks at 2.7719 and 2.4541 mm. The inclined key on the blended recess gives 0.0333 and 0.1237 mm. This comparison measures the relationship between parts. It establishes neither thumb comfort nor historical fidelity.
 
 Both sweeps apply X then Z rotation and translate in −Y. The 0.25 mm subdivision target controls how far to refine the bound. The sample column counts triangle pairs after culling. Witness coordinates identify a limiting moving subtriangle at rest. Verify initial seating independently. The model omits deformation, as-built play, membrane hysteresis and thermal expansion.
+
+### Bearing and contact
+
+The [stop check](rocking.omg) uses the finished rocker and the routed NUS-005 scratch board. It includes all triangle corners, including the junction of the spherical base with the actuator plate. The switch lands stay at Y = 25.835 mm. The rotational center is at Y = 31 mm and the nominal supporting face is at Y = 24 mm. These are proposal dimensions.
+
+| Check | Evidence |
+| --- | --- |
+| 4205 | [Clear disc](https://github.com/CathedralOS/Fabrica/blob/main/source/pcb/cam/perimeter.omg) of radius 3.10 mm under the pivot. Add 0.860 mm for registration, placement and shear, 0.002 mm for centroid conversion and 0.075 mm for mask expansion. Screen the routed outline and 296 board features. Include through features from either side and top-side surface artwork. |
+| 4119 | Outside the disc the minimum distance to the 35 µm electrode plane is 0.6914 mm after allowing for all 0.010 mm of seating travel. If the disc is obstructed, the clearance check reverts to the entire plane. |
+| 4206, 4207 | At 0.199 mm approach, every first-contact gap to the substrate lies between 0.00099 and 0.00450 mm over the entire tilt cone. [Fabrica's bearing bounds](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/README.md) therefore put nominal touchdown inside the reserved 0.199–0.209 mm stroke. The rigid body stops on contact. |
+| 4208 | Include every triangle reaching below the contact lands. A projected disc enclosing all of them through rotation leaves 0.6548 mm to the nearest displaced web. |
+| 4209 | Independently transform the finished key at each of the eight digital commands and find the lowest point. Compare with the specified 0.200 mm plunge, allowing 0.0001 mm of numerical discrepancy. |
+| 4230, 4231 | Repeat the [electrode test](../../../../consoles/n64/hardware/board/controller_reference.md#proposed-switch-stack) over the entire permitted plunge interval at each of the eight endpoint orientations. |
+
+The contact checks use a nominally flat, rigid surface. The CAM clearance check does not establish the actual mask thickness, ink build, contamination or flex. Measure the finished support height and local flatness under load. Test rotation, lateral play, pressure marking, cracking, friction and wear on the selected substrate. Evaluate all four rubber webs and the carrier together. The scan, pressure and life tests remain outstanding.

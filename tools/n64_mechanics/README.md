@@ -34,7 +34,11 @@ and rear shoulder, `ports` for the power switch, controller sockets and cartridg
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 
-Use `studio` to repeat the registered gray, blue and loaded views using the [offline triangle tracer](https://github.com/CathedralOS/Fabrica/tree/main/source/rendering/studio) in a separate directory. Use `marks` for close views of the rear controller and console lettering. Each hit samples three disk lights with 12 rays apiece and 24 sky rays over 25 mm. A traced hit reports its owner independently of raster depth offsets. These captures omit translucent parts and have one primary sample per pixel. Keep all mechanical and sealed checks in the review.
+Use `joints` for the deck from the front and both shoulder keys at rest and fully pressed. The press command uses the controller motion solver. Both positions count in the closed assembly survey. Prefix a rendered mode with `trace-` to compare the same cameras using full-scene ray tests. For example, run `joints` and `trace-joints` in different directories to check for light leaks in real time. The output names match.
+
+Prefix a rendered mode with `four-` to cast four primary samples per pixel. For instance, `four-joints` repeats the five joint views and `four-trace-joints` traces them. The PNGs retain their original size. Ownership counts and first-hit locations use the doubled grid **before** colour averaging. Use `four-sealed` to reject even one exposed sample. Keep each run in its own directory.
+
+Use `studio` to repeat the registered gray, blue and loaded views using the [offline triangle tracer](https://github.com/CathedralOS/Fabrica/tree/main/source/rendering/studio) in a separate directory. Use `marks` for close views of the rear controller and console lettering. Each hit samples three disk lights with 12 rays apiece and 24 sky rays over 25 mm. A traced hit reports its owner independently of raster depth offsets. These captures omit translucent parts and have one primary sample per pixel by default. Keep all mechanical and sealed checks in the review.
 
 For views from more than 30° below horizontal, the Fabrica turntable applies a half turn to the resolved assembly and camera together under fixed studio lights. It restores the original pose immediately after rendering. Projected positions, albedo and mechanical measurements stay unchanged.
 
@@ -49,6 +53,10 @@ nor design dimensions are generated from them.
 
 Use `loaded` to inspect the populated console with a seated Game Pak and open doors at the angle of [N64-Console-Set](../n64_cad_compile/console/controls/README.md). Match the three unobstructed Joybus faces, two switch caps and the cartridge walls at the intersection with the deck. The initial 1600 × 859 fit had 9.37 px RMS and 15.40 px worst error. Cap centres and wall heights are estimates. Assess the perimeter, exhausts, badge, expansion lid and cartridge crown separately. This view also runs in `sealed`.
 
+Use `fascia` to compare the P3/P4 contact wells and the right front seam. The seam camera crops around the return at the console reference elevation. It also runs with `ports` and in the closed survey. Compare `four-fascia` and `trace-fascia` for subpixel coverage and independent light paths.
+
+Run `connected` to repeat both power positions and then add a third image with a complete controller plugged into P1 at its bench pose. Compare the two empty and occupied socket views with the identical camera.
+
 In the first loaded view, pixel (1007, 536) hit the main board near (12.52, 16.80, 72.03) mm. Using the reported camera eye, a ray through the exported shell and port meshes missed the face and flange. Offsetting it laterally by −0.1 mm hit the upper shell. At +0.1 mm it hit the port. Keep this oblique view in the suite when adjusting the port profile or location.
 
 Compare the shell boundary, arches, ridge transitions and stick independently
@@ -59,6 +67,8 @@ dimensional accuracy or mechanical fit. Keep measured sections, interference
 tests and physical measurements alongside the screenshots.
 
 ## Inspect and export a switch coupon
+
+Two vertical probes within the clear centre of the D-pad bearing measure the finished rocker and laminate from opposite directions. The proposed resting separation is 0.200 mm. This checks the assembled nominal geometry. The [bearing and switch report](../n64_cad_compile/qualification/joints/README.md) treats manufactured tolerances and the open margin separately.
 
 Run `../inspect/n64_inspect switches` from an empty review directory. This explicit command writes thirteen section images and the two bonded parts for a trial. The ordinary `all` image set excludes coupon export. Review the [proposed switch stack](../../consoles/n64/hardware/board/controller_reference.md#proposed-switch-stack) before fabricating anything.
 

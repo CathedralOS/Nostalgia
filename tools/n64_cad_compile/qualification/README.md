@@ -64,7 +64,7 @@ build/n64-compiler/n64_cad_compile verify
 | Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
 | Checks 6312–6315 | [Sampled front profiles](shape/front.omg) for lip concentration, arch lean limits and arch bow. The design limits are recorded as assumptions. |
 | Checks 6320–6325 | Non-neighbor separation, housing and engraving wall bounds |
-| Checks 4100–4201, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
+| Checks 4100–4231, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
 | 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8157 | Feature survival, gauge, screw wall, open scope, trial |
 
 For the patch witness, face and neighbor identify the right and left anchor faces on the same component. For each return seam they identify the two meeting surfaces at the outside anchor. The [form contract](shape/deck.omg) uses independently declared regions, a face-normal limit, constrained paths and the [rail checks](shape/deck_trace.omg). The limits describe design intent and do not establish an OEM manufacturing tolerance.
@@ -73,6 +73,8 @@ For the patch witness, face and neighbor identify the right and left anchor face
 
 - The board has no copper or components. The pinned 140 × 60 × 1.60 mm KiCad gauge preserves 26 lines, eight arcs and ten drills. Match drills by dimension and position because the gauge renumbered its holes. H1/H6 in the donor correspond to screw axes 6 and 7. Board stock, solder mask, populated geometry and drill tolerances need supplier data. The [electrical reference](../../../consoles/n64/hardware/board/reference/electrical.md) has unresolved DRC findings. Simulation Gerbers cannot be ordered as this controller.
 - Each bearing web is checked at 0.02 mm, one quarter and half the head height from the seat. The outer end of the nominal head has a separate continuity check for a 3 mm radius ring at axes 6 and 7. Measure head protrusion directly. The annular check alone cannot establish it.
+- The r18 trial plan adds 5106 for blocked centroids and 5107 for uncertain orientations. The stratified 5104 may find no obstructions while 5106 records thousands. Both stay in the report. The oriented sample count excludes parallel and uncertain faces.
+- Inspect `build/draw-upper.json` and `build/draw-lower.json` after `qualify`. Match `stl_sha256` against the corresponding shell before following a triangle index. Each [Fabrica diagnostic](https://github.com/CathedralOS/Fabrica/blob/main/source/factory/qualification/README.md) covers every centroid and groups obstructions and unsigned draft by feature. Check parallel and uncertain faces separately. A contact-free distance is an air gap. The tooling plan still needs a draw direction for each slide and release paths between samples.
 - The process screen uses 96 area strata and two-sided Y pull. The provisional axial case uses 10 N per screw, factor 2, thread shear 4 MPa and net tension 12 MPa. Mechanical stack and material limits are separate. Run coupons for pilot sizing, pullout and torque. ABS mold draft and obstruction results apply only to the proposed straight-pull tool.
 - `upper-sections.svg` and `lower-sections.svg` show 153 sampled residuals in total. The archive at `ee3d767e` is a quantized historical reconstruction with asymmetric ledges. It supplied some original design stations. Keep this as regression evidence. Only independent metrology can establish actual errors. Blank areas carry no data. Preserve the registration and masks when comparing candidates.
 

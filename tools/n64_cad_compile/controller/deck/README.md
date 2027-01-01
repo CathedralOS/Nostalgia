@@ -8,7 +8,8 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 | [survey.omg](survey.omg) | Nominal smooth crown heights, board frame, and changing shoulder cross-section along the raised central spine. |
 | [section.omg](section.omg) | Profile joins, grip knuckles, landing and cavity section constraints. |
 | [Paired upper](../upper_cage.omg) and [lower](../lower_cage.omg) cages | Grip widths, wing cutbacks, center stem, rear shoulders and common plan sections at the parting rim. |
-| [form.omg](form.omg) | Stock for the three recessed controls. |
+| [form.omg](form.omg) | Stock for the three recessed controls and [grip core taper](#grip-tooling-and-stock). |
+| [tips.omg](tips.omg) | Select the local edge strips on the three rounded ends before the joint and cavity operations. |
 | [loft.omg](loft.omg) | Replace the old cover, keep the tangent loop and connect the matched sections. |
 
 ## Construction
@@ -24,6 +25,97 @@ The cavity starts on the 1.8 mm inward offset of the retained base. It uses the 
 The starting sections came from the archived [FCAD upper](../README.md#face-and-grip-reference), registered in the X,Z plane using D-pad, START, A, B and four C centers. A rigid fit gave a +0.444° rotation, −0.022 mm X and −0.549 mm Z translation, with 0.253 mm RMS and 0.393 mm maximum residual. There is no calibrated Y registration. The two wings disagree in height, by about 2.5 mm at X = ±52. Average the left and right section heights for the nominal crown, and retain both sides for independent inspection.
 
 The tables are design controls in millimetres. They include nominal continuations through holes and beyond the trimmed domain. The face and the grip use different coordinates along their boundaries. Control positions, stock, board corner clearances and the stick opening constrain the fit. The archive cannot establish tooling tolerances or certify the shape. Recheck the finished model in side, end and oblique views, including the front arches and shoulder transitions. Contiguous returns alone do not establish agreement with a physical controller.
+
+## Spine and shoulder returns
+
+A six millimetre section across the raised spine registered the correct
+total drop even when the wall turned a millimetre early. Define the
+cross-section by the center, depth and half width in [survey.omg](survey.omg).
+Move the [crest and intermediate guides](guides.omg) with the step.
+In [section.omg](section.omg), the rear tangent steepens over the two
+pivots. This leaves more stock between the crown and the moving paddle.
+Sampling a steep break between unrelated meridians can replace the face
+with alternating long triangles. Check both bevels in the oblique capture.
+
+For a physical comparison, take the outermost Y crossing of the archived
+upper at both signs of X in its original frame. Average the two drops to
+cancel the measured left/right height mismatch. The [finished shell
+checks](../feature_checks.omg) require each side independently, using the
+same ±0.75 mm comparison budget as the grips. Values are in millimetres.
+
+| Z | Absolute X | Nominal drop | Previous drop | Revised drop |
+| ---: | ---: | ---: | ---: | ---: |
+| −62 | 26 to 29 | 0.52 | 1.81 | 0.92 |
+| −62 | 29 to 31 | 2.10 | 1.43 | 2.21 |
+| −57 | 26 to 28 | 0.23 | 1.15 | 0.39 |
+| −57 | 28 to 31 | 2.43 | 1.33 | 2.05 |
+
+A negative control uses the [prior guides and survey](https://github.com/CathedralOS/Nostalgia/tree/a4c4daa7/tools/n64_cad_compile/controller/deck)
+with the new checks. The old long chord still passes but three of the
+four short chords fail on each side. Over the integer grid |X| = 25…31
+and Z = −66…−48, RMS of the mean Y residual falls from 0.485 to 0.159 mm,
+with peak 0.354 mm. This does not cover the rear overhang. Expanding the
+grid to |X| = 23…34 and Z = −65…−46 gives 237 sites with both flanks
+present at Y > 24 mm. RMS here falls from 0.464 to 0.230 mm. At |X| = 33,
+Z = −64 the proposed return still sits 1.32 mm high. The archive and
+proposed hinge differ in both opening extent and actuator geometry.
+
+Check the terminal taper separately. The shoulder cut crosses the rounded
+outside, so section height tends to zero right at their intersection.
+`SHOULDER_TAPER` locates that intersection 0.001 mm above the cutter plane
+and measures the remaining Y span 1.0 mm inward along Z. On each side
+sample from 1 mm inboard to 3 mm outboard of the pivot at 0.25 mm pitch.
+Every ray must meet the cutter plane and find at least 1.0 mm of rise.
+Keeping the new guides and restoring only [the old rear tangent](https://github.com/CathedralOS/Nostalgia/blob/a4c4daa7/tools/n64_cad_compile/controller/deck/section.omg)
+leaves 0.900 mm on both sides and fails this check. The revised minimum
+is 1.069 mm. Check 4228 still measures wall along the local surface normal.
+These samples do not establish draft, a continuous lower bound or moldability.
+
+## Outboard wall and landing
+
+The [shoulder cage](../shoulders.omg) supplies the shared seam and both
+tangents. Keep the five rows separately editable. A control point is an
+input to subdivision. The first upper row is removed when this deck is
+installed, but still sets the retained tangent. Moving only the common
+rim left a fold under the crown. Fit the side and rear stations with the
+[crest, landing](guides.omg) and [knuckle](section.omg), then inspect the
+cavity over the same interval. At the tightest turn the cavity needs a
+direct return to the tangent ring. Delaying the blend into the knuckle
+keeps those sections ordered.
+
+The former 78.8 mm outer station produced a side silhouette 2.437 and
+2.509 mm beyond the archived upper. The revised wall reduces the errors
+to 0.525 and 0.613 mm. Check 6307 measures five stations
+per side in that file’s stored frame. Keep the two historical sides
+separate. The [trace](../../qualification/shape/deck_trace.omg) also
+checks the drop, and the [connectivity test](../../qualification/shape/deck.omg)
+traces both returns from the front to at least |X| = 75.85 mm. Matching
+the profile by removing the step fails the latter checks.
+
+A continuous return and a matching silhouette can hide a pinched wall
+below the ledge. [CHEEK_REVERSAL](../feature_checks.omg) probes the two
+outermost X values of the finished shell at 13 sections from Z = −33
+through −21, and at Y = 25…28.5 in 0.1 mm increments. Accumulate the
+smallest half width so far on each side as Y increases. The largest rise
+above this running minimum must be ≤ 0.10 mm. This local shape budget
+allows small changes of slope. Inspect the adjacent arc, mirrored shoulder
+and depressed key independently. Keep draft and blocked pull findings in
+the tooling report.
+
+To reproduce the failed trial start with [the prior shoulder routine](https://github.com/CathedralOS/Nostalgia/blob/a4c4daa7/tools/n64_cad_compile/controller/shoulders.omg).
+Set the side and rear stations to (75.16, −33.20) and (71.90, −55.90)
+in X,Z. Keep both tangent half widths equal to their rim values.
+In the deck files set the landing X at 22 to 75.94 and knuckle X,Z at
+21 and 22 to (75.66, −28.10) and (76.12, −24.06). Start the cavity
+blend at 22. This passed both side silhouettes and return seams but left a
+0.628 mm reversal. The finished profile measures 0.087 mm.
+
+There is a second failure inside the corrected contour. Starting only
+the cavity blend at 22 turns the pair of triangles between meridians
+22 and 23, points 24 and 26, through about 96°. The loft stops before
+the non-neighbor check. Starting that blend at 24 reduces the angle
+to about 45° on the same cell. Use the shape report for opposing
+walls, clearance and crossings after all cuts.
 
 ## Grip depth and taper
 
@@ -64,6 +156,121 @@ photo, while the gray view suggests a lateral offset at the center grip.
 These projections disagree about shortening the handles. Preserve the
 measured Z spans until a registered physical measurement is available.
 
+## Center grip crown
+
+The plan outline and the axial slope both passed while the upper grip was
+too flat across the palm. At Z = 29 mm the two surfaces differed in drop
+at |X| = 12 mm by 0.090 mm. At Z = 61 mm the old shoulder was 0.785 mm
+too narrow on each side 1 mm below the center. A width check at a
+single depth would miss one of these errors.
+
+Use the archived upper alone in its stored millimetre frame. Intersect
+the outer surface at each X and Z, keeping the largest Y. Measure
+`sag = Y(0) − (Y(x) + Y(−x)) / 2` on each section. This cancels constant
+offset and linear tilt across X. For the fit use even Z from 24 to 68
+and even X from 2 up to 12 for Z ≤ 46, 10 through Z = 54, 8 through
+Z = 62, then 6. Fitting `sag = X² / (2R)` to these 117 samples gives
+`R = sum(X⁴) / (2 sum(X² sag))`, approximately 349 mm. The design uses a
+350 mm circular section and blends into the survey at Z = 22.5…28.5.
+The axis continues the survey. Its difference from the archive along
+Z = 26…72 is well described by a tilt of −0.0134 mm/mm and an offset
+of 0.480 mm at Z = 49, with 0.041 mm RMS remaining. This is insufficient
+evidence to change the centerline slope in the board frame.
+
+The grip rolls into a straight return at a nominal depth of 1.58 mm.
+The return widens 0.085 mm per mm of vertical drop along the crest
+normal. Ease into the existing tip section to clear the cavity.
+Compare widths by subtracting the local archive tilt
+`X (Y(4) − Y(−4)) / 8` from each Y. At 1 and 1.5 mm below Y(0), average
+the magnitudes of the outer X intersections on the two sides.
+[Production checks](../feature_checks.omg) use eight odd Z stations
+outside the radius fit. Each side of the finished shell must match
+the nominal drop within 0.045 mm and both half-widths within 0.35 mm.
+These are shape regression budgets. The archive has no calibrated
+uncertainty and does not establish a tooling tolerance.
+
+Across 45 integer Z sections from 26 to 70, the half-width errors
+against the stored archive changed as follows in the isolated grip study.
+The 0.25 mm cut is sensitive to rounding near the top. It cannot
+determine a radius by itself.
+
+| Depths below the centerline (mm) | Prior RMS (mm) | Revised RMS (mm) |
+| --- | ---: | ---: |
+| 0.25 | 2.046 | 0.286 |
+| 0.5, 0.75, 1 | 0.465 | 0.130 |
+| 1.5, 2 | 0.443 | 0.132 |
+| 3, 4, 5 | 0.212 | 0.173 |
+| 6, 7 | 0.107 | 0.107 |
+
+## Grip tooling and stock
+
+The outer seam is thicker than the nominal 1.80 mm skin. On a nearly
+vertical flank, ending the 2.68 mm reinforcement after a short runout
+formed a ledge behind the opening. In the upper grip at Z = 36 mm the
+old inside half-width was 15.30 mm at Y = 27.5 and 15.97 at Y = 30.
+The core needed to pull through a smaller opening. The corresponding
+error in the lower grip was visible only by probing in the opposite
+direction.
+
+[Form](form.omg) now selects the three grip regions for the tapered
+cavity in [Fabrica](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/parting.omg).
+The tip, parting and control datums stay fixed. Blend into the center
+stem across Z = 10…22, ending the selection at |X| = 31. Blend into
+the side grips across Z = −10…3 and |X| = 39…49. With full weight the
+nominal offset increases 0.05 mm for every mm of draw from the inner
+lip through 6.5 mm, followed by a 9.5 mm runout. The inside of the stem
+keeps its taper through the shoulder return and around the end.
+
+At Z = 6 the lower wing turns into the palm about 10 mm below the
+joint. A 5 mm runout left a reverse ledge near X = 52, Y = 10…14.
+Only the tall roots need the full length of that return. Blend from
+full length at Z ≤ 15 to the shorter tip selection at Z ≥ 31. At the
+tips and center grip weight the taper fully through 5.5 mm on either
+side of the parting surface, then reduce its weight over 5 mm.
+
+[Finished-solid checks](../feature_checks.omg) use the midpoint of the
+mating surfaces at (|X|, Z) of (17, 36) and (12, 60), then subtract
+the overlap to find the inner lip plane. From X = 0 cast to each side
+at six depths, 1 through 6 mm from the lip into each half. The first
+entry and exit must span at least the nominal skin in that direction.
+Require the opening to narrow by at least tan(1°) mm per mm into the
+cavity at those sections. Both sides must pass. The earlier part met
+the grip and parting checks but fails `GRIP_CORE`. At Z = 36 the
+upper half-width increased by 0.339 mm between depths 3 and 4 mm.
+With the revised core the smallest one-step narrowing across
+all eight sets of rays was 0.057 mm.
+
+The isolated change increased the volume of the two STL shells from
+105,751 to 108,918 mm³. This adds 3.29 g at an assumed solid ABS density
+of 1.04 g/cm³. Sum `dot(a, cross(b, c)) / 6` over all oriented STL triangles
+(a, b, c) on each shell. The visible contour stayed fixed in an
+independent comparison. Decode the original and revised FCAD files,
+intersect with integer Z planes from −10 to 76, then take exterior
+Y at integer X from −80 to 80. The same 5,701 upper and 6,022 lower
+hits agreed with section endpoints rounded to 0.001 mm.
+
+The choice also reflects a local comparison of pull obstructions.
+Take each finished STL triangle whose centroid falls in a grip
+(|X| ≥ 45 and Z ≥ 0, or |X| < 24.5 and Z ≥ 28). From the centroid cast
+in the Y direction facing out of that surface. Skip surfaces parallel
+to the axis. Where the ray meets material ahead, accumulate the triangle
+area and its projection onto XZ. These are sampled sums over both shells.
+Projections may overlap. Values here apply to the isolated grip revision.
+
+| Return | Added ABS (g) | Blocked (mm²) | Projected (mm²) |
+| --- | ---: | ---: | ---: |
+| Previous core | 0 | 3,348 | 647 |
+| 5.5 mm reach and 5 mm runout | 3.08 | 1,163 | 105 |
+| 6.5 mm reach and 9.5 mm runout throughout | 4.36 | 879 | 47 |
+| Long return at wing roots | 3.29 | 904 | 47 |
+
+The original area-stratified screen (5104) found zero blocked rays
+among 81 lower-shell samples for this revision. In the same geometry,
+1,040 lower-grip face centroids were blocked. The stepped return,
+grip roots and portions of the lower wings still need attention.
+Inspect the complete pull report, local wall thickness, mass and
+shrinkage before tool design.
+
 ## Parting through the arches
 
 The common elevation grid in [controller_compile.omg](../../controller_compile.omg)
@@ -100,3 +307,64 @@ shrinkage or part tolerance. For a negative control use both cages and
 the unblended inverse distance field from `74f2f884`. The projected tip
 lengths alone miss the seam error. Inspect shoulder and arch tangents
 in the oblique and side views too.
+
+## Rounding the three grip ends
+
+The grip meridians at the center tip were about 2 mm apart. A 1 mm
+section pitch therefore picked up nearly straight runs alternating
+with turns of 15–18°. Fitting the projected Z extrema alone left a
+second flat near |X| = 67 mm on the outer grips.
+
+Adjust the X,Z coordinates of the paired rim and both tangent rows
+together. Keep X symmetry, the board frame, the Y profiles and the
+arch landing probes. [tips.omg](tips.omg) uses [four-point interpolation](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/sections/refine.omg)
+on ten angular edges at each grip on four rows around the parting cut.
+The inserted 120 points bring the shared master from 7,936 to 8,176
+triangles. The same surface drives the cavity and both sides of the lap.
+The tangent loops retain their indices. Verify both offsets and the
+final joint after changing these rows.
+
+These are the raw [archived comparisons](../../qualification/shape/metrology.omg)
+on the isolated grip change. The prior columns use the two preceding
+cages without local subdivision. Use the 17 stations of each original
+outline without a rigid fit. 6102 is RMS displacement in mm and 6105
+is maximum absolute disagreement in signed turn in degrees.
+
+| Shell | Grip | Prior RMS | New RMS | Prior turn | New turn |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Upper | Left | 0.256 | 0.222 | 7.63 | 6.71 |
+| Upper | Right | 0.311 | 0.284 | 15.93 | 10.43 |
+| Upper | Center | 0.253 | 0.231 | 14.27 | 8.50 |
+| Lower | Left | 0.251 | 0.224 | 14.99 | 10.69 |
+| Lower | Right | 0.259 | 0.237 | 13.05 | 7.13 |
+| Lower | Center | 0.281 | 0.280 | 16.18 | 10.90 |
+
+Four turn checks remain above 8°. At X = −6 mm the archived upper Z
+triple is (72.164, 73.267, 74.348), the lower (72.238, 73.600, 74.296).
+The turns are −0.58° and −18.88°. No single common turn can lie within
+8° of both. The finished projections can differ because the two halves
+terminate at different elevations. At |X| = 63 mm on the upper part
+alone, the two mirrored archived turns are −15.77° and 0°. Matching
+both within 8° would constrain a symmetric part to about 0.23° of
+angular freedom at this station. Neither scan uncertainty nor a
+physical asymmetry this local has been established.
+
+For a sensitivity study, evaluate all 17−2h triples with indices
+(i−h, i, i+h), at h = 1, 2 and 3. Take the arctangent of each Z
+increment divided by h in mm and subtract the first angle from the
+second. Compare the same triple on the part and archive. Keep all
+phases of the wider samples. Upper right peak errors are 10.43°,
+6.29° and 5.11°. Lower center errors are 10.90°, 11.31° and 10.42°.
+A wider baseline can explain some peaks and still leave a broad
+disagreement. Keep the original 1 mm comparison and obtain independent
+sections before altering the common rim to follow those peaks.
+
+Using the upper stations in [the arch study](#parting-through-the-arches),
+average the mirrored outermost plan coordinates and compare against
+the same averages from the archived upper. Center half-width RMS fell
+from 0.193 to 0.166 mm, inner wing from 0.463 to 0.385 mm and outer
+wing from 0.118 to 0.101 mm. The arch Z RMS rose from 0.212 to 0.308 mm,
+peaking at 0.615 mm at |X| = 47 mm. Retain all 17 gap probes and review
+the arch from below. A closer arch outline in a separate trial increased
+the lower return's inward reversal near Z = 0. These are local shape
+comparisons. They do not establish positive draft or tool release.
