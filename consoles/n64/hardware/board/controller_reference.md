@@ -21,6 +21,10 @@ The PCB file SHA-256 is `31c4876dde37f904d0ab3fa47077fd844c3e556ece14075b07ad706
 * The other six H holes are Ø2.2 mm. The [machined locating pins](../../../../tools/n64_cad_compile/qualification/joints/README.md) use H2 at (63.107, 17.845) and H7 at (110.539, 18.826) from the underside. The reference identifies both as nonplated mounting holes. Confirm neither is reserved for donor components or flexible membranes. H1 and H6 retain their clamping screws. J1 has two Ø4.3 mm nonplated holes on 40 mm centres and a socket centre at (70.069, 51.05). The gauge omits all plated slots and contacts.
 * Confirm the actual controller revision before fitting. Measure stock thickness, both wing gaps, shoulder heights, connector travel and membrane compression on a donor. Verify the board sits without bending when the screws are tightened.
 
+## Check the reduced circuit against the gauge
+
+The reduced circuit uses positive Y toward the rear of the controller. Its three rectangular notches approximate the mechanical edge. A trace can pass that board's rule checks while crossing the true edge. The centre cut reaches Y = 12.0 mm. The ground return now runs at Y = 13.4 mm. C-right turns inboard of the sloping rear edge and C-up clears H4. For an independent check, export the reduced circuit to KiCad, replace its Edge.Cuts with the gauge lines and arcs translated by (−75.578, −63.844) mm, and check copper-to-edge clearance at 0.5 mm. Do not duplicate the drills. This overlay checks fit of the reduced artwork only. It cannot qualify the upstream electrical project.
+
 ## Regenerate and check the unpowered gauge CAM
 
 From the Nostalgia root with KiCad 9.0.2, copy the gauge to an empty build directory to keep KiCad's project state local.
