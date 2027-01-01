@@ -1,6 +1,6 @@
 # Compiled mechanical parts
 
-Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_cad_compile/README.md) to regenerate these nine FCAD v2 assets. Edit the authoring inputs in the [console](../console/README.md) and [controller](../controller/README.md) guides. Each Omega module embeds a compact binary mesh as Base64, with floating-point millimetre coordinates and encoded shading normals.
+Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_cad_compile/README.md) to regenerate these FCAD v2 assets. Edit the authoring inputs in the [console](../console/README.md) and [controller](../controller/README.md) guides. Each Omega module embeds a compact binary mesh as Base64, with floating-point millimetre coordinates and encoded shading normals.
 
 | Part | Lower or power | Upper or reset |
 | --- | --- | --- |
@@ -10,5 +10,7 @@ Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_ca
 | Separate links under the deck | [SW1 power](n64_power_link_asset.omg) | [SW2 reset](n64_reset_link_asset.omg) |
 
 The [directional rocker](n64_ctrl_dpad_asset.omg) is a separate moving part. Its [compiler](../../../../../tools/n64_cad_compile/controller/dpad.omg) cuts all four arrows and the central thumb well into the solid.
+
+The [four stick components](controls/) share the same [joint, gate and seat](../../../../../tools/n64_cad_compile/controller/controls/README.md) as the export CLI.
 
 The [part manifest](../../manufacturing/parts.omg) reads sizes and mesh counts from the current assets. The [3MF exporter](../../manufacturing/nus_cad.omg) rejoins split shading vertices at identical positions within each console half. Refer to the [workbench exports](../../../../../apps/workbench/nus001/README.md) for prototype output and to [provenance](../../PROVENANCE.md) for measurement limits.
