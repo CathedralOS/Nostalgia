@@ -11,5 +11,5 @@
   - `fabrica/` (migrated into `consoles/ps1/hardware/` and `apps/workbench/scph1001/`)
 - **Migration notes:**
   - Core console package renamed from `yaroze_core` + `yaroze_lab` into unified `nostalgia_console_ps1` (`consoles/ps1/build.omg`), honoring Nostalgia's uniform console exterior (`console.omg`, `core/`, `state/`, `hardware/`, `tests/`).
-  - `Silicon` dependencies re-anchored to `../../../Silicon/{core, memory, execution, interconnects, processors/mips}`.
+  - `Silicon` dependencies re-anchored to `../../../Silicon/{core, memory, execution, interconnects, processors/mips}` — pure MIPS I COP2 GTE silicon (`gte.omg`, `gte/{state,arithmetic,transform}.omg`) and `MipsTier2GtePack` live in `Silicon/processors/mips/`, while `consoles/ps1/core/io/gte.omg` wraps it strictly for the non-canonical HD-only PGXP presentation cache, and PS1 MMIO snapshots/watchpoints are configured on the board side in `consoles/ps1/core/console.omg`.
   - Strictly freestanding (`reaches none`, zero `crashes?`, zero `Unsafe`), passing 100% Psi == native `--compare-tests`.
