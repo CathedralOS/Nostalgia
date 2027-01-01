@@ -62,6 +62,9 @@ data CliOpts {
     det_passes: u32;
     live_pacing: bool8;
     burst_steps: u32;
+    poison: bool8;
+    lifecycle: bool8;
+    stale_check: bool8;
     rolling: [u8; 256];
     rolling_len: u64;
 }
@@ -80,6 +83,7 @@ data AuditRecord {
     rgb_skew: f64;
     white_pct: f64;
     black_pct: f64;
+    magenta_excess_pct: f64;
     rb_cd: u32;
     fps_x10: u32;
     errs: u32;
@@ -90,6 +94,12 @@ data AuditRecord {
     ref_tris: u32;
     cmds: u32;
     phase: u32;
+    ev_count: u32;
+    big_uploads: u32;
+    pcm_zero: u32;
+    pcm_total: u32;
+    life_stage: u32;
+    stale_delta: u32;
     used_gl2: bool8;
     det_diffs: u64;
     det_checks: u32;
@@ -223,29 +233,34 @@ machine write_file_all(path: @[u8], data: @[u8], len: u64) -> bool8
     res
 }
 
-// Run canonical native CPU RDP (`consoles/n64/core`) to `sc.stop_frame` and align VI swap phase (+0..+3) in ONE pass.
+// Run canonical native CPU RDP (`consoles/n64/core`) to `sc.stop_frame`, align VI swap phase (+0..+3),
+// and optionally check whether `wgpu_640x480` snapped back to an older frame (`-2`, `-10`, `-30`).
 machine run_native_cpu_ref(
     rom: @[u8],
     rom_len: u64,
     sc: @|met|::AuditScript,
+    stale_check: bool8,
     rdram: @mutable [u8],
     hidden: @mutable [u8],
     sram: @mutable [u8],
     raw_fb: @mutable [u8],
     wgpu_640x480: @[u8],
     cand_640x480: @mutable [u8],
+    hist_3x640: @mutable [u8],
     out_640x480: @mutable [u8],
     out_tris: @mutable u32,
     out_st: @mutable |met|::AuditDiffStats,
-    out_phase: @mutable u32
+    out_phase: @mutable u32,
+    out_stale_delta: @mutable u32
 ) -> bool8
     reaches none
 {
+    $out_stale_delta = 0u32;
     let clen: u64 = match rom_len <= rom.length { true -> rom_len, false -> rom.length };
     let ok: bool8 = (clen >= 4096u64) && (rdram.length >= 8_388_608u64) && (hidden.length >= 1_048_576u64) && (sram.length >= 131_072u64);
     transition ok {
         false -> false,
-        true -> run_core(@rom[..clen], sc, rdram, hidden, sram, raw_fb, wgpu_640x480, cand_640x480, out_640x480, out_tris, out_st, out_phase)
+        true -> run_core(@rom[..clen], sc, stale_check, rdram, hidden, sram, raw_fb, wgpu_640x480, cand_640x480, hist_3x640, out_640x480, out_tris, out_st, out_phase, out_stale_delta)
     }
 
     machine zero_u8(b: @mutable [u8], i: u64) requires i <= b.length terminates by b.length - i reaches none {
@@ -268,16 +283,19 @@ machine run_native_cpu_ref(
     machine run_core(
         rom_s: @[u8],
         sc: @|met|::AuditScript,
+        stale_check: bool8,
         rdram: @mutable [u8],
         hidden: @mutable [u8],
         sram: @mutable [u8],
         raw_fb: @mutable [u8],
         wgpu_640x480: @[u8],
         cand_640x480: @mutable [u8],
+        hist_3x640: @mutable [u8],
         out_640x480: @mutable [u8],
         out_tris: @mutable u32,
         out_st: @mutable |met|::AuditDiffStats,
-        out_phase: @mutable u32
+        out_phase: @mutable u32,
+        out_stale_delta: @mutable u32
     ) -> bool8
         reaches none
     {
@@ -286,7 +304,11 @@ machine run_native_cpu_ref(
         zero_u8(sram, 0u64);
         mutable con: |n64_core|::N64Console = |n64_core|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
         _ = |n64_core|::boot_n64_from_rom(@mutable con, rdram, rom_s);
-        step_loop(@mutable con, rdram, hidden, rom_s, sram, sc, 0u32, sc.stop_frame);
+        let do_st: bool8 = stale_check && (sc.stop_frame >= 40u32) && (hist_3x640.length >= 3_686_400u64);
+        mutable has_h0: bool8 = false;
+        mutable has_h1: bool8 = false;
+        mutable has_h2: bool8 = false;
+        step_loop(@mutable con, rdram, hidden, rom_s, sram, sc, do_st, raw_fb, hist_3x640, @mutable has_h0, @mutable has_h1, @mutable has_h2, 0u32, sc.stop_frame);
         $out_tris = (con.rdp.triangles_drawn & 0xFFFF_FFFFu64) as u32;
         let ok0: bool8 = scan_to_640(@con, @rdram[..], @hidden[..], raw_fb, out_640x480);
         $out_phase = 0u32;
@@ -295,10 +317,56 @@ machine run_native_cpu_ref(
                 $out_st = diff_mid_640(@out_640x480[..], wgpu_640x480);
                 // Check +1, +2, +3 VI frames in-place (zero reboot!) for double/triple-buffered N64 swap alignment.
                 phase_loop(@mutable con, rdram, hidden, rom_s, sram, sc, raw_fb, wgpu_640x480, cand_640x480, out_640x480, out_st, out_phase, 1u32);
+                match do_st && (hist_3x640.length >= 3_686_400u64) {
+                    true -> check_stale_hist(@hist_3x640[..], @out_640x480[..], wgpu_640x480, @$out_st, has_h0, has_h1, has_h2, out_stale_delta),
+                    false -> {}
+                };
             },
             false -> { $out_st = |met|::AuditDiffStats { flagged: true, flag_code: 1u32, .. }; }
         };
         ok0
+    }
+
+    machine check_stale_hist(
+        hist: @[u8],
+        ref_now: @[u8],
+        wgpu: @[u8],
+        cur_st: @|met|::AuditDiffStats,
+        has_30: bool8,
+        has_10: bool8,
+        has_2: bool8,
+        out_delta: @mutable u32
+    )
+        requires hist.length >= 3_686_400u64
+        reaches none
+    {
+        match has_30 {
+            true -> test_old(@hist[0u64..1_228_800u64], ref_now, wgpu, cur_st, 30u32, out_delta),
+            false -> {}
+        };
+        match ($out_delta == 0u32) && has_10 {
+            true -> test_old(@hist[1_228_800u64..2_457_600u64], ref_now, wgpu, cur_st, 10u32, out_delta),
+            false -> {}
+        };
+        match ($out_delta == 0u32) && has_2 {
+            true -> test_old(@hist[2_457_600u64..3_686_400u64], ref_now, wgpu, cur_st, 2u32, out_delta),
+            false -> {}
+        };
+
+        machine test_old(old_f: @[u8], ref_now: @[u8], wgpu: @[u8], cur_st: @|met|::AuditDiffStats, delta: u32, out_d: @mutable u32) reaches none {
+            let moved: |met|::AuditDiffStats = diff_mid_640(old_f, ref_now);
+            match moved.mae > 4.0 {
+                true -> {
+                    let vs_old: |met|::AuditDiffStats = diff_mid_640(old_f, wgpu);
+                    let snapped: bool8 = ((vs_old.mae + 1.5) < cur_st.mae) || (vs_old.ssim > (cur_st.ssim + 0.015));
+                    match snapped {
+                        true -> { $out_d = delta; },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
     }
 
     machine phase_loop(
@@ -381,6 +449,12 @@ machine run_native_cpu_ref(
         rom_s: @[u8],
         sram: @mutable [u8],
         sc: @|met|::AuditScript,
+        do_st: bool8,
+        raw_fb: @mutable [u8],
+        hist_3x640: @mutable [u8],
+        has_h0: @mutable bool8,
+        has_h1: @mutable bool8,
+        has_h2: @mutable bool8,
         f: u32,
         lim: u32
     )
@@ -390,7 +464,7 @@ machine run_native_cpu_ref(
     {
         transition f < lim {
             false -> {},
-            true -> step_one(con, rdram, hidden, rom_s, sram, sc, f, lim)
+            true -> step_one(con, rdram, hidden, rom_s, sram, sc, do_st, raw_fb, hist_3x640, has_h0, has_h1, has_h2, f, lim)
         }
     }
 
@@ -401,6 +475,12 @@ machine run_native_cpu_ref(
         rom_s: @[u8],
         sram: @mutable [u8],
         sc: @|met|::AuditScript,
+        do_st: bool8,
+        raw_fb: @mutable [u8],
+        hist_3x640: @mutable [u8],
+        has_h0: @mutable bool8,
+        has_h1: @mutable bool8,
+        has_h2: @mutable bool8,
         f: u32,
         lim: u32
     )
@@ -417,7 +497,19 @@ machine run_native_cpu_ref(
         };
         _ = |n64_core|::set_controller_input(con, 0u64, ctrl);
         _ = |n64_core|::run_n64_until_frame(con, rdram, hidden, rom_s, sram, 2_000_000u64);
-        step_loop(con, rdram, hidden, rom_s, sram, sc, f + 1u32, lim);
+        let nf: u32 = f + 1u32;
+        match do_st && (hist_3x640.length >= 3_686_400u64) {
+            true -> {
+                match {
+                    (lim >= 30u32) && (nf == (lim - 30u32)) -> { $has_h0 = scan_to_640(@$con, @rdram[..], @hidden[..], raw_fb, @mutable hist_3x640[0u64..1_228_800u64]); },
+                    (lim >= 10u32) && (nf == (lim - 10u32)) -> { $has_h1 = scan_to_640(@$con, @rdram[..], @hidden[..], raw_fb, @mutable hist_3x640[1_228_800u64..2_457_600u64]); },
+                    (lim >= 2u32) && (nf == (lim - 2u32)) -> { $has_h2 = scan_to_640(@$con, @rdram[..], @hidden[..], raw_fb, @mutable hist_3x640[2_457_600u64..3_686_400u64]); },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        step_loop(con, rdram, hidden, rom_s, sram, sc, do_st, raw_fb, hist_3x640, has_h0, has_h1, has_h2, nf, lim);
     }
 }
 
@@ -431,6 +523,9 @@ machine parse_cli(opts: @mutable CliOpts)
     opts.det_passes = 1u32;
     opts.live_pacing = false;
     opts.burst_steps = 3u32;
+    opts.poison = false;
+    opts.lifecycle = false;
+    opts.stale_check = false;
     opts.rolling_len = 0u64;
     loop_arg(opts, 1u64)
 
@@ -499,6 +594,9 @@ machine parse_cli(opts: @mutable CliOpts)
             eq_bytes(arg, "--native-only") -> { o.native_only = true; },
             eq_bytes(arg, "--no-native-ref") -> { o.no_native_ref = true; },
             eq_bytes(arg, "--live-pacing") -> { o.live_pacing = true; },
+            eq_bytes(arg, "--poison") -> { o.poison = true; },
+            eq_bytes(arg, "--lifecycle") -> { o.lifecycle = true; },
+            eq_bytes(arg, "--stale-check") -> { o.stale_check = true; },
             eq_bytes(arg, "--burst") && has_next -> {
                 let bv: u64 = parse_u64_ascii(@v[..vl_c]);
                 o.burst_steps = match { bv < 1u64 -> 1u32, bv > 8u64 -> 8u32, _ -> (bv & 0xFFu64) as u32 };
@@ -570,6 +668,30 @@ machine print_record_line(rec: @AuditRecord)
     write_u64(rec.flag_code as u64);
     |console|::Console::write(" ph=+");
     write_u64(rec.phase as u64);
+    |console|::Console::write(" ev=");
+    write_u64(rec.ev_count as u64);
+    |console|::Console::write(" big=");
+    write_u64(rec.big_uploads as u64);
+    |console|::Console::write(" mag=");
+    write_f64_2(rec.magenta_excess_pct);
+    |console|::Console::write("% pcm0=");
+    write_u64(rec.pcm_zero as u64);
+    |console|::Console::write("/");
+    write_u64(rec.pcm_total as u64);
+    match rec.life_stage > 0u32 {
+        true -> {
+            |console|::Console::write(" life=");
+            write_u64(rec.life_stage as u64);
+        },
+        false -> {}
+    };
+    match rec.stale_delta > 0u32 {
+        true -> {
+            |console|::Console::write(" STALE=-");
+            write_u64(rec.stale_delta as u64);
+        },
+        false -> {}
+    };
     match rec.det_checks > 0u32 {
         true -> {
             |console|::Console::write(" det=");
@@ -608,6 +730,9 @@ machine run_one_audit(
     det_passes: u32,
     live_pacing: bool8,
     burst_steps: u32,
+    poison: bool8,
+    lifecycle: bool8,
+    stale_check: bool8,
     html_buf: @[u8],
     html_len: u64,
     rom_buf: @mutable [u8],
@@ -661,9 +786,9 @@ machine run_one_audit(
             append_tmp(@mutable tmp_wgpu[..], @mutable tp1, "/tmp/n64_audit_wgpu_", port);
             let tp1_c: u64 = match tp1 <= 64u64 { true -> tp1, false -> 64u64 };
 
-            // 1. Live WebGPU capture on real `site/nus001.html` (optional `b<N>:` live-pacing burst prefix)
+            // 1. Live WebGPU capture on real `site/nus001.html` (optional `p:`, `l:`, `b<N>:` prefixes)
             mutable wgpu_sc_buf: [u8; 512];
-            let wgpu_sc_len: u64 = build_wgpu_script(script, live_pacing, burst_steps, @mutable wgpu_sc_buf[..]);
+            let wgpu_sc_len: u64 = build_wgpu_script(script, live_pacing, burst_steps, poison, lifecycle, @mutable wgpu_sc_buf[..]);
             let wgpu_sc_c: u64 = match wgpu_sc_len <= 512u64 { true -> wgpu_sc_len, false -> 512u64 };
             let c_wgpu: |srv|::BrowserCaptureResult = blocks? |srv|::capture_browser_run(
                 brave, port, html_buf, html_len, @rom_buf[..], rlen, @wgpu_sc_buf[..wgpu_sc_c], sc.stop_frame, scale, false,
@@ -693,15 +818,18 @@ machine run_one_audit(
             mutable ref_tris: u32 = 0u32;
             mutable best_st: |met|::AuditDiffStats = |met|::AuditDiffStats { flagged: true, flag_code: 1u32, .. };
             mutable best_phase: u32 = 0u32;
+            mutable stale_delta: u32 = 0u32;
             match native_only {
                 true -> {
                     cr_r = run_native_cpu_ref(
-                        @rom_buf[..], rlen, @sc, rdram, hidden, sram, raw_buf,
-                        @crop_wgpu[..], idat_buf, crop_ref, @mutable ref_tris, @mutable best_st, @mutable best_phase
+                        @rom_buf[..], rlen, @sc, stale_check, rdram, hidden, sram, raw_buf,
+                        @crop_wgpu[..], idat_buf, trip_rgba, crop_ref, @mutable ref_tris, @mutable best_st, @mutable best_phase, @mutable stale_delta
                     );
                     let real_outlier: bool8 = !cr_r
                         || (best_st.ssim < 0.72)
                         || (best_st.rgb_skew > 18.0)
+                        || (best_st.magenta_excess_pct > 1.5)
+                        || (stale_delta > 0u32)
                         || ((best_st.white_pct > 70.0) && (best_st.edge_ref > 8.0))
                         || ((best_st.black_pct > 97.0) && (best_st.edge_ref > 5.0));
                     // Auto-confirm genuine outliers using exact 3D-CRT WebGL2 canonical CPU RDP!
@@ -774,7 +902,8 @@ machine run_one_audit(
             let missing_telem: bool8 = !c_wgpu.got_telemetry || (c_wgpu.frame < sc.stop_frame);
             let final_fc: u32 = best_st.flag_code
                 | (match missing_telem { true -> 64u32, false -> 0u32 })
-                | (match det_diffs > 0u64 { true -> 128u32, false -> 0u32 });
+                | (match det_diffs > 0u64 { true -> 128u32, false -> 0u32 })
+                | (match stale_delta > 0u32 { true -> 256u32, false -> 0u32 });
             rec.ok = cr_r && cr_w && !missing_telem;
             rec.flagged = best_st.flagged || !rec.ok || (tot_errs > 0u32) || (final_fc != 0u32);
             rec.flag_code = final_fc;
@@ -786,6 +915,7 @@ machine run_one_audit(
             rec.rgb_skew = best_st.rgb_skew;
             rec.white_pct = best_st.white_pct;
             rec.black_pct = best_st.black_pct;
+            rec.magenta_excess_pct = best_st.magenta_excess_pct;
             rec.rb_cd = c_wgpu.rb_cd;
             rec.fps_x10 = c_wgpu.fps_x10;
             rec.errs = tot_errs;
@@ -796,6 +926,12 @@ machine run_one_audit(
             rec.ref_tris = ref_tris;
             rec.cmds = c_wgpu.cmds;
             rec.phase = best_phase;
+            rec.ev_count = c_wgpu.ev_count;
+            rec.big_uploads = c_wgpu.big_uploads;
+            rec.pcm_zero = c_wgpu.pcm_zero;
+            rec.pcm_total = c_wgpu.pcm_total;
+            rec.life_stage = c_wgpu.life_stage;
+            rec.stale_delta = stale_delta;
             rec.used_gl2 = used_gl2;
             rec.det_diffs = det_diffs;
             rec.det_checks = det_checks;
@@ -816,31 +952,45 @@ machine run_one_audit(
     };
     print_record_line(@$rec);
 
-    machine build_wgpu_script(orig: @[u8], live_pacing: bool8, burst_steps: u32, dst: @mutable [u8]) -> u64 reaches none {
+    machine build_wgpu_script(orig: @[u8], live_pacing: bool8, burst_steps: u32, poison: bool8, lifecycle: bool8, dst: @mutable [u8]) -> u64 reaches none {
+        mutable p: u64 = 0u64;
+        match poison {
+            true -> {
+                put_b(dst, @mutable p, 112u8); // 'p'
+                put_b(dst, @mutable p, 58u8);  // ':'
+            },
+            false -> {}
+        };
+        match lifecycle {
+            true -> {
+                put_b(dst, @mutable p, 108u8); // 'l'
+                put_b(dst, @mutable p, 58u8);  // ':'
+            },
+            false -> {}
+        };
         let already_b: bool8 = (orig.length > 0u64) && (b_at(orig, 0u64) == 98u8);
-        let add_b: bool8 = live_pacing && !already_b && (burst_steps > 1u32) && (burst_steps <= 8u32);
-        transition add_b {
-            false -> copy_fixed(dst, orig),
-            true -> emit_b(orig, burst_steps, dst)
+        match live_pacing && !already_b && (burst_steps > 1u32) && (burst_steps <= 8u32) {
+            true -> {
+                put_b(dst, @mutable p, 98u8); // 'b'
+                put_b(dst, @mutable p, (burst_steps as u8) + 48u8);
+                put_b(dst, @mutable p, 58u8); // ':'
+            },
+            false -> {}
+        };
+        cp_tail(dst, @mutable p, orig, 0u64);
+        p
+
+        machine put_b(d: @mutable [u8], pos: @mutable u64, ch: u8) reaches none {
+            let k: u64 = $pos;
+            set_b(d, k, ch);
+            match k < d.length { true -> { $pos = k + 1u64; }, false -> {} };
         }
-        machine emit_b(orig: @[u8], burst_steps: u32, dst: @mutable [u8]) -> u64
-            requires burst_steps <= 8u32
-            reaches none
-        {
-            set_b(dst, 0u64, 98u8); // 'b'
-            set_b(dst, 1u64, (burst_steps as u8) + 48u8);
-            set_b(dst, 2u64, 58u8); // ':'
-            let rem_cap: u64 = match dst.length >= 3u64 { true -> dst.length - 3u64, false -> 0u64 };
-            let n: u64 = match orig.length <= rem_cap { true -> orig.length, false -> rem_cap };
-            cp_off(dst, orig, 0u64, n);
-            3u64 +| n
+        machine cp_tail(d: @mutable [u8], pos: @mutable u64, s: @[u8], i: u64) requires i <= s.length terminates by s.length - i reaches none {
+            transition i < s.length { false -> {}, true -> cs_t(d, pos, s, i) }
         }
-        machine cp_off(d: @mutable [u8], s: @[u8], i: u64, n: u64) requires i <= n terminates by n - i reaches none {
-            transition i < n { false -> {}, true -> cs_o(d, s, i, n) }
-        }
-        machine cs_o(d: @mutable [u8], s: @[u8], i: u64, n: u64) requires i < n terminates by n - i reaches none {
-            set_b(d, i +| 3u64, b_at(s, i));
-            cp_off(d, s, i + 1u64, n);
+        machine cs_t(d: @mutable [u8], pos: @mutable u64, s: @[u8], i: u64) requires i < s.length terminates by s.length - i reaches none {
+            put_b(d, pos, s[i]);
+            cp_tail(d, pos, s, i + 1u64);
         }
     }
 
@@ -1238,6 +1388,9 @@ machine run_manifest_batch(
                             opts.det_passes,
                             opts.live_pacing,
                             opts.burst_steps,
+                            opts.poison,
+                            opts.lifecycle,
+                            opts.stale_check,
                             html_buf, html_len, rom_buf, rdram, hidden, sram,
                             png_buf, idat_buf, raw_buf, full_wgpu, full_gl2, crop_ref, crop_wgpu, trip_rgba,
                             @mutable recs[idx]
@@ -1592,6 +1745,9 @@ public machine main()
                         opts.det_passes,
                         opts.live_pacing,
                         opts.burst_steps,
+                        opts.poison,
+                        opts.lifecycle,
+                        opts.stale_check,
                         html_buf, html_len, rom_buf,
                         @mutable emu[0u64..8_388_608u64],
                         @mutable emu[8_388_608u64..9_437_184u64],
@@ -1772,6 +1928,9 @@ public machine main()
                             opts.det_passes,
                             opts.live_pacing,
                             opts.burst_steps,
+                            opts.poison,
+                            opts.lifecycle,
+                            opts.stale_check,
                             html_buf, html_len, rom_buf, rdram, hidden, sram,
                             png_buf, idat_buf, raw_buf, full_wgpu, full_gl2, crop_ref, crop_wgpu, trip_rgba,
                             @mutable recs[0u64]

@@ -975,8 +975,9 @@ public machine l2_prepare_frame(
             let cc: u64 = session.bufs.ready_cmd_ring.cmd_count;
             let rom_h: u32 = session.app.rom_hash;
             let boot_g: u32 = session.app.boot_gen;
-            let need_state: bool8 = (eff_scale != session.l2_last_scale) || (rom_h != session.l2_last_rom_hash) || (boot_g != session.l2_last_boot_gen);
-            let force_state: bool8 = !need_state && session.app.l2_force_state_upload && has_new_cmds;
+            let need_full_reset: bool8 = (rom_h != session.l2_last_rom_hash) || (boot_g != session.l2_last_boot_gen) || session.app.l2_needs_full_sync;
+            let scale_changed: bool8 = !need_full_reset && (eff_scale != session.l2_last_scale);
+            let force_state: bool8 = !need_full_reset && session.app.l2_force_state_upload && has_new_cmds;
             match has_new_cmds {
                 true -> {
                     session.app.ready_cmd_ring_fresh = false;
@@ -984,8 +985,9 @@ public machine l2_prepare_frame(
                 },
                 false -> {}
             };
-            match need_state {
+            match need_full_reset {
                 true -> {
+                    session.app.l2_needs_full_sync = false;
                     session.l2_has_hd_frame = false;
                     session.l2_hidden_seeded = false;
                     session.l2_last_rom_hash = rom_h;
@@ -997,7 +999,18 @@ public machine l2_prepare_frame(
                     session.l2_state_flip = 0u32;
                     session.l2_last_scale = eff_scale;
                 },
-                false -> {}
+                false -> {
+                    match scale_changed {
+                        true -> {
+                            // Scale toggle (4x <-> 2x <-> 1x) on the same live ROM keeps authoritative
+                            // GPU RDRAM & `l2_gpu_fb_starts` intact and only invalidates HD slots so the
+                            // GPU reseeds from live GPU RDRAM instead of overwriting it with stale CPU RDRAM!
+                            session.l2_hd_slots_dirty = true;
+                            session.l2_last_scale = eff_scale;
+                        },
+                        false -> {}
+                    };
+                }
             };
             copy_vi_params(@session.bufs.vi_params[..], @mutable session.l2_params[..], 0u64);
             let rdram_ptr: u32 = address_of(@session.bufs.rdram) as u32;
@@ -1045,10 +1058,10 @@ public machine l2_prepare_frame(
 
                     |l2d|::l2_plan_reset(@mutable session.l2_plan, true, out_w, out_h);
                     let hidden_dirty: bool8 = |ui|::take_hidden_dirty(@mutable session.app);
-                    let upload_hidden: bool8 = need_state || !session.l2_hidden_seeded || hidden_dirty;
+                    let upload_hidden: bool8 = need_full_reset || !session.l2_hidden_seeded || hidden_dirty;
                     mutable inv_hd_slots: bool8 = session.l2_hd_slots_dirty;
                     session.l2_hd_slots_dirty = false;
-                    match need_state {
+                    match need_full_reset {
                         true -> {
                             session.l2_gpu_fb_starts = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
                             session.l2_gpu_fb_ends = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1081,6 +1094,20 @@ public machine l2_prepare_frame(
                             );
                             let evicted: bool8 = any_fb_evicted(@prev_s, @session.l2_gpu_fb_starts);
                             inv_hd_slots = inv_hd_slots || evicted;
+                            match session.app.audit_active {
+                                true -> {
+                                    match evicted {
+                                        true -> { session.app.audit_evict_count = session.app.audit_evict_count +% 1u32; },
+                                        false -> {}
+                                    };
+                                    let up_b: u64 = sum_upload_lens(@d_lens[..], 0u64, n_ranges, 0u64);
+                                    match up_b >= 4_194_304u64 {
+                                        true -> { session.app.audit_big_upload_count = session.app.audit_big_upload_count +% 1u32; },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
                             add_dirty_rdram_uploads(@mutable session.l2_plan, rdram_ptr, @d_starts[..], @d_lens[..], 0u64, n_ranges);
                             match force_state {
                                 true -> |l2d|::l2_plan_add_upload(@mutable session.l2_plan, 4u32, state_in_off, state_ptr, 4608u32),
@@ -1103,6 +1130,15 @@ public machine l2_prepare_frame(
                         @mutable session.l2_gpu_fb_ends,
                         @mutable session.l2_gpu_fb_cursor
                     );
+                    match session.app.audit_active && session.app.audit_poison_gpu_fbs {
+                        true -> |ui|::poison_stale_gpu_fbs(
+                            @session.app,
+                            @mutable session.bufs,
+                            @session.l2_gpu_fb_starts,
+                            @session.l2_gpu_fb_ends
+                        ),
+                        false -> {}
+                    };
                     let vi_flags: u32 = compute_vi_hd_flags(
                         @session.l2_gpu_fb_starts,
                         @session.l2_gpu_fb_ends,
@@ -1135,7 +1171,7 @@ public machine l2_prepare_frame(
                     session.l2_params[14u64] = out_w;
                     session.l2_params[15u64] = out_h;
                     |l2d|::l2_plan_reset(@mutable session.l2_plan, true, out_w, out_h);
-                    match need_state {
+                    match need_full_reset {
                         true -> {
                             |l2d|::l2_plan_add_upload(@mutable session.l2_plan, 4u32, 0u32, state_ptr, 4608u32);
                             |l2d|::l2_plan_add_upload(@mutable session.l2_plan, 4u32, 4608u32, state_ptr, 4608u32);
@@ -1152,8 +1188,23 @@ public machine l2_prepare_frame(
                                 @mutable d_lens[..],
                                 6u64
                             );
-                            match any_fb_evicted(@prev_s, @session.l2_gpu_fb_starts) {
+                            let evicted: bool8 = any_fb_evicted(@prev_s, @session.l2_gpu_fb_starts);
+                            match evicted {
                                 true -> { session.l2_hd_slots_dirty = true; },
+                                false -> {}
+                            };
+                            match session.app.audit_active {
+                                true -> {
+                                    match evicted {
+                                        true -> { session.app.audit_evict_count = session.app.audit_evict_count +% 1u32; },
+                                        false -> {}
+                                    };
+                                    let up_b: u64 = sum_upload_lens(@d_lens[..], 0u64, n_ranges, 0u64);
+                                    match up_b >= 4_194_304u64 {
+                                        true -> { session.app.audit_big_upload_count = session.app.audit_big_upload_count +% 1u32; },
+                                        false -> {}
+                                    };
+                                },
                                 false -> {}
                             };
                             add_dirty_rdram_uploads(@mutable session.l2_plan, rdram_ptr, @d_starts[..], @d_lens[..], 0u64, n_ranges);
@@ -1178,9 +1229,12 @@ public machine l2_prepare_frame(
                     session.l2_params[15u64] = 240u32;
                     |l2d|::l2_plan_reset(@mutable session.l2_plan, true, 320u32, 240u32);
                     let hidden_dirty: bool8 = |ui|::take_hidden_dirty(@mutable session.app);
-                    let upload_hidden: bool8 = need_state || !session.l2_hidden_seeded || hidden_dirty;
-                    match need_state {
+                    let upload_hidden: bool8 = need_full_reset || !session.l2_hidden_seeded || hidden_dirty;
+                    match need_full_reset {
                         true -> {
+                            session.l2_gpu_fb_starts = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                            session.l2_gpu_fb_ends = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                            session.l2_gpu_fb_cursor = 0u32;
                             |l2d|::l2_plan_add_upload(@mutable session.l2_plan, 4u32, 0u32, state_ptr, 4608u32);
                             |l2d|::l2_plan_add_upload(@mutable session.l2_plan, 4u32, 4608u32, state_ptr, 4608u32);
                             mutable dummy_s: [u32; 1];
@@ -1220,6 +1274,16 @@ public machine l2_prepare_frame(
             || ((prev_s[3u64] != 0u32) && (cur_s[3u64] == 0u32))
             || ((prev_s[4u64] != 0u32) && (cur_s[4u64] == 0u32))
             || ((prev_s[5u64] != 0u32) && (cur_s[5u64] == 0u32))
+    }
+
+    machine sum_upload_lens(lens: @[u32], i: u64, n: u64, acc: u64) -> u64
+        requires n <= lens.length && i <= n
+        terminates by n - i
+    {
+        transition i < n {
+            false -> acc,
+            true -> sum_upload_lens(lens, i + 1u64, n, acc +| (lens[i] as u64))
+        }
     }
 
     machine compute_vi_hd_flags(
