@@ -30,6 +30,10 @@ The board origin is its front-left corner. Convert micrometres to console millim
 
 ## Front corner shoulders
 
+The case drawing calls for a 260 × 190 mm plan and a 71.40 mm crown in the assembly frame. These are nominal surface targets inherited from the envelope tests. They do not establish overall height on the feet or original manufacturing tolerances. Carry the transverse crown through the grille roll and blend back into the memory door station by Z = 37.2. Offset the rear centre by the available skirt expansion before rounding. On the revision introducing these datums the compiled envelope measures 259.981 × 189.927 mm, with the crown at 71.399 mm. The same 60 withheld sections give 0.211 mm RMS and 0.760 mm peak error.
+
+The [decoded-mesh regression](../../tests_audit.omg) measures six contacts separately with opposed vertical rays 2.90 mm from the screw axes. Each must close within 0.005 mm. The upper tongue reaches 0.865 mm below the seat plane. Earlier bounding-box subtraction mistook that intentional overlap for an interference. Keep the finished-solid separation test and section probes as well.
+
 The [case joint](../../../../../tools/n64_cad_compile/console/apron/joint.omg) uses Fabrica’s stepped parting operation. Split at Y = 30.725 mm. Machine two 1.00 mm returns with 0.20 mm lateral play, 0.48 mm axial clearance and 0.70 mm overlap. The six screw seats at Y = 30.65 mm still set the closed position. The compiler measures separation on both finished shells and allows planar contact only at these seats.
 
 Keep the outer groove 0.34 mm deep on the blank. The 0.10 mm × 45° break on each lip leaves 0.90 mm of flat after parting. The offset cutters use a square reference to preserve the locating surfaces. `CASE_JOINT` checks the machined edges on all four sides. Sections 0.265 and 0.315 mm from the split must show setbacks of 0.075 and 0.025 mm relative to the uninterrupted wall at 0.360 mm. A 0.005 mm allowance covers section angle and mesh precision.
