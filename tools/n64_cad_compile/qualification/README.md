@@ -62,6 +62,7 @@ build/n64-compiler/n64_cad_compile verify
 | 50–52 | Recessed badge seat, wordmark and C inscription |
 | 53 | Stepped parting joint |
 | 54–56 | Rear identification field, raised wordmark and model code |
+| Checks 5201–5204 | [Rear stamp](../controller/controls/rear_legend.omg) width, first backing exit and supplier resolution |
 | Checks 6300–6309 | Drop, interruption, reach and registration to the archived contour |
 | Checks 6310–6311 | Historical fixed targets for the deck face and two seams |
 | Checks 6316–6317 | Connected face and seams at the [finished rim](shape/README.md#reach-the-side-of-the-finished-part) |
@@ -78,6 +79,7 @@ For the patch witness, face and neighbor identify the right and left anchor face
 - Each bearing web is checked at 0.02 mm, one quarter and half the head height from the seat. The outer end of the nominal head has a separate continuity check for a 3 mm radius ring at axes 6 and 7. Measure head protrusion directly. The annular check alone cannot establish it.
 - The r18 trial plan adds 5106 for blocked centroids and 5107 for uncertain orientations. The stratified 5104 may find no obstructions while 5106 records thousands. Both stay in the report. The oriented sample count excludes parallel and uncertain faces.
 - Inspect `build/draw-upper.json` and `build/draw-lower.json` after `qualify`. Match `stl_sha256` against the corresponding shell before following a triangle index. Each [Fabrica diagnostic](https://github.com/CathedralOS/Fabrica/blob/main/source/factory/qualification/README.md) covers every centroid and groups obstructions and unsigned draft by feature. Check parallel and uncertain faces separately. A contact-free distance is an air gap. The tooling plan still needs a draw direction for each slide and release paths between samples.
+- The [process screen](process.omg) probes features 55 and 56 along −Z. Check 5201 uses a nominal flank width at least as large as the 0.22 mm rise. This is a design assumption. Checks 5202 and 5203 compare PA12 and ABS tolerance floors with wall limits after discounting the stamp down to its lowest tagged vertex plane. Check 5204 leaves supplier resolution open. For any 5101 or 5102 failure, look up **both** face indices in the lower shell's feature manifest. Opposing flanks of the same stroke can be narrower than a structural section. These witnesses remain in the original survey with their original limits.
 - The process screen uses 96 area strata and two-sided Y pull. The provisional axial case uses 10 N per screw, factor 2, thread shear 4 MPa and net tension 12 MPa. Mechanical stack and material limits are separate. Run coupons for pilot sizing, pullout and torque. ABS mold draft and obstruction results apply only to the proposed straight-pull tool.
 - `upper-sections.svg` and `lower-sections.svg` show 153 sampled residuals in total. The archive at `ee3d767e` is a quantized historical reconstruction with asymmetric ledges. It supplied some original design stations. Keep this as regression evidence. Only independent metrology can establish actual errors. Blank areas carry no data. Preserve the registration and masks when comparing candidates.
 
