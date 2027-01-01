@@ -6242,14 +6242,72 @@ identical pictures across the two files. Longer flight remains open.
 
 In Wimbledon, P2 joins with Start at 1130. P1 moves to opposite
 sidelines at 3300. Both runs show a game won by the server at 3900
-and continue into the next game. Other selections on both compilations
-and the accuracy of the sound still need verification.
+and continue into the next game. See [racing controls](#racing-controls)
+for Super Monaco GP on Mega Games. Other selections and sound accuracy
+still need verification.
 
 Adding the three responding paths brings the [rolling comparison](#selected-results-after-detune)
 to 1575 differing paths (1535 distinct payloads), 106 matches (102
 payloads), six early stops and 16 inputs outside the candidate set.
 These totals include menus and demos. A response in one game on a
 compilation does not establish playability of the entire cartridge.
+
+## Racing controls
+
+Use [the gameplay recordings](README.md#generate-the-regression-tapes)
+in export NTSC. Sample every 60 fields except for `rev-a` and `rev-b`,
+which use 30. The P1 and first picture columns give field numbers.
+Compare Left with Right within a pair, then check the speedometer,
+track position and lap counter across pairs.
+
+| Game | Pair | Fields | P1 change | First different picture | Different pictures |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Kawasaki Superbike Challenge, retail and beta | `rev-a` | 3600 | 1691 | 1710 | 64 of 120 each |
+| Both revisions | `rev-b` | 3600 | 1691 | None | 0 of 120 each |
+| Retail | `brands` | 7200 | 4071 | 4140 | 52 of 120 |
+| Beta | `brands` | 7200 | 4071 | 4080 | 53 of 120 |
+| Ayrton Senna's Super Monaco GP II | `brazil` | 5400 | 3201 | 3240 | 37 of 90 |
+| Same, later turn | `chicane` | 8400 | 5731 | 5760 | 45 of 140 |
+| Newman Haas IndyCar featuring Nigel Mansell | `surfers-a` | 6000 | 3831 | 3900 | 36 of 100 |
+| Same, stationary | `surfers-b` | 6000 | 3831 | 4140 | 20 of 100 |
+| Top Gear 2 | `gear-b` | 6000 | 3891 | 3900 | 36 of 100 |
+| Same, stationary | `gear-c` | 6000 | 3891 | 3900 | 36 of 100 |
+| Same, earlier start | `gearbox` | 6000 | 2641 | 2700 | 56 of 100 |
+| Mega Games, Super Monaco GP, each path | `monaco` | 4200 | 2301 | 2340 | 24 of 70 |
+| Same, paused | `monaco-pause` | 4200 | 2301 | None | 0 of 70 |
+
+* **Superbike** accelerates with A from 1050. With B both bikes stay
+  at zero. Both `brands` runs continue `rev-a-right` through 3600.
+  At 4800 the retail Left run shows 116 mph while Right is stopped.
+  Each revision shows bike damage later in the lap.
+* **Senna** uses A to advance to Brazil and B from 2500 to accelerate.
+  At 4800 Left shows the starting grid while Right is still qualifying.
+  Both `chicane` runs repeat `brazil-right` through 5400. At 8400
+  Left shows the player in 16th on the grid while Right is still
+  driving the preliminary race at 204 km/h.
+* **IndyCar** reaches ninth place with A held from 2690. At 4140
+  Left runs through the grass at 37 while Right stays on track at
+  142. Substituting B leaves the car at zero even as the wheel turns.
+* **Top Gear 2** uses Up at 825 to enter the race. Holding B or C
+  from 2800 gives identical counts of differing pictures. Only B
+  accelerates. In `gearbox` the last Start press begins at 1430
+  and B starts at 1700. Right rolls over at 3900, recovers and
+  reaches lap two by 6000. Left remains on lap one.
+* **Super Monaco GP** on the [two matching compilations](#compilation-controls)
+  uses Right at 160 and B from 1500. Both directions reach the
+  preliminary results by 3960. Each direction reproduces the same
+  pictures on both files. Adding Start at 1200 leaves the timer
+  frozen and varying PCM ends at 1202. This selection sequence
+  reaches Wimbledon on the local Sega Sports 1 image.
+
+The other pairs in the table have varying PCM through their final
+field, including the stationary controls. Sound accuracy and complete
+races remain open. Count the five newly responding images once each.
+The two Mega Games paths were already counted for Super Thunder Blade.
+The [rolling comparison](#selected-results-after-detune) now has 1580
+differing paths (1540 distinct payloads), 101 matches (97 payloads),
+six early stops and 16 inputs outside the candidate set. This includes
+menus and demos.
 
 ## Remaining groups
 
