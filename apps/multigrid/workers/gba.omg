@@ -1,0 +1,525 @@
+// pool.GridWorkerEntry starts one resident GBA worker per assigned cell. Link slices publish through the cell mailbox.
+use {nostalgia_gba_core}/bus/interrupts.omg as gba_irq;
+use {nostalgia_gba_core}/bus/memory_map.omg;
+use {nostalgia_gba_core}/console.omg as gba_console;
+use {nostalgia_gba_core}/io/cartridge.omg;
+use {nostalgia_gba_core}/io/gpio_rtc.omg;
+use {nostalgia_gba_core}/io/sio.omg as gba_sio;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/memory/unsafe.omg as native_borrow;
+use {silicon_core}/fault.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {system}/wait_wake/wait_wake.omg as system_wait_wake;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use workers/cartridge_config.omg;
+use workers/grid.omg;
+use workers/links.omg;
+use workers/metrics.omg;
+
+machine fill_byte(
+    buf: @mutable [u8],
+    val: u8
+)
+    reaches none
+{
+    loop (buf, 0u64, val);
+
+    machine loop(
+        buf: @mutable [u8],
+        idx: u64,
+        val: u8
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        transition idx < buf.length {
+            false -> {},
+            true -> step(buf, idx, val)
+        }
+    }
+
+    machine step(
+        buf: @mutable [u8],
+        idx: u64,
+        val: u8
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = val;
+        loop (buf, idx + 1u64, val);
+    }
+}
+
+machine demo_gba_keypad(
+    cell: u64,
+    frame_idx: u64
+) -> u16
+    reaches none
+{
+    let phase: u64 = ((frame_idx >> 4u64) +% cell) & 3u64;
+    let dpad: u16 = match phase {
+        0u64 -> |gba_console|::KEY_RIGHT,
+        1u64 -> |gba_console|::KEY_DOWN,
+        2u64 -> |gba_console|::KEY_LEFT,
+        _ -> |gba_console|::KEY_UP
+    };
+    let buttons: u16 = match ((frame_idx +% cell) & 31u64) < 8u64 {
+        true -> |gba_console|::KEY_A,
+        false -> 0u16
+    };
+    dpad | buttons
+}
+
+public machine run_gba_worker(
+    pool: @|pool_state|::WorkerPoolState,
+    cell: u64,
+    context: @|grid|::GridSharedContext
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    let gba_rams: @mutable [|memory_map|::GbaRamBuffers] = |native_borrow|::borrow_slice_mut_at::<|memory_map|::GbaRamBuffers>(
+        context.gba_rams_addr,
+        context.gba_rams_len
+    );
+    let telemetry: @mutable [|grid|::CellTelemetry] = |native_borrow|::borrow_slice_mut_at::<|grid|::CellTelemetry>(context.telemetry_addr, context.telemetry_len);
+    let link_mailboxes: @mutable [|grid|::CellLinkMailbox] = |native_borrow|::borrow_slice_mut_at::<|grid|::CellLinkMailbox>(context.link_mailboxes_addr, context.link_mailboxes_len);
+    let gba_rom: @[u8] = |native_borrow|::borrow_slice_at::<u8>(context.gba_rom_addr, context.gba_rom_len);
+    let gba_bios: @[u8] = |native_borrow|::borrow_slice_at::<u8>(context.gba_bios_addr, context.gba_bios_len);
+    transition cell < gba_rams.length {
+        false -> blocks? |grid|::idle_until_shutdown(pool, 0u64),
+        true -> blocks? check_telem(pool, cell, context, @mutable gba_rams[cell], telemetry, link_mailboxes, gba_bios, gba_rom)
+    }
+
+    machine check_telem(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable [|grid|::CellTelemetry],
+        link_mailboxes: @mutable [|grid|::CellLinkMailbox],
+        bios: @[u8],
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead
+        blocks?
+        terminates?
+    {
+        transition (cell < telemetry.length) && (cell < link_mailboxes.length) {
+            false -> blocks? |grid|::idle_until_shutdown(pool, 0u64),
+            true -> blocks? select_rom_and_boot(pool, cell, context, ram, @mutable telemetry[cell], @mutable link_mailboxes[cell], bios, rom)
+        }
+    }
+
+    machine select_rom_and_boot(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        bios: @[u8],
+        rom_buf: @[u8]
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead
+        blocks?
+        terminates?
+    {
+        transition context.use_rom_table {
+            false -> blocks? boot_and_loop(pool, cell, context, ram, telemetry, mailbox, bios, rom_buf, context.save_kind_id, context.gpio_dev_id),
+            true -> blocks? resolve_table_entry(pool, cell, context, ram, telemetry, mailbox, bios, rom_buf)
+        }
+    }
+
+    machine resolve_table_entry(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        bios: @[u8],
+        arena: @[u8]
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead
+        blocks?
+        terminates?
+    {
+        let entries: @[|grid|::RomEntry] = |native_borrow|::borrow_slice_at::<|grid|::RomEntry>(context.rom_table_addr, context.rom_table_len);
+        transition entries.length > 0u64 {
+            false -> blocks? |grid|::idle_until_shutdown(pool, 0u64),
+            true -> blocks? slice_table_entry(pool, cell, context, ram, telemetry, mailbox, bios, arena, entries)
+        }
+    }
+
+    machine slice_table_entry(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        bios: @[u8],
+        arena: @[u8],
+        entries: @[|grid|::RomEntry]
+    )
+        requires entries.length > 0u64
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let rom_idx: u64 = cell % entries.length;
+        let off: u64 = entries[rom_idx].offset;
+        let rlen: u64 = entries[rom_idx].length;
+        let sk_id: u64 = entries[rom_idx].save_kind_id;
+        let gd_id: u64 = entries[rom_idx].gpio_dev_id;
+        transition (off <= arena.length) && (rlen <= arena.length - off) {
+            false -> blocks? |grid|::idle_until_shutdown(pool, 0u64),
+            true -> blocks? boot_from_arena(pool, cell, context, ram, telemetry, mailbox, bios, arena, off, rlen, sk_id, gd_id)
+        }
+    }
+
+    machine boot_from_arena(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        bios: @[u8],
+        arena: @[u8],
+        off: u64,
+        rlen: u64,
+        sk_id: u64,
+        gd_id: u64
+    )
+        requires off <= arena.length && rlen <= arena.length - off
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let end: u64 = off + rlen;
+        let cell_rom: @[u8] = @arena[off..end];
+        blocks? boot_and_loop(pool, cell, context, ram, telemetry, mailbox, bios, cell_rom, sk_id, gd_id);
+    }
+
+    machine init_gba_sio_link<'m>(
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        context: @|grid|::GridSharedContext,
+        mailbox: @|grid|::CellLinkMailbox
+    )
+        reaches none
+    {
+        match context.link_enabled && mailbox.linked {
+            false -> {},
+            true -> {
+                let players_per_cluster: u64 = |grid|::clamp_link_players(context.link_players);
+                let base: u64 = |grid|::link_cluster_base_cell(context.mode, mailbox.cluster_id, players_per_cluster);
+                console.board.sio.slot_index = mailbox.player_id & 3u64;
+                |links|::attach_cluster_bus_slots(@mutable console.board.sio.link_bus, base, players_per_cluster);
+                let hw_bits: u16 = |links|::sio_hardware_status_bits(mailbox.player_id);
+                console.board.sio.siocnt = (console.board.sio.siocnt & (0xFFFFu16 ^ 0x003Cu16)) | hw_bits;
+            }
+        };
+    }
+
+    machine apply_gba_link_rx<'m>(
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        context: @|grid|::GridSharedContext,
+        mailbox: @mutable |grid|::CellLinkMailbox
+    )
+        reaches none
+    {
+        match context.link_enabled && mailbox.linked && mailbox.rx_deliver {
+            false -> {},
+            true -> {
+                console.board.sio.slot_index = mailbox.player_id & 3u64;
+                _ = |serial_link|::stage_multiplayer_tx(@mutable console.board.sio.link_bus, 0u64, mailbox.peer_tx_words[0u64]);
+                _ = |serial_link|::stage_multiplayer_tx(@mutable console.board.sio.link_bus, 1u64, mailbox.peer_tx_words[1u64]);
+                _ = |serial_link|::stage_multiplayer_tx(@mutable console.board.sio.link_bus, 2u64, mailbox.peer_tx_words[2u64]);
+                _ = |serial_link|::stage_multiplayer_tx(@mutable console.board.sio.link_bus, 3u64, mailbox.peer_tx_words[3u64]);
+                let in_multi: bool8 = ((console.board.sio.rcnt & 0x8000u16) == 0u16) && ((console.board.sio.siocnt & 0x3000u16) == 0x2000u16);
+                match in_multi {
+                    false -> {},
+                    true -> {
+                        console.board.sio.siomulti = mailbox.rx_words;
+                        let hw_bits: u16 = |links|::sio_hardware_status_bits(mailbox.player_id);
+                        let err_bit: u16 = match mailbox.rx_error {
+                            true -> |gba_sio|::SIOCNT_ERROR_FLAG,
+                            false -> 0u16
+                        };
+                        let cleared: u16 = console.board.sio.siocnt & (0xFFFFu16 ^ (0x003Cu16 | |gba_sio|::SIOCNT_START_BUSY | |gba_sio|::SIOCNT_ERROR_FLAG));
+                        console.board.sio.siocnt = cleared | hw_bits | err_bit;
+                        match (console.board.sio.siocnt & |gba_sio|::SIOCNT_IRQ_ENABLE) != 0u16 {
+                            true -> {
+                                |gba_irq|::request_irq(@mutable console.board.interrupts, |gba_irq|::IRQ_SIO);
+                                mailbox.irq_fired_count = mailbox.irq_fired_count +% 1u64;
+                            },
+                            false -> {}
+                        };
+                        console.board.horizon_invalidated = true;
+                    }
+                };
+                mailbox.rx_deliver = false;
+            }
+        };
+    }
+
+    machine publish_gba_link_tx<'m>(
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        context: @|grid|::GridSharedContext,
+        mailbox: @mutable |grid|::CellLinkMailbox
+    )
+        reaches none
+    {
+        match context.link_enabled && mailbox.linked {
+            false -> {},
+            true -> {
+                let in_multi: bool8 = ((console.board.sio.rcnt & 0x8000u16) == 0u16) && ((console.board.sio.siocnt & 0x3000u16) == 0x2000u16);
+                match in_multi {
+                    true -> {
+                        let hw_bits: u16 = |links|::sio_hardware_status_bits(mailbox.player_id);
+                        console.board.sio.siocnt = (console.board.sio.siocnt & (0xFFFFu16 ^ 0x003Cu16)) | hw_bits;
+                    },
+                    false -> {}
+                };
+                mailbox.tx_word = console.board.sio.siomlt_send;
+                mailbox.siocnt = console.board.sio.siocnt;
+                mailbox.rcnt = console.board.sio.rcnt;
+                mailbox.local_transfers = console.board.sio.link_bus.transfer_count;
+                mailbox.master_cycle = console.cpu.total_cycles;
+                mailbox.sio_multi_active = in_multi;
+                mailbox.irq_sio_latched = (console.board.interrupts.if_flags & |gba_irq|::IRQ_SIO) != 0u16;
+            }
+        };
+    }
+
+    machine boot_and_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        bios: @[u8],
+        rom: @[u8],
+        save_kind_id: u64,
+        gpio_dev_id: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let save_kind: |cartridge|::SaveMediaKind = |cartridge_config|::decode_save_kind(save_kind_id);
+        let gpio_dev: |gpio_rtc|::GpioDeviceKind = |cartridge_config|::decode_gpio_dev(gpio_dev_id);
+        fill_byte(@mutable ram.ewram[..], 0u8);
+        fill_byte(@mutable ram.iwram[..], 0u8);
+        fill_byte(@mutable ram.palette_ram[..], 0u8);
+        fill_byte(@mutable ram.vram[..], 0u8);
+        fill_byte(@mutable ram.oam[..], 0u8);
+        let blank_ff: bool8 = (save_kind == |cartridge|::SaveMediaKind::Flash64) || (save_kind == |cartridge|::SaveMediaKind::Flash128) || (save_kind == |cartridge|::SaveMediaKind::Eeprom512B)
+            || (save_kind == |cartridge|::SaveMediaKind::Eeprom8KB) || (save_kind == |cartridge|::SaveMediaKind::EepromAuto);
+        let save_init: u8 = match blank_ff {
+            true -> 0xFFu8,
+            false -> 0x00u8
+        };
+        fill_byte(@mutable ram.save_ram[..], save_init);
+
+        let rom_size_u32: u32 = (rom.length & 0xFFFF_FFFFu64) as u32;
+        mutable cache: |memory_map|::GbaExecutionCache = |memory_map|::create_execution_cache();
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom, ram);
+        mutable console: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+            backing,
+            save_kind,
+            rom_size_u32,
+            (cell & 0xFFFF_FFFFu64) as u32,
+            |fault|::FaultPolicy::HaltOnFatalCrash
+        );
+        |gba_console|::init_gba_console(@mutable console, save_kind, rom_size_u32, context.skip_bios);
+        |gba_console|::set_tier1_enabled(@mutable console, true);
+        match gpio_dev != |gpio_rtc|::GpioDeviceKind::None {
+            true -> |cartridge|::set_cartridge_gpio_device(@mutable console.board.cartridge, gpio_dev),
+            false -> {}
+        };
+        init_gba_sio_link(@mutable console, context, @$mailbox);
+        telemetry.is_gbc = 0u64;
+        telemetry.fb_hash = 0u64;
+        telemetry.first_nonzero_hash = 0u64;
+        telemetry.hash_changes = 0u64;
+        telemetry.nonzero_pixels = 0u64;
+        telemetry.frames_done = 0u64;
+        telemetry.crashed = 0u64;
+        blocks? await_frame(pool, cell, context, @mutable console, @mutable cache, telemetry, mailbox, 0u64);
+    }
+
+    machine await_frame<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        transition current_epoch == seen_epoch {
+            true -> blocks? check_stop_or_park(pool, cell, context, console, cache, telemetry, mailbox, seen_epoch),
+            false -> blocks? check_stop_or_step(pool, cell, context, console, cache, telemetry, mailbox, current_epoch)
+        }
+    }
+
+    machine check_stop_or_park<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? park(pool, cell, context, console, cache, telemetry, mailbox, seen_epoch)
+        }
+    }
+
+    machine park<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_frame(pool, cell, context, console, cache, telemetry, mailbox, seen_epoch);
+    }
+
+    machine check_stop_or_step<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? step_one(pool, cell, context, console, cache, telemetry, mailbox, current_epoch)
+        }
+    }
+
+    machine step_one<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let task_kind: u64 = pool.task_kind.load(Receive);
+        let frame_idx: u64 = pool.task_arg.load(Receive);
+        apply_gba_link_rx(console, context, mailbox);
+
+        let key_mask: u16 = match context.focused_cell == cell {
+            true ->
+                match context.focused_gba_mask != 0u16 {
+                    true -> context.focused_gba_mask,
+                    false ->
+                        match context.is_gba_demo {
+                            true -> demo_gba_keypad(cell, frame_idx),
+                            false -> 0u16
+                        }
+                },
+            false ->
+                match context.is_gba_demo {
+                    true -> demo_gba_keypad(cell, frame_idx),
+                    false -> 0u16
+                }
+        };
+        |gba_console|::set_keypad_pressed_mask(console, key_mask);
+
+        match task_kind == |grid|::TASK_LINK_SLICE_MID {
+            true -> {
+                let safe_slices: u64 = |grid|::clamp_link_slices(context.link_slices);
+                let slice_cycles: u64 = |grid|::GBA_CYCLES_PER_FRAME / safe_slices;
+                let disp: |fault|::StepDisposition = |gba_console|::run_gba_cycles_with_cache(console, cache, slice_cycles, slice_cycles);
+                match disp {
+                    |fault|::StepDisposition::Completed -> {},
+                    _ -> {
+                        telemetry.crashed = 1u64;
+                    }
+                };
+            },
+            false -> {
+                let disp: |fault|::StepDisposition = |gba_console|::run_gba_frame_with_cache(console, cache);
+                let crashed: bool8 = match disp {
+                    |fault|::StepDisposition::Completed -> false,
+                    _ -> true
+                };
+                let frame_hash: u64 = |gba_console|::console_framebuffer_hash(@$console);
+                let nonzero_pixels: u64 = |metrics|::count_nonzero_u16(console.memory.framebuffer[..]);
+                |metrics|::record_telemetry(telemetry, false, frame_hash, nonzero_pixels, crashed);
+            }
+        };
+        publish_gba_link_tx(console, context, mailbox);
+
+        let prev_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition prev_active == 1u64 {
+            true -> blocks? wake_coord(pool, cell, context, console, cache, telemetry, mailbox, current_epoch),
+            false -> blocks? await_frame(pool, cell, context, console, cache, telemetry, mailbox, current_epoch)
+        }
+    }
+
+    machine wake_coord<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telemetry: @mutable |grid|::CellTelemetry,
+        mailbox: @mutable |grid|::CellLinkMailbox,
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_frame(pool, cell, context, console, cache, telemetry, mailbox, current_epoch);
+    }
+}

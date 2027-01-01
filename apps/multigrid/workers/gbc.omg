@@ -1,0 +1,230 @@
+// pool.GridWorkerEntry starts a GBC worker. Keep the console and its framebuffer alive between frame requests.
+use {nostalgia_gbc_core}/console.omg as gbc_console;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/memory/unsafe.omg as native_borrow;
+use {system}/wait_wake/wait_wake.omg as system_wait_wake;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use workers/grid.omg;
+use workers/metrics.omg;
+
+machine demo_gbc_keypad(
+    cell: u64,
+    frame_idx: u64
+) -> u8
+    reaches none
+{
+    let phase: u64 = ((frame_idx >> 4u64) +% cell) & 3u64;
+    let dpad: u8 = match phase {
+        0u64 -> |gbc_console|::KEY_RIGHT,
+        1u64 -> |gbc_console|::KEY_DOWN,
+        2u64 -> |gbc_console|::KEY_LEFT,
+        _ -> |gbc_console|::KEY_UP
+    };
+    let buttons: u8 = match ((frame_idx +% (cell *% 3u64)) & 31u64) == 0u64 {
+        true -> |gbc_console|::KEY_A,
+        false -> 0u8
+    };
+    dpad | buttons
+}
+
+public machine run_gbc_worker(
+    pool: @|pool_state|::WorkerPoolState,
+    cell: u64,
+    context: @|grid|::GridSharedContext
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    let gbc_mems: @mutable [|gbc_mem|::GbcMemory] = |native_borrow|::borrow_slice_mut_at::<|gbc_mem|::GbcMemory>(context.gbc_mems_addr, context.gbc_mems_len);
+    let telemetry: @mutable [|grid|::CellTelemetry] = |native_borrow|::borrow_slice_mut_at::<|grid|::CellTelemetry>(context.telemetry_addr, context.telemetry_len);
+    let gbc_rom: @[u8] = |native_borrow|::borrow_slice_at::<u8>(context.gbc_rom_addr, context.gbc_rom_len);
+    transition cell < gbc_mems.length {
+        false -> blocks? |grid|::idle_until_shutdown(pool, 0u64),
+        true -> blocks? check_telem(pool, cell, context, @mutable gbc_mems[cell], telemetry, gbc_rom)
+    }
+
+    machine check_telem(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable [|grid|::CellTelemetry],
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        transition cell < telemetry.length {
+            false -> blocks? |grid|::idle_until_shutdown(pool, 0u64),
+            true -> blocks? boot_and_loop(pool, cell, context, mem, @mutable telemetry[cell], rom)
+        }
+    }
+
+    machine boot_and_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        mutable console: |gbc_console|::GbcConsole;
+        |gbc_console|::boot_cgb(@mutable console, mem, rom);
+        telemetry.is_gbc = 1u64;
+        telemetry.fb_hash = 0u64;
+        telemetry.first_nonzero_hash = 0u64;
+        telemetry.hash_changes = 0u64;
+        telemetry.nonzero_pixels = 0u64;
+        telemetry.frames_done = 0u64;
+        telemetry.crashed = 0u64;
+        blocks? await_frame(pool, cell, context, @mutable console, mem, telemetry, rom, 0u64);
+    }
+
+    machine await_frame(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        transition current_epoch == seen_epoch {
+            true -> blocks? check_stop_or_park(pool, cell, context, console, mem, telemetry, rom, seen_epoch),
+            false -> blocks? check_stop_or_step(pool, cell, context, console, mem, telemetry, rom, current_epoch)
+        }
+    }
+
+    machine check_stop_or_park(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? park(pool, cell, context, console, mem, telemetry, rom, seen_epoch)
+        }
+    }
+
+    machine park(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_frame(pool, cell, context, console, mem, telemetry, rom, seen_epoch);
+    }
+
+    machine check_stop_or_step(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? step_one(pool, cell, context, console, mem, telemetry, rom, current_epoch)
+        }
+    }
+
+    machine step_one(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let task_kind: u64 = pool.task_kind.load(Receive);
+        match task_kind == |grid|::TASK_LINK_SLICE_MID {
+            true -> {},
+            false -> {
+                let frame_idx: u64 = pool.task_arg.load(Receive);
+                let pad_mask: u8 = match context.focused_cell == cell {
+                    true ->
+                        match context.focused_gbc_mask != 0u8 {
+                            true -> context.focused_gbc_mask,
+                            false -> demo_gbc_keypad(cell, frame_idx)
+                        },
+                    false -> demo_gbc_keypad(cell, frame_idx)
+                };
+                |gbc_console|::set_keypad(console, pad_mask);
+                _ = |gbc_console|::step_frame(console, mem, rom);
+                let frame_hash: u64 = |gbc_console|::framebuffer_hash(@$mem);
+                let nonzero_pixels: u64 = |metrics|::count_nonzero_u16(@mem.framebuffer[..]);
+                |metrics|::record_telemetry(telemetry, true, frame_hash, nonzero_pixels, false);
+            }
+        };
+
+        let prev_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition prev_active == 1u64 {
+            true -> blocks? wake_coord(pool, cell, context, console, mem, telemetry, rom, current_epoch),
+            false -> blocks? await_frame(pool, cell, context, console, mem, telemetry, rom, current_epoch)
+        }
+    }
+
+    machine wake_coord(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        context: @|grid|::GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable |grid|::CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_frame(pool, cell, context, console, mem, telemetry, rom, current_epoch);
+    }
+}
