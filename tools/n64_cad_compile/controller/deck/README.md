@@ -89,7 +89,7 @@ to 0.525 and 0.613 mm. Check 6307 measures five stations
 per side in that file’s stored frame. Keep the two historical sides
 separate. The [trace](../../qualification/shape/deck_trace.omg) also
 checks the drop, and the [connectivity test](../../qualification/shape/deck.omg)
-traces both returns from the front to at least |X| = 75.85 mm. Matching
+traces both returns from the front to within 0.30 mm of the projected edge at Z = −27. Check 6311 still reports the old fixed |X| ≥ 75.85 mm target. Matching
 the profile by removing the step fails the latter checks.
 
 A continuous return and a matching silhouette can hide a pinched wall
