@@ -1,6 +1,6 @@
 # Mode 5 sprite composition
 
-[The sprite renderer](sprites.omg) accepts the same immutable VDP snapshot,
+[The sprite renderer](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/sprites.omg) accepts the same immutable VDP snapshot,
 PAL flag and zero-based display row as the [plane renderer](PLANES.md).
 The plane renderer writes the winning background pixels directly into the
 sprite line through a compile-time output binding. Each active pixel starts
@@ -8,8 +8,8 @@ with sprite entry 255 before sprite evaluation. Neither API advances the
 guest or changes VDP status. Reuse the output buffer across rows.
 
 ```omega
-use core/video/planes.omg;
-use core/video/sprites.omg;
+use {silicon_vdp16}/planes.omg;
+use {silicon_vdp16}/sprites.omg;
 
 mutable row: |sprites|::Line;
 let status: |planes|::Status = |sprites|::scanline(@g.memory.vdp, g.memory.io.pal, y, @mutable row);
@@ -84,5 +84,5 @@ define the table and display ordering. Plutiedev documents the
 [entry encoding](https://plutiedev.com/sprite-table). Genesis Plus GX provides
 a secondary reference for [vertical selection and cache behavior](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L4402-L4484)
 and [masking and pixel limits](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L3786-L3879).
-The [synthetic tests](../../tests/sprites.omg) use generated tile words and
+The [synthetic tests](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/tests/sprites.omg) use generated tile words and
 attribute entries. Hardware capture comparison remains open.
