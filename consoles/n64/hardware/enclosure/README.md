@@ -4,7 +4,8 @@ Start with the [console assembly notes](console/README.md) and the [controller n
 
 | Path | Responsibility |
 |---|---|
-| `n64_primitives.omg` | Shared `N64MeshPool` buffers & zero-alloc primitive helpers |
+| [n64_primitives.omg](n64_primitives.omg) | Live scene capacities, `N64MeshPool` buffers and primitive helpers |
+| [mesh_capacity.omg](mesh_capacity.omg) | Decoded FCAD, controller clamshell, console print plate and binary STL storage |
 | `n64_mesh.omg` | Top-level N64 studio assembly (console + internals + controller + cart + PVM CRT + cables) |
 | [visibility.omg](visibility.omg) | Workbench unit filters by joint ancestry, after resolving the assembly pose |
 | [turned_mount.omg](turned_mount.omg) | Socket-head screws and turned stock for the Game Pak and Controller Pak |
