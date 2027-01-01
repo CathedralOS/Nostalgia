@@ -14,7 +14,7 @@ Use millimetres and the assembled NUS-001 frame. Local +Z points out along a por
 
 Install P1/P2 and P3/P4 as separate units. The [formed leads](joybus_board.omg) join a turned pin at the back of each stepped through bore. The Ø2.50 shoulder seats against the rear stop. A Ø2.12 guide admits the Ø2.00 shaft. This is a slip fit. The housing has one continuous guard over six conductors. Seat the U-shaped supports on the board at Y = 16.80, align each 0.64 × 0.70 foot over its 1.00 × 1.20 land and solder the tails. Verify pin numbers and nets before assembly. The order by increasing X is 3.3 V, port data and ground.
 
-The proposed 0.30-thick strips bend through opposite quarter circles of centreline radii 1.10 and 0.50. The CAD represents each pin and strip as one continuous conductive volume. The join requires a fabrication process and retention design. Keep the shoulders seated while fixturing. Assemble the case around the four noses with their retaining flanges inside the apron. The bridges and flanges alone have no verified pull or push rating.
+The proposed 0.30-thick strips bend through opposite quarter circles of centreline radii 1.10 and 0.50. The CAD represents each pin and strip as one continuous conductive volume. The join requires a fabrication process and retention design. Keep the shoulders seated while fixturing. Assemble the case around the four noses with their retaining flanges inside the apron. Each flange is 1.50 mm thick and projects 2.50 mm past the housing, leaving 2.00 mm nominal overlap behind the panel around its 0.50 mm assembly clearance. The bridges and flanges alone have no verified pull or push rating.
 
 | Interface | Nominal seated relation |
 | --- | --- |
