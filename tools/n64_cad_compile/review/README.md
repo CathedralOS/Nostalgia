@@ -2,7 +2,21 @@
 
 [CAD compiler](../README.md) · [Qualification](../qualification/README.md) · [Shared inspection path](../qualification/shape/deck_trace.omg) · [Standalone driver](trace.omg)
 
-The [review program](../trace_build.omg) reads the finished upper shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
+The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
+
+## Inspect the grip roots
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+build/trace/n64_deck_trace --roots build/n64_ctrl_lower.stl
+build/trace/n64_deck_trace --adjust base.stl trial-a.stl trial-b.stl
+```
+
+The [root survey](../qualification/shape/roots.omg) compares the minimum Y at each of 13 X × 9 Z positions on both sides with the mirrored archive mean. Move the archived lower down 2.616 mm to register its rim to the upper with the planned parting gap. The mean removes first-order roll. These are vertical discrepancies even on steep flanks. A missing section or invalid STL exits 2. A complete survey above 1 mm RMS or 2 mm maximum exits 1. This screen alone cannot qualify the housing.
+
+For a negative control, compile the lower at `b1b58a7c`. Its palm test passes. The independent survey returns 4.735 mm RMS and 9.513 mm peak near X = 45.5 and Z = −2.5.
+
+For a trial, begin with a baseline and produce two further lower STLs, each with one independent parameter or group changed by its full permitted step. Keep all other dimensions and the assembly frame fixed. Use the baseline first, then the two variants. The [bounded fit](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/reference/adjustment.omg) reports the fraction of each step to add to the original controls and the predicted RMS. The fractions may be negative. Duplicate or missing directions exit 2. Always rebuild and run the complete assembly. The solver only sees these samples. A trial here reached 0.821 mm RMS yet formed a 38.7° crease and was rejected.
 
 ## Run the regression
 
