@@ -267,6 +267,50 @@ photo, while the gray view suggests a lateral offset at the center grip.
 These projections disagree about shortening the handles. Preserve the
 measured Z spans until a registered physical measurement is available.
 
+### Longitudinal roll at the wing tips
+
+A plan view can conceal a flat spot in the last 16 mm. At |X| = 62 the
+former upper grip dipped below the chord through Z = 26 and 40 mm by
+0.14 mm. The archived upper bows 0.50 mm above that chord. A higher
+knuckle alone left the original tangent ring protruding near the rim.
+The [upper cage](../upper_cage.omg) moves its three end guides on each
+wing by −0.85 mm in Y and −0.40 mm in Z. Keep the common split guides.
+[The web](section.omg) carries a fuller crown along the outer side.
+At the tip the exterior roll has constant vertical speed and linearly
+decreasing plan speed, so it steepens smoothly into that ring.
+
+`WING_TIPS_OK` measures each side separately. Use the same archived
+upper and mirror averages as the grip depth survey. The drop is
+Y(26) − Y(42). The bow is Y(34) − (3 Y(26) + 4 Y(40)) / 7.
+Keep the 0.75 mm drop budget. Require bow within 0.15 mm so even the
+shallowest nominal section must stay convex at this scale. These are
+shape budgets subject to confirmation on real parts.
+
+| Absolute X, mm | Archive drop | Prior drop | Revised drop | Archive bow | Prior bow | Revised bow |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 62 | 11.14 | 9.97 | 11.58 | 0.50 | −0.14 | 0.44 |
+| 64 | 8.95 | 7.77 | 9.18 | 0.34 | −0.06 | 0.36 |
+| 66 | 8.60 | 7.49 | 8.80 | 0.27 | 0.05 | 0.31 |
+| 68 | 8.43 | 7.33 | 8.71 | 0.28 | 0.11 | 0.33 |
+| 70 | 9.15 | 7.47 | 8.80 | 0.35 | 0.11 | 0.42 |
+
+For a denser comparison sample every integer |X| from 62 to 70 and
+every integer Z from 26 to 42. Compare arctangents of successive
+1 mm chord slopes. At even X the RMS angular error fell from 5.00°
+to 1.72°. At odd X, outside the acceptance probes, it fell from 5.15°
+to 1.68°. Removing one mean vertical discrepancy per set gives RMS
+height errors of 0.105 and 0.081 mm. The uncorrected Y offsets are
+−0.545 and −0.522 mm. Additional loft samples alone left the flat spot.
+
+Keep the raw plan and tool findings. Upper left 6102 worsened from
+0.222 to 0.233 mm and lower left 6105 from 10.69° to 10.92°. The
+other three failing turns persist. Projected blocked area rose by
+0.82 mm² above and 2.30 mm² below. Neither part is tool-qualified.
+The two shells together lose 34 triangles and 96 welded vertices in
+this change. Check tip *positions* separately in the reference views.
+This correction changes curvature and leaves controller reach nearly
+unchanged.
+
 ## Center grip crown
 
 The plan outline and the axial slope both passed while the upper grip was
