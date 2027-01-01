@@ -99,6 +99,12 @@ orthographic view with uncertain perspective. Pixel residuals cannot certify
 dimensional accuracy or mechanical fit. Keep measured sections, interference
 tests and physical measurements alongside the screenshots.
 
+### Check camera sensitivity independently
+
+Run `../inspect/n64_inspect optics` beside the two ordinary `reference` images. The [control survey](view/optics.omg) casts through each installed part at its nominal centre in the settled pose and checks the hit identity. The rocker uses the centre of its dish. Four extra offsets at 1.5 mm keep a cut legend from lowering a key measurement. The survey re-solves the lens at these heights, writes `keys-gray.png` and `keys-blue.png`, then repeats at seven distances from 280 to 4000 mm. It leaves the ordinary cameras fixed across revisions.
+
+At revision 23 the height corrections reached 1.249 mm on C-Up. The grey fit improved from 1.84 to 1.19 px RMS and the blue fit from 0.55 to 0.52 px. The three grip ends remain outside the solve. In the blue image the plastic extends 19.6, 16.9 and 16.8 px below the observed ends at the best control fit. At 280 mm the corresponding excesses are 13.1, 11.1 and 10.8 px for an almost identical 0.54 px control fit. The grey view gives mixed signs. Check these against `shared` and independent sections before changing the handle lengths. Use the bottom two rows of each opaque tip for the comparison, allowing for a 16–24 px wide tangency in X.
+
 ## Inspect and export a switch coupon
 
 Two vertical probes within the clear centre of the D-pad bearing measure the finished rocker and laminate from opposite directions. The proposed resting separation is 0.200 mm. This checks the assembled nominal geometry. The [bearing and switch report](../n64_cad_compile/qualification/joints/README.md) treats manufactured tolerances and the open margin separately.
