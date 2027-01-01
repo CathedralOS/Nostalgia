@@ -14,7 +14,7 @@ Run the [CAD compiler](../main.omg) with argument `controller` from the Nostalgi
 | [Shoulder stations](shoulders.omg) | Joint rim alignment, tangent ordering and clearances at the board corners. |
 | [Deck sections](deck/README.md) | Continuous face, curved grip returns, raised spine, matching inner surfaces and grip stations. |
 | [Face wells](face_wells.omg) | Surface-following D-pad dish, START recess and interrupted C-key groove. |
-| [Feature checks](feature_checks.omg) | Require each cut or addition to change volume in the expected direction by more than 1 mm³. Check each batch against its expected Euler characteristic. |
+| [Feature checks](feature_checks.omg) | Require each cut or addition to change volume in the expected direction by more than 1 mm³. Check each batch against its expected Euler characteristic. Inspect [reverse camber on the upper grips](deck/README.md#transverse-camber-between-the-knuckles). |
 
 ## Closing the shells
 
