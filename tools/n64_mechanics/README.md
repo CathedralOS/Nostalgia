@@ -140,6 +140,10 @@ For the [rear pair](../n64_cad_compile/controller/controls/rear/README.md), plac
 
 Use `n64_inspect z-board` for the [unpowered rear PCB, Gerbers, cut sheet and wire views](rear/README.md). The command checks the leads against the moving paddle, shell, installed Pak, mounting holes and actual J5 bores. Run `--group RearBoardTests::run` to check the split, isolated wiring, J5 holes, U1 connection, mask windows and a failed wire route.
 
+## Inspect CPU and RCP probe cards
+
+Run [`n64_inspect probe-cpu` and `probe-rcp`](donor/README.md) for separate unpowered boards with isolated terminals. The RCP design reaches a proposed 0.150 mm gap. The default 0.200 mm clearance fails on 156 adjacent pairs.
+
 ## Compare the Game Pak fixture with donor hardware
 
 Run [`../inspect/n64_inspect pins`](edge/README.md#check-the-four-donor-exports) with the CPU-03 schematic and three board exports. Use `GamePakPinTests::run` for the corresponding synthetic regressions.

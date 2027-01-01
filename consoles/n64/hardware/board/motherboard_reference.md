@@ -104,7 +104,7 @@ The [RCP breakout flex](https://github.com/programmerta/rcp-n64-flex/blob/d09270
 
 ### Separate unpowered coupon
 
-Start from a square, nominal 28 mm case. The proposed rectangular lands enclose both plan projections at one common centre with 0.100 mm allowance per edge. These are design choices for an unpowered gauge. Measure the first article, mask registration and actual package spread before considering any electrical use.
+[Generate the unpowered probe cards and review the clearance failures](../../../../tools/n64_mechanics/donor/README.md). Start from a square, nominal 28 mm case. The proposed rectangular lands enclose both plan projections at one common centre with 0.100 mm allowance per edge. These are design choices for an unpowered gauge. Measure the first article, mask registration and actual package spread before considering any electrical use.
 
 | Position | Pitch | Pad width × length | Centre radius | Inter-pad gap |
 | --- | --- | --- | --- | --- |
