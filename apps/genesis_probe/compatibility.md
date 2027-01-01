@@ -6668,6 +6668,76 @@ has 1618 differing paths (1577 payloads), 63 matches (60 payloads),
 six early stops and 16 inputs outside the candidate set. These
 figures include menus and demos. The power-cycle check adds no path.
 
+## Feng Shen saves and other Taiwanese cartridges
+
+Use the [gameplay set](README.md) on a fresh export NTSC board. Run
+each pair with `--pairs` at the stated interval and check with
+`--review`. Stems use `left` and `right` unless specified. P1 is the
+first different input. Picture is the first differing sampled field.
+
+| Images | Stem | Fields | Interval | P1 | Picture | Different per image |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Feng Shen Ying Jie Chuan | records (write, idle) | 7440 | 120 | 5250 | 5280 | 19 |
+| Feng Shen Ying Jie Chuan | deploy | 9000 | 120 | 6460 | 6480 | 22 |
+| Ya Se Chuan Shuo (both revisions) | pond | 15360 | 120 | 12600 | 12720 | 23 |
+| Shui Hu Zhuan | festival | 8880 | 120 | 6360 | 7320 | 14 |
+| Zhan Qi Chinese Battle Chess | festival | 8880 | 120 | 6360 | 6720 | 17 |
+| Taiwan Daheng | taipei | 10560 | 120 | 6150 | 7080 | 26 |
+| Devilish Mahjong Tower | discard | 8400 | 120 | 3610 | 3720 | 40 |
+| Tenchi o Kurau III, Sangoku Gaiden | gaiden | 7200 | 60 | 3280 | 3300 | 66 |
+| World Pro Baseball 94 | pro94 | 8520 | 120 | 4510 | 4560 | 19 |
+| Link Dragon | coil (up, straight) | 2640 | 30 | 1370 | 1380 | 41 |
+
+### Saving the first battle
+
+Before the [backup RAM change](../../consoles/genesis/core/SRAM.md#backup-ram-without-a-header)
+`records-write` stopped at field 5254. The MC68000 at `$7412`
+executed `CMPI.B` through A1 and read `$544565` while drawing the
+slot list. The idle tape finished. With 4 KiB of odd-byte RAM the
+same write tape enters the list and repeatedly saves to slot one.
+The idle run stays at the command menu. The `deploy` pair selects
+the preceding command. Left accepts deployment, moves to the
+battlefield and opens the unit commands. Right stays in preparation.
+
+Run `fourth-save-13440.pad` and `fourth-empty-13440.pad` independently
+with `--series 120 13440` and `--reload 6601`. Both enter the list
+and select slot four. Only the save tape presses A at field 5880.
+Each run transfers just 4096 bytes to a newly powered board.
+At 10200 the save run shows a single record in the fourth row.
+After loading, the character has 12/12 HP and 3/3 MP at 11640.
+The control stays at the title before entering its demo. Later
+battles and persistence through an external save file remain open.
+
+### Checks beyond the menus
+
+* Both Ya Se revisions leave the bedroom, dismiss the downstairs
+  dialogue with A and reach the village. Left passes the pond.
+  Right follows the houses and triggers a conversation in the second
+  image. In Shui Hu Zhuan the two routes leave the building and
+  scroll in different directions outside.
+* In Taiwan Daheng both runs finish January. By February the routes
+  show different locations and balances. In Mahjong the opening
+  hand is the same. Different discarded tiles lead to different
+  hands and battle sequences before returning to the title.
+* Tenchi continues through a round transition. Compare the fighters'
+  positions and health bars, then the timers at 5940. In World Pro
+  Baseball the tapes get through the lineup, bat and put the ball in
+  play. Check the next batter and the field view at 7920.
+* In Link Dragon, Start at 1180 begins play. An extra Start can
+  pause the game. The Up press at 1370 changes the path through the
+  columns and delays the first collision.
+* In Zhan Qi the inputs select different opponents and enter the
+  hex map. This is setup evidence. Completing a player move and
+  resolving combat still need a check.
+
+All 22 ordinary branches had varying PCM in the final field and
+zero unmapped Z80 accesses. Sound accuracy remains open.
+Count Feng Shen once in the [rolling comparison](#selected-results-after-detune)
+using deployment. This brings the totals to 1628 differing paths
+(1587 distinct payloads), 53 matches (50 payloads), six early stops
+and 16 inputs outside the candidate set. Differences include menus
+and demos.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

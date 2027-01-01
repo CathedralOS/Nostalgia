@@ -121,6 +121,15 @@ observed storage. Physical capacity and mirroring still need confirmation.
   at `$400000–$400006`. Compare [MAME's board entry](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L34730-L34742)
   and [register reads](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L587-L598).
   The RAM mapping comes from the game accesses.
+* Feng Shen Ying Jie Chuan (`6A382B60`) keeps the two expansion
+  latches. Its erased header omits the save descriptor.
+  [MAME lists an SRAM board](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L18044-L18062)
+  with a 16384-byte area. The game checks four odd addresses
+  beginning at `$200101` and spaced `$7C0` apart. With blank storage
+  it initializes 3968 odd bytes through `$201FFF`. Saving to slot
+  four also stops at that address. Map the observed 4 KiB, including
+  128 bytes before the first record. Larger sizes and mirrors
+  remain unverified.
 * Wu Kong Wai Zhuan (`0BD70E54`) uses the same 400-byte blocks at
   `$320` address intervals as `880A916E`. Map the 8 KiB declared by
   the latter revision through `$203FFF`. See also the
