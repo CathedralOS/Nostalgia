@@ -6779,6 +6779,50 @@ Count only the first Stadium pair and `wu-amount` in the
 six early stops and 16 inputs outside the candidate set. The differing
 paths include menus and demos.
 
+## Flight, jumping and hex movement
+
+Use the [gameplay tapes](README.md#generate-the-regression-tapes)
+with `--pairs 120`. Each pair uses the left and right files. P2
+is released throughout.
+
+| Image | Pair | Fields | First P1 change | First different picture | Different samples |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Herzog Zwei, USA and Europe | herzog-units | 7440 | 3000 | 3120 | 35 / 62 |
+| Herzog Zwei, USA and Europe | herzog-flight | 9480 | 4290 | 4320 | 44 / 79 |
+| Tanglewood, root copy | nyn | 8880 | 5120 | 5400 | 30 / 74 |
+| Tanglewood, Extras | nyn | 8880 | 5120 | 5400 | 30 / 74 |
+| Master of Monsters, USA | daimyou | 9840 | 5500 | 5520 | 37 / 82 |
+
+* In Herzog Zwei, B at 1260 followed by three C presses selects
+  the map and difficulty. In `herzog-units` the unit selections
+  differ and the left run crosses the river while the right stays
+  near the base. For `herzog-flight` both leave the base along the
+  same route. The next turn changes the terrain and encounters.
+  At 8760 the left run is back at the base and the other is still
+  over open ground.
+* In both Tanglewood builds the character wakes up in the tree.
+  Hold direction from 5120 through 8499 and pulse C for 28 fields
+  every 93 from 5180. The left run reaches the wall on the slope.
+  On the right, repeated jumps change height against the opposite
+  wall. Getting onto the ledge remains open.
+* In Master of Monsters select Camp-1. On a fresh board Continue
+  reported a data error. After four Down presses in the setup menu
+  confirm Start and select Move. The two routes move the commander
+  to opposite sides of the castle, confirm OK and then scroll the
+  map in different directions. Combat and saving still need checks.
+
+All ten branches had varying PCM after the input change with no
+unmapped Z80 accesses. The last active fields were 8848 and 8795
+in the root Tanglewood copy, 8658 and 8772 in Extras and the final
+field in both strategy games. These checks leave sound fidelity open.
+
+Use `herzog-flight`, `daimyou` and both `nyn` results in the
+[rolling comparison](#selected-results-after-detune). The Extras
+copy already differed. There are now 1633 differing paths (1592
+distinct payloads), 48 matches (45 payloads), six early stops and
+16 inputs outside the candidate set. Differences include setup and
+demos.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
