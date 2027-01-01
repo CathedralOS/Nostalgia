@@ -2,6 +2,13 @@
 
 Pure-Omega, hardware-faithful, statically crash-free (`reaches none`, zero `Unsafe`) Nintendo 64 emulation core, deterministic savestate & physical device-event TAS layer, and Fabrica physical hardware model (`NUS-CPU-04` 4-layer mainboard + `NUS-01A-01` cartridge PCB + `.fab` circuits + `NUS-001` shell).
 
+## Frame scheduling
+
+Start at [run_n64_until_frame](core/console.omg). After a CPU bus step,
+the scheduler checks faults, RSP wakeups, GPU flushes and read watches.
+Only a continuing batch can [repeat a stable PI or VI poll](core/scheduling/polls.omg).
+The completed step counts against the grant before any poll repeats.
+
 ## Signal and display processors
 
 - Start at [rsp.omg](core/rsp/rsp.omg) for single stepping and cached execution. The [scalar decoder](core/rsp/scalar.omg) handles the fallback path. [Vector arithmetic](core/rsp/vu.omg) and [vector memory](core/rsp/vmem.omg) have separate handlers.
