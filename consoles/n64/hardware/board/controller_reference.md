@@ -8,7 +8,7 @@ Use the **unpowered fit gauge** to test clearance before ordering a populated PC
 | --- | --- | --- |
 | Check the physical outline and holes | [KiCad gauge](reference/controller_fit_gauge.kicad_pcb) · [STEP](reference/controller_fit_gauge.step) | 140 × 60 × 1.6 mm, 26 line segments, 8 arcs and 10 nonplated holes. No copper or components. |
 | Inspect the 3D assembly | [Board profile](controller_profile.omg) · [Controls](controller_buttons.omg) · [Screw positions](../enclosure/controller/fasteners.omg) · [Pak](../enclosure/controller/pak_datums.omg) | The display uses the measured outline, drill centres and footprint origins. Component bodies, membrane stroke, shell pose and seating heights still need measurement on hardware. |
-| Follow the button signals | [Controller simulation](nus_ctrl_pcb.omg) | 20 logical nets, including collapsed Pak and stick signals. Its DRC and ZIP tests cover the simulator only. |
+| Follow the button signals | [Controller simulation](nus_ctrl_pcb.omg) | 20 driven nets and 27 single-ended Pak signals. Its DRC and ZIP tests cover the prototype only. |
 | Inspect electrical design | [RWeick CFS8120-200010-00](https://github.com/RWeick/N64-Controller-CFS8120-200010-00/tree/cb21baaaad183410c0439e65bd702f83788aa32f) | Upstream KiCad project, 51 footprints, 64-pad CNT-NUS, 32 Pak contacts and two shield tabs. Use this revision only. |
 
 ## Provenance and coordinate system
@@ -24,6 +24,14 @@ The PCB file SHA-256 is `31c4876dde37f904d0ab3fa47077fd844c3e556ece14075b07ad706
 ## Check the reduced circuit against the gauge
 
 The reduced circuit uses positive Y toward the rear of the controller. The old approximation with three rectangular notches let a trace pass rule checks while crossing the true edge. Both electrical writers and the assembled substrate now use the same 106-point perimeter. CAM rounds the display's chord endpoints to the nearest micrometre. Run [the offline copper check](../../../../tools/n64_mechanics/README.md#inspect-the-plotted-copper) to test every route, drill, annulus and land against that perimeter at 0.5 mm. The footprint boxes use 0.2 mm. The centre cut reaches Y = 12.0 mm. The ground return now runs at Y = 13.4 mm. C-right turns inboard of the sloping rear edge and C-up clears H4. For an independent check, export the reduced circuit to KiCad, replace its Edge.Cuts with the gauge lines and arcs translated by (−75.578, −63.844) mm, and check copper-to-edge clearance at 0.5 mm. Do not duplicate the drills. The two Ø4.3 mm nonplated holes at X = ±20 mm belong to J1's 50 × 10 mm courtyard. The donor lists them as local J1 holes. Treating those holes as unrelated board fixtures produces two KiCad 10 courtyard conflicts. This overlay checks fit of the reduced artwork only. It cannot qualify the upstream electrical project.
+
+### Pak socket and unresolved wiring
+
+[The socket layout](layout/pak_socket.omg) assigns all 32 contact numbers from the pinned CFS8120 design. Each has one Ø1 mm plated drill and a Ø1.75 mm annular land. The four staggered rows preserve the donor's departure from nominal pitch to the nearest micrometre. J1.1 and J1.17 share GND, J1.15 and J1.31 share VCC (named VDD33 here), and J1.9 routes A2 to U1.41. The workbench still highlights A2 for aggregate Pak activity. The first trial routed the return across the right shoulder switch. At Y = 46.400 mm the revised 450 µm trace leaves 250 µm nominal clearance from the switch trace and leading row.
+
+The reduced U1 has 20 lands bearing selected donor pin numbers. Its positions and geometry do not match the 64-pin package. The remaining 27 Pak signals have individual names and holes but lack U1 endpoints. [The donor check](layout/pak_socket.omg) compares every J1 contact with its expected U1 pin numbers by identity. It reports 38 missing U1 terminals on these nets. In addition to the 27 primary terminals, D5 goes to both U1.50 and U1.51, VCC needs four further pads and GND needs six. KiCad 10 error-level DRC and the 10 µm and 25 µm readback checks detect no opens on the modeled netlist. Those checks cannot detect the omitted endpoints.
+
+J1.33 and J1.34 are shield slots. A separate DRC pass reserves their 2.50 × 4.00 mm lands on both layers. Independent KiCad drill and Gerber exports from the pinned donor locate the slot centres at X = 55.394 and 84.744 mm, Y = 51.050 mm. The Ø1.35 mm tool strokes run 0.85 and 1.40 mm along Y. The 0.30 mm offsets move the **copper** outwards to X = 55.094 and 85.044 mm. The electrical outputs currently omit both slots and their ground connections. The mechanical gauge excludes the plated holes and slots by design. **Do not order the powered controller board from these outputs.**
 
 ## Regenerate and check the unpowered gauge CAM
 
