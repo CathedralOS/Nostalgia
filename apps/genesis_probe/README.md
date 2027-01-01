@@ -644,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 657 with `--gameplay`.
+output directory. It writes ten input files by default or 665 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -677,6 +677,10 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [flight, jumping and hex movement](compatibility.md#flight-jumping-and-hex-movement)
+use `--pairs 120` with the left and right files for `herzog-units`,
+`herzog-flight`, `nyn` and `daimyou`. Run `nyn` on both Tanglewood images.
 
 For [Stadium battles and campaign orders](compatibility.md#stadium-battles-and-campaign-orders)
 run `--pairs 120` with `stadium-left` and `stadium-right` for the cartridge
