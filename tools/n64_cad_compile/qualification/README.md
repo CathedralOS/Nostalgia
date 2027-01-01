@@ -55,9 +55,10 @@ build/n64-compiler/n64_cad_compile verify
 | 22–24 | Left and right inspection paths, central grip and spine. The two inspection paths lie on one continuous face. |
 | 25–28 | C groove, left and right shoulder, cable |
 | 29, 30 | Continuous exterior control deck and interior relief |
+| 50–52 | Recessed badge seat, wordmark and C inscription |
 | Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
 | Checks 6312–6315 | [Sampled front profiles](shape/front.omg) for lip concentration, arch lean limits and arch bow. The design limits are recorded as assumptions. |
-| Checks 6320–6324 | Non-neighbor separation and deck wall bounds |
+| Checks 6320–6325 | Non-neighbor separation, housing and engraving wall bounds |
 | Checks 4100–4201, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
 | 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8157 | Feature survival, gauge, screw wall, open scope, trial |
 
