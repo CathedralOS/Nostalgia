@@ -71,6 +71,63 @@ leaves 0.900 mm on both sides and fails this check. The revised minimum
 is 1.069 mm. Check 4228 still measures wall along the local surface normal.
 These samples do not establish draft, a continuous lower bound or moldability.
 
+## Cord arch
+
+The centre of the upper shell used to stop 1.77 mm short of the stored
+archive near the joint. At X = ±24 mm the cavity could not pull cleanly
+past a bulge in the outer wall. Offsetting upper guides from the straight
+PCB edge produced a local reversal of 0.495 mm even though the top
+finished farther inward than the lip.
+
+Use the [archived pair](../README.md#face-and-grip-reference) in its
+stored frame. At each integer |X| through 25 mm intersect the triangles
+with the section plane, take the largest D = −Z and average mirror
+stations. Fit the even upper stations to the circle through D = 77.12 mm
+at X = 0. Radii from 65 to 100 mm in 0.1 mm increments give the best
+RMS error of 0.033 mm at R = 81.6 mm. The odd stations favour 81.5 mm.
+The lower shell independently gives about R = 82.5 mm with the centre
+depth free, using odd stations from 7 to 25 mm outside the bore. The
+archive is scan-derived and lacks an independently measured pose.
+
+[Shoulders](../shoulders.omg) sets both sides of the split from an
+R82 arc, D = 77.45 mm at the centre before subdivision. Tangent guides
+on each side withdraw from the lip. A separate [crest](guides.omg)
+starts at D = 75.00 mm. [The return](section.omg) rolls into this
+wall before the joint and eases into the original hinge taper. The
+[retainer and its seat](../controls/README.md#controller-cord-capture)
+move together. Use the finished housing to check PCB clearance.
+
+| Plan RMS to stored archive, mm | Prior | Arch |
+| --- | ---: | ---: |
+| Upper, all 26 stations | 1.043 | 0.324 |
+| Upper, odd stations | 1.018 | 0.332 |
+| Lower, all 26 stations | 0.401 | 0.511 |
+| Lower, 6 to 25 mm | 0.439 | 0.402 |
+
+The lower comparison worsens around the revised cord seat. Its maximum
+difference rises from 0.86 to 1.34 mm. Verify that region against a
+physical controller and boot before fixing the joint for production.
+
+Inspect `CORD_ARCH` during a controller build. [The finished-wall
+test](../feature_checks.omg) casts 29 rays per section from Y = 20 to
+27 mm in 0.25 mm increments at X = ±4, ±8, …, ±24 mm. The first
+crossing at Y = 20 has a 0.65 mm design budget relative to the archived
+plan support at that station. Each section needs 0.123 mm net withdrawal
+over 7 mm (1°) and allows at most 0.01 mm of local reversal. The arch
+gives a 0.474 mm peak deviation, at least 0.572 mm net withdrawal and
+no measurable reversal at this spacing. Check draft on individual
+facets separately.
+
+In this study the all-face blocked projected areas (5106) fell from
+430.31 to 351.02 mm² above and 270.44 to 267.63 mm² below. The lower
+area-stratified screen (5104) went from 0 of 80 to 4 of 81 blocked.
+The first witness at X = −68.06155, Z = −45.67016 on the outer wing
+already had an obstruction along +Y in the prior STL. From the face
+centroid, the two nearly vertical facets gave 0.8213 mm to the next
+intersection before and 0.8220 mm after, with the same 0.0000031 mm²
+projected blocker area. Different sample membership can expose earlier
+issues. Both checks remain in the release report.
+
 ## Outboard wall and landing
 
 The [shoulder cage](../shoulders.omg) supplies the shared seam and both
