@@ -167,3 +167,39 @@ against an Angrylion render remains open.
 
 Both scans found zero missing links and errors. The boundary check passed
 on 196 manifests and 1,673 edges.
+
+## Fourth review of x86 execution windows
+
+Follow the [window guide](https://github.com/CathedralOS/Silicon/blob/b31c233ede43aae21a498a8d4c8f7d89e645b53d/processors/x86/README.md#cached-execution-windows)
+from the board entry point to the ordinary, quiet or speculative path.
+The CPU driver still selects the path and owns the single-step fallback.
+The cached path handles clock accounting, early exits and fault delivery.
+The read path keeps speculative execution and rollback together.
+
+| Silicon source | Before | After |
+| --- | ---: | ---: |
+| `processors/x86/cpu.omg` | 3,330 | 1,498 |
+| Ten new window modules | 0 | 2,044 |
+| Driver and new modules | 3,330 | 3,542 |
+
+The starting revision was `6b9b75d`. The largest new module is 500 lines.
+Across these files, `windows/ram.omg` and `register_loop.omg`, production
+code grew by 217 lines.
+The [plan length](https://github.com/CathedralOS/Silicon/blob/b31c233ede43aae21a498a8d4c8f7d89e645b53d/processors/x86/register_loop.omg)
+domain now covers 27 guards and requirements. It counts one to eight
+register operations. Empty caches and incomplete scans can still use zero.
+
+Native and Psi agreed on 437 CPU, 107 reset, 56 translation, 22 execution
+and 168 Xbox tests. The new candidate test covers lengths 0, 1, 8 and 9.
+The oversized plan was refused without consuming clocks or retiring work.
+
+A temporary native Omega harness repeated 20 assertion cases 400 times
+per run. These covered partial REP faults, early yields, aliased stores,
+register re-entry and decode eviction. The last comparison used `99b5818`
+as the baseline. It already includes the indexed window split and an
+intervening change to page and byte checks.
+Three interleaved runs per version took 4.21–4.79 s before and 4.27–5.27 s after.
+All assertions passed. Concurrent builds make the timing inconclusive.
+
+Both source scans passed. The boundary check found no violations in
+197 manifests and 1,686 edges.
