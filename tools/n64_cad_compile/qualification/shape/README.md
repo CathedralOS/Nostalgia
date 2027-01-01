@@ -23,3 +23,11 @@ Builds of `controller` and `all` stop on incomplete deck coverage or an invalid 
 ## Wall bounds
 
 Checks 6321–6323 compare the exterior deck to the interior panel, the exterior deck to unlabelled cavity faces, and the interior panel to unlabelled outer faces. These three searches cap at 2.5 mm. Check 6324 compares unlabelled outer and cavity triangles of each finished shell up to 1.8 mm. It excludes the parting band that joins the two skins. The limit comes from the proposed PA12 profile. Reported XYZ locates the first face by its centroid. Inspect both triangles in the witness. The distance bounds cover selected triangle sets. They exclude other labelled features such as button wells, and do not replace a full wall, stress or process qualification.
+
+## Shell inscriptions
+
+[The dies](../../controller/controls/legends.omg) take opposing section pairs from the actual outer surface. The cut wordmark sits on a 32 × 7.7 mm flat-bottomed recess. ID 50 denotes the seat, 51 the drafted glyphs and 52 the C. The physical cuts in both exchanged and packed geometry replace the two biased face decals.
+
+Check 6325 takes the lower of two separation bounds at each marking. These cover the base cavity and skin carrying the inner cavity flags, including the central spine where both sides share the same feature ID. The counts are triangle pair tests across both queries and may include repeats. In r12 the bounds were 1.524, 1.284 and 1.927 mm respectively. Omitting die identity causes a false zero on check 6322 where the deck and recess share an edge.
+
+The unmodified archival spine comparison crosses the new wordmark. It reports a 0.545 mm peak difference there and fails five checks. Keep this discrepancy visible until independent section data resolves depth and form. The dimensions are proposed and the name is our own.

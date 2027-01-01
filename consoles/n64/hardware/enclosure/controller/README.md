@@ -1,5 +1,7 @@
 # NUS-005 mechanical assembly
 
+For the physical C marking and the wordmark see [the shell dies](../../../../../tools/n64_cad_compile/controller/controls/legends.omg) and [wall checks](../../../../../tools/n64_cad_compile/qualification/shape/README.md#shell-inscriptions). Both marks are in the upper shell. The renderer uses its stored vertex visibility and a single ABS material.
+
 Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-pad](../assets/n64_ctrl_dpad_asset.omg) and all attached parts share the same canonical frame. X points toward the A/B buttons, Y toward the face of the controller, and Z toward the handle tips. Coordinates are millimeters before the assembled model is posed for display.
 
 | Part | Definition |
