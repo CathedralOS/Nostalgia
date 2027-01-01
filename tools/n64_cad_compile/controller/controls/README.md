@@ -31,3 +31,11 @@ These are design targets for a mechanical prototype. The internal mechanism has 
 The two surfaces intentionally touch at rest. The motion check starts 0.001 mm off the seat. It advances by a fraction of the remaining separation towards the 0.75 mm pressed position. Reverse the direction from 0.25 mm compressed to verify the shoulder blocks withdrawal within 0.001 mm of rest. The workbench also checks the Z matrix with both shoulder keys pressed and released. Emitted files are `n64_paddle.stl` and `n64_paddle.step`.
 
 The backing and elastic pad envelopes are nominal. The renderer does not simulate compression of the pad or return force. Sliding friction, side load, pad travel, retained switch wiring and tactile response require a physical sample.
+
+## Controller cord capture
+
+[grommet.omg](grommet.omg) seats a proposed moulded strain relief in the Ø7.60 mm split bore. [cord_exit.omg](../../../../consoles/n64/hardware/enclosure/controller/cord_exit.omg) sets the axis, depth stops and Ø4.20 mm jacket. Depth D increases towards the console along −Z. Drop the sleeved cable into the lower half before closing the upper shell. The neck has opposing flats for assembly past the stepped joint. Two lateral ears clear the accessory bay sill. A full inner washer would strike this sill.
+
+The controller build checks two opposed 8 mm assembly paths at 0.05 mm required separation, seated clearance of at least 0.18 mm, and axial contact within 0.90 mm in each direction on both halves. A missing contact witness fails the check. Review the two `GROMMET` records and check the finished sections across the flats, outer flange, ear depths and through bore. Install the reviewed `build/n64_grommet_asset.omg` under hardware `enclosure/assets/controls/`. Exchange solids are `build/n64_grommet.stl` and `build/n64_grommet.step`.
+
+The proposed flexible boot assumes a bonded jacket in a nominal line fit. The rigid geometry check cannot set the material, bond specification, side-load pull rating, fatigue life or tolerance stack. Establish those on a physical assembly. No original cable dimensions have been verified on a specimen.
