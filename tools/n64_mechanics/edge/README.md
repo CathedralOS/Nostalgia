@@ -6,6 +6,33 @@
 
 Build [`n64_inspect`](../README.md), then run `n64_inspect mating`. Exit zero means the survey ran on a valid trial assembly. Any reported conflict remains a blocker. `copper` independently checks the authored eight circuits. `GamePakContactTests` checks the frame, drill coordinates, angled slot and blade projection. The survey makes no artwork changes.
 
+## Check the four donor exports
+
+Run [`n64_inspect pins`](sources.omg) on locally exported data. [The pin table](pinout.omg) relates schematic signals to each board’s actual net names. The command checks each source independently, including documented disagreements. It fails on a missing, repeated, swapped or misregistered station. A successful run establishes nominal source assignments only.
+
+| Local variable | Source to export | Records checked | Source terms |
+| --- | --- | --- | --- |
+| `P5` | [RWeick CPU-03](https://github.com/RWeick/NUS-CPU-03-Nintendo-64-Motherboard/blob/168bb78b04a02e3ef8f32dfca7e18a22c5853a91/NUS-CPU-03.kicad_sch) | 50 terminal assignments plus shield 51 | GPL-3.0 repository |
+| `P6` | [OpeN64 revision 03](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.kicad_pcb) | 50 numbered PTH, 50 NPTH, 12 shield slot centres, 8 surface shield lands | CERN-OHL-P-2.0 |
+| `CARD` | [SummerCart64](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/pcb/sc64v2.kicad_pcb) | 44 assigned contacts and 6 explicitly unconnected | Board marked CERN-OHL-S-2.0 |
+| `JUNCTION` | [N64 Cartridge Splitter junction board](https://github.com/Polprzewodnikowy/N64_Cartridge_Splitter/blob/179b50996c16da5dedfb26d1dc8b79a99f527dd3/junction_board/junction_board.kicad_pcb) | 50 J1 contacts including KEY1 and KEY2 | No redistribution grant found |
+
+Keep these reference files and exported netlists local. Only measurement facts, terminal identities and independent synthetic tests are in this repository. The two cards have the same upstream author. Together they corroborate the interface convention and make its role differences testable. They cannot establish production tolerances or every retail variation.
+
+Set each variable to the corresponding source path. Use KiCad 9.0.2 for the schematic and 10.0.9 for the three IPC-D-356A boards. `K9` and `K10` point to the respective `kicad-cli` executables. Run from a writable review directory.
+
+```sh
+"$K9" sch export netlist --format pads -o p5.pads "$P5"
+"$K10" pcb export ipcd356 -o p6.d356 "$P6"
+"$K10" pcb export ipcd356 -o card.d356 "$CARD"
+"$K10" pcb export ipcd356 -o junction.d356 "$JUNCTION"
+../inspect/n64_inspect pins p5.pads p6.d356 card.d356 junction.d356
+```
+
+The reader accepts a maximum of 262143 bytes per export and keeps KiCad’s original axes. IPC quantizes to 2.54 µm ticks. After rounding to whole micrometres a coordinate that started on an integer µm differs by at most 1 µm. This is a file comparison allowance. A board shop must supply process and inspection tolerances separately. Pad mask flags exclude independent mask artwork. IPC gives pad dimensions, centre, angle and tool diameter but cannot establish slot travel or measured continuity.
+
+The [tests](pinout_test.omg) cover swapped roles, reversed faces, missing inner holes at KEY and a same-net duplicate. In the real exports, independently changing 14 to GND, duplicating 14 in place of 13, removing plated hole 7, replacing PIF_CLK with CIC_CLK, reversing face at J1.1 or narrowing J1.17 all fail.
+
 ## Check the finished connector
 
 Run `n64_inspect connected`. [Registration](registration.omg) compares every indexed corner of all eight loaded gold stampings in station-local coordinates after mesh compaction. The numerical readback allowance is 0.002 mm. This is independent of contact preload and tooling tolerances.
@@ -81,5 +108,9 @@ Run [`mating`](report.omg) on the authored board from `c082402e`. Retire only J1
 | 101–112 shield slots | 2 | 3 | 102 intersects via land 37 on VDD33, 106 crosses AD_BUS, 104 violates clearance to CIC_CLK |
 
 These are layout conflicts, including any same-net crossings. The screen excludes pours, shield land shapes, component bodies and contour edges. It cannot establish electrical shorts or prove the remaining stations clear for manufacture.
+
+## Conditions for a replacement socket
+
+Keep the CPU-03 transfer and authored CPU-04 layout separate. The current board has 32 available round NPTH records across the entire product. P6 alone needs 50, before the remaining mounts. Plan capacity from the complete product inventory and size-check each runtime board allocation and wasm arena before raising limits. Preserve the 12 oblique plated slots, with tools independent of both shield land axes and signal contacts, through the board, Gerber/Excellon, KiCad and solid exports. Check the 20 shield lands explicitly. A circle at the centre of a slot loses the full 1 mm tool travel.
 
 Before replacing the trial, measure one original slot from both sides in the mounting frame. Determine which terminals continue into EXT, how the shield bears and how the carrier fastens. Preserve the 50 card positions, independent shield contacts and inner hole omissions in separate inventories. Prepare an unpowered two-sided gauge first. Re-route the affected copper including the unrelated clock and recalculate the plane clearances. Require continuity, isolation, retention and insertion-force measurements before any power test.

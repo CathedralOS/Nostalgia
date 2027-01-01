@@ -67,7 +67,16 @@ Keep all three grip ends out of both fits. Compare the bottom silhouette of the 
 
 Use `shared` to check sensitivity to lens distance in the same two-body photograph. The [Fabrica depth search](https://github.com/CathedralOS/Fabrica/blob/main/source/rendering/diagnostics/registration.omg) uses all fifteen observations. Console observations alone fix the orientation and offsets at each depth. Compare with `pair` before changing the stock. In the #926 assembly, the inferred distance changes from 1182 to 3000 mm. Console RMS rises from 9.37 to 9.85 px, control RMS drops from 8.29 to 2.20 px and the independent grip errors in Y are +12.41, +12.07 and +15.54 px. Neither view establishes the real lens distance. The shared view places a neutral 24 mm slab at the support plane. `trace-shared` measures occlusion on the slab with the same rays as the parts.
 
-With the inclined Pak mouth, the shell alone settles at 12.99°. The photo shows the rear POWER detent and a dark diffuser. Only `shared` resolves this pose before fitting and measures the actual crest from the high vertices of the slider. Its image observation (805, 282) is approximate. The historical `pair` and `loaded` calibrations remain fixed for comparisons and visibility regressions. Console RMS falls from 9.80 to 6.80 px, controller RMS changes from 1.91 to 1.99 px and the inferred distance grows from 2771 to 3948 mm. The held-out vertical grip errors are +8.25, +0.26 and +11.82 px. The right wall extends past the frame. Do not trim the mold to a single fit.
+In the #937 assembly with the inclined Pak mouth, the shell alone settles at 12.99°. The photo shows the rear POWER detent and a dark diffuser. Only `shared` resolves this pose before fitting and measures the actual crest from the high vertices of the slider. Its image observation (805, 282) is approximate. The historical `pair` and `loaded` calibrations remain fixed for comparisons and visibility regressions. Console RMS falls from 9.80 to 6.80 px, controller RMS changes from 1.91 to 1.99 px and the inferred distance grows from 2771 to 3948 mm. The held-out vertical grip errors are +8.25, +0.26 and +11.82 px. The right wall extends past the frame. Do not trim the mold to a single fit.
+
+With the [revised palms](../n64_cad_compile/controller/deck/README.md#lower-palm-sections)
+the pitch is 12.71° and the three shared Y errors are +5.87, −0.60
+and +9.50 px. The right tip moves laterally from +0.78 to −4.47 px.
+The grey view moves the left tip about 2 px closer to the reference
+and the right tip about 2 px higher. In the blue view the tip lengths
+still differ by roughly 20–24 px. The original archived pair also
+projects about this far past the tips. These cameras cannot establish
+a millimetre correction to the plan outline.
 
 The old 4 m clipping plane sliced this long-lens view diagonally through both the rear wall and the bench. The [inspection pass](view/image.omg) now fits depth to the actual resolved geometry and uses the same planes to locate visible board samples. This avoids truncation in depth. Horizontal and vertical framing are still fixed by the reference.
 
@@ -112,6 +121,8 @@ For the front pair use the same origin at the centre of the laminate's upper fac
 For the [rear pair](../n64_cad_compile/controller/controls/rear/README.md), place the coupon origin at controller (0, 21.20, −7.00) mm. Local X, Y, Z correspond to controller +X, +Z, −Y. The bond plane is 1.185 mm from the board. Inspect the three rear sections at 0.022 mm pixel spacing. The [probe](key_coupon.omg) checks the split, both lands, insert, web head, board, shoes and paddle in the assembled scene. In the workbench the rear board travels with the keeper. Main PCB visibility counts for part 38 exclude that separate switch. Check these sections independently.
 
 ## Compare the Game Pak fixture with donor hardware
+
+Run [`../inspect/n64_inspect pins`](edge/README.md#check-the-four-donor-exports) with the CPU-03 schematic and three independent board exports. Use `GamePakPinTests::run` for the corresponding synthetic regressions.
 
 Run `../inspect/n64_inspect mating` from the review directory. It projects the fixture blades onto the dual-row card and checks measured drill strokes against the trial CPU routing. Read the [position map, voltage conflicts and survey limits](edge/README.md) before any fit trial. Keep both designs unpowered.
 
