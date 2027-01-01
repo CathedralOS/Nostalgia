@@ -12,6 +12,8 @@ This plan isolates the [console model](../../consoles/n64/hardware/enclosure/con
 
 The hardware audit in `consoles/n64/hardware/tests_audit.omg` covers DRC, connectivity, assembly exports and decoded mesh bounds. The CAD compiler checks the post and screw cross-sections on the generated solids.
 
+Run the independent [switch and indicator regression](supply_tests.omg) with the same command and `--group SupplyTests::run`. See the [source and limits](../../consoles/n64/hardware/board/supply.md) for the reference designators and state table.
+
 ## Inspect the assemblies
 
 Build the native [inspector](inspect.omg) from the same checkout and assets as
