@@ -4,7 +4,7 @@ Pure, crash-free (`reaches none`, zero `Unsafe`) PlayStation 1 (SCPH-1001 / PU-8
 
 ## Geometry and rasterization
 
-Start at [gte.omg](core/io/gte.omg) for COP2 register access and commands. Follow [transform](core/io/gte/transform.omg) for vertex and lighting operations, [arithmetic](core/io/gte/arithmetic.omg) for saturation and flags, and [state](core/io/gte/state.omg) for the precision cache. The [GPU rasterizer](core/gpu/rasterizer.omg) draws triangles, rectangles and lines.
+Start at [gte.omg](core/io/gte.omg) for COP2 register access and commands. Follow [transform](https://github.com/CathedralOS/Silicon/blob/main/processors/mips/gte/transform.omg) for vertex and lighting operations, [arithmetic](https://github.com/CathedralOS/Silicon/blob/main/processors/mips/gte/arithmetic.omg) for saturation and flags, and [state](https://github.com/CathedralOS/Silicon/blob/main/processors/mips/gte/state.omg) for the precision cache. The [GPU rasterizer](core/gpu/rasterizer.omg) draws triangles, rectangles and lines.
 
 Follow [VRAM](core/gpu/vram.omg) for pixel blending, texture sampling and GP0 fill/copy decoding. [Access](core/gpu/vram/access.omg) wraps coordinates before checking the slice. [Transfers](core/gpu/vram/transfers.omg) stage each 16-word burst separately so overlapping copies see earlier writes.
 

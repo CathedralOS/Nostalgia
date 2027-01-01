@@ -10,7 +10,7 @@
 | [Grid](grid.omg) | Odd-column hex coordinates, ring traversal and provisional movement costs |
 | [Tests](tests.omg) | Board selection, port phases, LZ refills, tiles, neighbors and one terrain ring |
 | [Trace comparison](../../../../../tests/snes/dsp3/main.omg) | Apply recorded writes and check data and ready status against [the external recording](../../../../../docs/snes/VERIFICATION.md#dsp-3-interface) |
-| [Game comparison](../../../../../tests/snes/dsp3/game.omg) | Boot the original image and compare its data reads against the recording using an [inferred controller tape](../../tests/dsp3/intro.sgc) |
+| [Game comparison](../../../../../tests/snes/dsp3/game.omg) | Boot the original image and compare its data reads against the recording using an [inferred controller tape](../../../../../tests/snes/dsp3/intro.sgc) |
 
 ## The two streaming commands
 

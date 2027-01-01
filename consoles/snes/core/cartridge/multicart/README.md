@@ -16,4 +16,4 @@ The cartridge leaves reads outside the file undriven. If a selected page begins 
 
 The loader checks aligned game headers with entry jumps for battery-backed RAM. It allocates the largest indicated capacity and enables it only on pages with a battery header. In Super 6-in-1, Super Mario World uses 2 KiB. Puzzle Bobble writes $00 and $55 to $70:0000 and compares each value. Exposing writable RAM there sent the game to a system compatibility warning. With the page select applied, both games run with their original code. Multiple independent save chips have not been tested.
 
-Power clears the selector and preserves the battery. Checkpoints also preserve the selector, which [replay](../../../lab/replay.omg) compares each field. See the [pin tests](../../../hardware/tests.omg), [bus tests](tests.omg) and [power-cycle tape](../../tests/multicart/switch.sgc).
+Power clears the selector and preserves the battery. Checkpoints also preserve the selector, which [replay](../../../lab/replay.omg) compares each field. See the [pin tests](../../../hardware/tests.omg), [bus tests](tests.omg) and [power-cycle tape](../../../../../tests/snes/multicart/switch.sgc).

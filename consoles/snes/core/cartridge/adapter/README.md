@@ -36,7 +36,7 @@ build/player/omega-program --replay tests/cartridge/fc6.sgc "$bios"
 build/player/omega-program --replay tests/cartridge/fc7.sgc "$bios" "Gamars Super Disk FC-301 Copier BIOS V7.16 [!].smc"
 ```
 
-[Catalog checks](../../../../../tests/snes/catalog/README.md#reviewed-milestones) cover all three images. The [V6 tape](../../tests/cartridge/fc6.sgc) holds L to change language, then A to enter the English menu. Its drive probe can miss short presses. The [V7 tape](../../tests/cartridge/fc7.sgc) presses A and then Down to select the second menu item.
+[Catalog checks](../../../../../tests/snes/catalog/README.md#reviewed-milestones) cover all three images. The [V6 tape](../../../../../tests/snes/cartridge/fc6.sgc) holds L to change language, then A to enter the English menu. Its drive probe can miss short presses. The [V7 tape](../../../../../tests/snes/cartridge/fc7.sgc) presses A and then Down to select the second menu item.
 
 | Revision | Field | No input | Tape |
 | --- | ---: | --- | --- |
@@ -78,4 +78,4 @@ Each pair passed headless checkpoint replay. The [archive checks](../../../../..
 | DX V1.122 11-14-94 | `e515eab53e995299` | 1,080 | `10a9e7cce46c4d22` | `af058fd1091b543a` |
 | DX V01-04-1996 | `c48334789d0551b3` | 1,080 | `a4cadd0500a64137` | `8447a4c7384cfa91` |
 
-[Down](../../tests/cartridge/adapter.sgc) selects the second row in the first three menus. The [Interceptor tape](../../tests/cartridge/sdi.sgc) holds Y on port two for 60 fields to show “INSERT DISK” in English. [V2.8CC](../../tests/cartridge/wild.sgc) and [DX](../../tests/cartridge/dx.sgc) press Right for six fields after 520 and 1,000 fields respectively. The selection moves from the cartridge to the floppy disk.
+[Down](../../../../../tests/snes/cartridge/adapter.sgc) selects the second row in the first three menus. The [Interceptor tape](../../../../../tests/snes/cartridge/sdi.sgc) holds Y on port two for 60 fields to show “INSERT DISK” in English. [V2.8CC](../../../../../tests/snes/cartridge/wild.sgc) and [DX](../../../../../tests/snes/cartridge/dx.sgc) press Right for six fields after 520 and 1,000 fields respectively. The selection moves from the cartridge to the floppy disk.
