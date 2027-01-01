@@ -30,6 +30,8 @@ Run [ControllerPackageTests](../../board/layout/controller/cnt_nus_test.omg) wit
 
 [compute_nus005_rest_pose_from_lower](n64_controller_loft.omg) sends all lower shell vertices to [Fabrica’s pitch solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md). The Controller Pak sits 0.40 mm inside the sleeve mouth. Its disassembly travel follows the tilted local Y axis. The control joints expect zero roll. The nominal centre of mass (0, 14, −12) mm is an assumption. A physical assembly needs a mass and balance test.
 
+With the [inclined sleeve](../../../../../tools/n64_cad_compile/controller/README.md#controller-pak-sleeve) the fitted bench plane has 12.99° pitch and 10.902 mm lift, with or without the accessory. The lower STL touches at X ≈ ±65.20, Y ≈ −3.67, Z ≈ 32.60 and X ≈ 0.319 ± 15.36, Y ≈ −27.61, Z ≈ −71.20 mm. The installed Pak clears the bench by 0.420 mm. Before the change the level mouth set a 16.29° pitch. The archived lower shell at `ee3d767e` gives about 13.75° when sampled in 1 mm X sections. Compare the support locations separately. The archived rear support is farther forward near Z = −54 mm.
+
 On r5 the bench touches the socket at X = −23.589 and +24.227, Y = −24.500, Z = −37.843 mm, and the middle grip near (0, 11.507, 69.640) mm. Pitch is 18.521° and vertical translation is 11.210 mm. The [hardware regression](../../tests_audit.omg) tests all three witnesses and reverses the decoded vertex order. Earlier builds sampled by vertex index and could return supports several millimetres above the desk. The fourth corner of the socket sketch also missed its final tangent point, leaving only two contacts at zero roll.
 
 ## Physical review
