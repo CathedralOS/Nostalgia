@@ -29,7 +29,7 @@ build/nus001/export/nus001_export build/nus001/prototypes
 
 The [export CLI](export_cli.omg) writes individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, the controller D-pad, L/R shoulders, stick, pivot, upper and lower bearing parts, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
 
-The keyed Game Pak uses [two printed warnings](../../../tools/n64_cad_compile/cartridge/README.md#fit-the-prototype-warnings). Keep `trial_front.svg` and `trial_rear.svg` registered with their matching `_die.svg` files. Each sheet is 64 × 56 mm including trim space. Never connect to a retail console or apply power.
+The keyed Game Pak uses [front artwork and a rear safety label](../../../tools/n64_cad_compile/cartridge/README.md#fit-the-cartridge-labels). Keep `trial_front.svg` and `trial_rear.svg` registered with their matching `_die.svg` files. Each sheet is 64 × 56 mm including trim space. Never connect to a retail console or apply power.
 
 The underside carries a 70 × 23 mm prototype tag and a 41 × 14.4 mm model tag. [Identification stock](../../../consoles/n64/hardware/manufacturing/identification.omg) supplies both the printable `nus001_prototype.svg` and `nus001_model.svg` and the assembled faces. Print at actual size. The model identifier is basic Code 39 with X = 0.24 mm, 3∶1 bars and 3.34 mm clear margins. It is shared by every unit. No serial or electrical rating is assigned.
 

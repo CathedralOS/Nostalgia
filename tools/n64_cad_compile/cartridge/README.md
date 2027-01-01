@@ -23,11 +23,11 @@ The [installed-cartridge photo by Céréales Killer](https://commons.wikimedia.o
 
 Our 114 × 76 × 17.20 body leaves 0.35 lateral and 0.50 front and rear clearance in the lower guide, before tolerances. The 159 radius crown blends into the two faces with a 0.80 radius return. Each half has a 0.18 edge break on the crown. The front bed is 57.40 wide with rounded shoulders. The rear bed is 62 × 31. Both are 0.30 deep. The five-degree draw and three-chord 0.24 floor radius are proposed tooling choices. Six finished sections per half check the transition to the flat bed. The 0.015 allowance is a geometry regression tolerance. Confirm the draw and the transfer fit on physical coupons. Nominal wall thickness is 2.00 away from pockets, grooves, edge breaks and fasteners.
 
-### Fit the prototype warnings
+### Fit the cartridge labels
 
 Run the [prototype exporter](../../../apps/workbench/nus001/export_cli.omg) to make `trial_front.svg`, `trial_rear.svg` and the matching `_die.svg` cutting silhouettes. Both sides use the same 64 × 56 mm sheet frame for print and cut. Print the [artwork](../../../consoles/n64/hardware/manufacturing/trial_print.omg) at 100% from the outward face. Cut along the die perimeter once. The [mesh](../../../consoles/n64/hardware/enclosure/peripherals/nus01_film.omg) mounts the same runs against the two seats and reverses the rear frame so the text reads from behind. Verify registration, adhesion and edge lift with actual stock.
 
-Keep the assembly unpowered. Seat the **DO NOT POWER** blanks directly on the flat floors. Total film, print and adhesive thickness is 0.14. The front blank is 55.60 wide from Y 46.90 to the Y 100.30 crown, with R158.10 top and R1.80 corners. The rear is 60.20 × 29.20 about Y 61.00 with R1.10 corners. Both centre on X 0.
+Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **DO NOT POWER** identification label directly on the flat floors. Total film, print and adhesive thickness is 0.14. The front blank is 55.60 wide from Y 46.90 to the Y 100.30 crown, with R158.10 top and R1.80 corners. The rear is 60.20 × 29.20 about Y 61.00 with R1.10 corners. Both centre on X 0.
 
 | Side | Bed Z | Exposed Z | Flat land at CAD edges | Flat land at full radii | Door plane clearance |
 |---|---:|---:|---:|---:|---:|
