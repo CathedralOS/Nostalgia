@@ -56,6 +56,19 @@ orthographic view with uncertain perspective. Pixel residuals cannot certify
 dimensional accuracy or mechanical fit. Keep measured sections, interference
 tests and physical measurements alongside the screenshots.
 
+## Inspect J1 and the Pak
+
+Run `../inspect/n64_inspect socket` from the review directory. The [mating study](../../consoles/n64/hardware/enclosure/controller/socket/README.md) explains the force estimate, guide offsets and manufacturing limits. The command verifies the 44 openings in the assembled substrate and reports contact registration over a 6 mm withdrawal. It is also included in `all`.
+
+| Output | What to inspect |
+| --- | --- |
+| `j1-empty.png`, `j1-mated.png`, `j1-tails.png` | Unloaded guides, seated card, tab fit and unsoldered tail protrusion |
+| `j1-free.png`, `j1-loaded.png`, `j1-alternate.png`, `j1-tab.png` | 16 µm row spacing through the staggered contacts and right ground tab |
+| `j1-entry.png`, `j1-engaged.png` | 4 µm spacing through the bevel at 3.50 mm withdrawal and the plated land at full seating |
+| `j1-installed.png`, `j1-locating.png` | 34 µm spacing through the shells, substrate, guide, carrier and right locator |
+
+Section images look along −X with the cord to the right. Grey represents casing and shield, brown the controller board, dark plastic the socket, green the Pak and gold the contacts. The command rejects empty cuts, unclosed or reversed intervals and overlapping material on sampled rows. This is a selection of planes and heights. It cannot prove clearance everywhere, account for manufacturing variation or verify the spring stock.
+
 ## Find a board opening
 
 Run `../inspect/n64_inspect visibility` from the same review directory. Use an empty directory to avoid old PNGs. It builds each populated device independently and prints the rest transform, count, first 16 hits in scene millimetres and unit ray directions. If a board is exposed it saves the first view in `controller-exposure.png` or `console-exposure.png`. The sampled line passes through the image centre. A subpixel gap may appear only at high magnification. No aperture exemptions apply. This command reports observations and returns a process error for missing geometry, failed scans or failed file writes. Check the exposure count itself for the design decision.

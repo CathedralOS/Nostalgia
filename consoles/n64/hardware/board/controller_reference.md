@@ -27,6 +27,8 @@ The reduced circuit uses positive Y toward the rear of the controller. The old a
 
 ### Pak socket and unresolved wiring
 
+The [J1 mating study](../enclosure/controller/socket/README.md) uses the same registered drills and slot strokes as the electrical board. The assembled substrate cuts the 10 nonplated holes and all 34 J1 operations. Simulation-only routing vias are excluded from that 3D view. The separate unpowered gauge retains just the 10 mechanical holes.
+
 [The socket layout](layout/pak_socket.omg) assigns all 32 contact numbers from the pinned CFS8120 design. Each has one Ø1 mm plated drill and a Ø1.75 mm annular land. The four staggered rows preserve the donor's departure from nominal pitch to the nearest micrometre. J1.1 and J1.17 share GND, J1.15 and J1.31 share VCC (named VDD33 here), and J1.9 routes A2 to U1.41. The workbench still highlights A2 for aggregate Pak activity. The first trial routed the return across the right shoulder switch. At Y = 46.400 mm the revised 450 µm trace leaves 250 µm nominal clearance from the switch trace and leading row.
 
 The reduced U1 has 20 lands bearing selected donor pin numbers. Its positions and geometry do not match the 64-pin package. The remaining 27 Pak signals have individual names and holes but lack U1 endpoints. [The donor check](layout/pak_socket.omg) compares every J1 contact with its expected U1 pin numbers by identity. It reports 38 missing U1 terminals on these nets. In addition to the 27 primary terminals, D5 goes to both U1.50 and U1.51, VCC needs four further pads and GND needs six. KiCad 10 error-level DRC and the 10 µm and 25 µm readback checks detect no opens on the modeled netlist. Those checks cannot detect the omitted endpoints.
