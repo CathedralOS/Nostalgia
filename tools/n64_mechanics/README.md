@@ -153,6 +153,7 @@ Run [`../inspect/n64_inspect pins`](edge/README.md#check-the-four-donor-exports)
 Run `../inspect/n64_inspect packages p6.d356` to [check a rigid lead pattern](../../consoles/n64/hardware/board/motherboard_reference.md#rigid-package-fit-on-the-reproduction) against the 280 CPU and RCP lands on the revision 03 reproduction. The proposed full-coverage gauge and two independent community drawing projections all fail. [Bank pitches and coupon dimensions](../../consoles/n64/hardware/board/motherboard_reference.md#compare-community-package-drawings) explain where the proposals differ.
 
 Run [`../inspect/n64_inspect fingers`](edge/gauge/README.md) from a separate directory to generate the passive, two-sided 50-channel continuity coupon and its bench sheet. Pass a KiCad IPC-D-356A export to check the finished terminal geometry. Use [`../inspect/n64_inspect pressure`](edge/socket/README.md) for a separate proposed opposing spring pair, force estimates and limiting gauge dimensions.
+Run `../inspect/n64_inspect receiver` to generate and verify the [passive P6 mounting coupon](edge/receiver/README.md). It preserves the complete drill pattern for a loose socket and keeps the bare terminals isolated. Keep power disconnected.
 
 Use `../inspect/n64_inspect eight` in a separate empty directory to write the [keyed eight-position trial](edge/README.md). Keep it unpowered. The plain 50-channel gauge must stop at the bridge on this trial guide.
 
