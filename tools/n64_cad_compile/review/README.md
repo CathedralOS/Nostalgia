@@ -26,12 +26,15 @@ Build the [current controller](../README.md#regenerate-and-inspect) into `build/
 
 ```sh
 omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+status=0
+build/trace/n64_deck_trace "$old" || status=$?
+test "$status" -eq 1
 build/trace/n64_deck_trace "$old" build/n64_ctrl_upper.stl
 ```
 
-Two files select regression mode. The first must match SHA-256 `097d8102787d27d37c5b156ff50652f4d00dc37cf6074acaf1192df6398cf9c7`. The program requires that its ledge pass 60 mm on each side, then fail before reaching the rim. The second must pass on both sides. With only one argument the program checks that file as a candidate. Consequently the historical file alone must exit 1. A malformed input, a different control digest or an invalid evaluation exits 2. The capacity is 65,536 triangles.
+Two files select regression mode. The first must match SHA-256 `097d8102787d27d37c5b156ff50652f4d00dc37cf6074acaf1192df6398cf9c7`. The program requires that its ledge pass 60 mm on each side, then fail before reaching the rim. Both returns must also fail the drop and change-in-slope requirements. The second file must pass all four traces. With only one argument the program checks that file as a candidate. Consequently the historical file alone must exit 1. A malformed input, a different control digest or an invalid evaluation exits 2. The capacity is 65,536 triangles.
 
-## Measurement
+## Front ledges
 
 The [Fabrica inspector](https://github.com/CathedralOS/Fabrica/blob/main/source/design/metrology/README.md#continuous-step-reach) measures the continuous vertical drop between two rails 4 mm apart in Z, from |X| = 36 to 74.25 mm. Both follow the bend, with the deck toward the cord and foot toward the player. The minimum drop tapers from 3.00 to 0.11 mm as the deck turns. At Z = −24 mm the outermost side can lie at most 4.00 mm beyond the uninterrupted reach. These engineering limits allow a corner radius. They require independent physical validation.
 
@@ -43,3 +46,31 @@ The [Fabrica inspector](https://github.com/CathedralOS/Fabrica/blob/main/source/
 | Right | 66.923 | 77.991 | 11.068 | 7.327 | −0.266 |
 
 The historical solid satisfied the local height checks at 36, 48 and 60 mm. Its outer drop reverses sign before the end. Keep the [geometry checks](../controller/README.md) and full qualification alongside this review. The rail test alone cannot establish a connected sharp edge or physical fidelity.
+
+## Side returns
+
+From Z = −21 to −29 mm the direction of the ledge changes. The [return check](https://github.com/CathedralOS/Fabrica/blob/main/source/design/metrology/README.md#trace-a-return-along-a-side-wall) now follows the corner toward the cord. At each Z it compares the heights on three rails 1 mm apart along X. It requires a drop of at least 0.72 mm between deck and foot and at least 0.22 mm more drop than in the preceding millimetre on the deck. A sloped grip alone can give a large drop while showing little change in slope.
+
+The [path](../qualification/deck_trace.omg) declares five centre positions. At a narrower station the path moves inward to leave at least 0.15 mm from the foot to the projected rim. The inspector interpolates the three rails between knots and tests all intervals of the mesh. At Z = −29 the centre must end within 1.8 mm of the side.
+
+| Side check | Inspection |
+| --- | --- |
+| 6303 | Minimum transverse drop, with deck and foot faces |
+| 6304 | Longest interruption of drop, excess or support along Z |
+| 6305 | Remaining lateral distance to the outer rim at the terminal station |
+| 6306 | Minimum excess drop, with deck and inboard faces |
+| 6307 | Worst absolute rim displacement across the five historical stations |
+
+| Mesh | Minimum drop L / R | Minimum excess L / R | Interruption L / R | Terminal gap L / R |
+| --- | ---: | ---: | ---: | ---: |
+| Archive at `ee3d767e` | 0.825 / 0.991 | 0.286 / 0.539 | 0 / 0 | 0.650 / 0.650 |
+| NUS-005.r2 | 0.356 / 0.356 | 0.031 / 0.031 | 6.469 / 6.469 | 1.553 / 1.555 |
+| Revised upper `703b1d39` | 2.097 / 2.097 | 1.570 / 1.571 | 0 / 0 | 1.520 / 1.529 |
+
+The SHA-256 prefix identifies the reviewed STL. The revised upper also reaches 74.25 mm on both front traces with zero interruption. The side returns have substantially greater contrast than the archive. This test enforces a minimum and cannot establish that the slope is an accurate match.
+
+## Historical rim comparison
+
+For the five stations, measure the archived upper as in [metrology.omg](../qualification/metrology.omg). At each fixed Z take the largest outward X over all Y, separately for the left and right. Preserve the original asymmetry. The historical scan derivative supplied some design inputs and has no calibrated uncertainty.
+
+The standalone exit code covers the front and return traces. It prints the archived rim residuals separately. Full qualification records them under code 6307 with a 0.65 mm regression limit. The revised upper still exceeds that limit by a wide margin. At Z = −27 the left and right rims project 2.322 and 2.406 mm farther out than the archived profiles. Verify these widths and corner sections on independently registered hardware.
