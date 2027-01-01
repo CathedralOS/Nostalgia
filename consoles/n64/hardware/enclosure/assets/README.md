@@ -5,6 +5,7 @@ Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_ca
 | Part | Lower or power | Upper or reset |
 | --- | --- | --- |
 | NUS-001 case | [Lower](n64_console_bottom_asset.omg) | [Upper](n64_console_top_asset.omg) |
+| Removable service covers | [Underside EXT](base/n64_ext_cover_asset.omg) | [Expansion](base/n64_expansion_asset.omg) |
 | NUS-005 controller | [Lower](n64_ctrl_lower_asset.omg) | [Upper](n64_ctrl_upper_asset.omg) |
 | NUS-005 shoulders | [Left](shoulders/n64_ctrl_left_shoulder_asset.omg) | [Right](shoulders/n64_ctrl_right_shoulder_asset.omg) |
 | Console switch caps | [Power](n64_power_asset.omg) | [Reset](n64_reset_asset.omg) |
@@ -17,6 +18,8 @@ The [EXT cover](base/n64_ext_cover_asset.omg) and [service recess](../../../../.
 The two [Joybus banks](joybus/) include a housing and six terminals per pair. Use the [assembly notes](../peripherals/joybus.md) and [compiler](../../../../../tools/n64_cad_compile/joybus/README.md) for axes, land placement and installed clearance.
 
 The [cartridge compiler](../../../../../tools/n64_cad_compile/cartridge/README.md) produces the [label half](cartridge/n64_cart_front_asset.omg) and [screw half](cartridge/n64_cart_rear_asset.omg). Regenerate both whenever the PCB mounting pattern changes.
+
+The [NUS-004 carrier](cartridge/n64_pak_body_asset.omg), [service cap](cartridge/n64_pak_cap_asset.omg) and [mechanical card gauge](cartridge/n64_pak_card_asset.omg) share the [Controller Pak compiler](../../../../../tools/n64_cad_compile/pak/README.md).
 
 The [Game Pak guide](cartridge/n64_guide_asset.omg) seats on J1 and carries two [hinged dust doors](../peripherals/nus01_door.omg). Their shared [leaf](cartridge/n64_dust_leaf_asset.omg) is exported once. The runtime uses the common solid builder for both instances.
 

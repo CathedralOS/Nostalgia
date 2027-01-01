@@ -9,7 +9,8 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 | Shells | [Compiler and fitting notes](../../../../../tools/n64_cad_compile/controller/README.md), [scene transform and decoder](n64_controller_loft.omg) |
 | PCB and component envelopes | [Board outline](../../board/controller_profile.omg), [switch positions](../../board/controller_buttons.omg), [assembly](controller_pcba.omg) |
 | Screws and receivers | [Common axes and seats](fasteners.omg) |
-| Controller Pak and socket | [Joint dimensions](pak_datums.omg) |
+| Captive cord | [Bore and boot](cord_exit.omg), [assembly check](../../../../../tools/n64_cad_compile/controller/controls/README.md#controller-cord-capture), [routing](harness.omg), [P1 plug and seating](../peripherals/joybus.md#laid-out-controller-lead) |
+| Controller Pak and socket | [Joint dimensions](pak_datums.omg), [assembled hardware](pak_hardware.omg), [carrier, cap and gauge](../../../../../tools/n64_cad_compile/pak/README.md) |
 | D-pad | [Rocker solid](../../../../../tools/n64_cad_compile/controller/dpad.omg), 12.64 mm from center to tip and 4.24 mm arm half-width before the 0.65 mm chamfer |
 | L/R keys | [Pivot and paddle](shoulder/layout.omg), [joints](shoulder/motion.omg), [motion checks](../../../../../tools/n64_cad_compile/controller/shoulder/README.md) |
 | Controls | [Key and paddle geometry](../../../../../tools/n64_cad_compile/controller/controls/README.md), [asset assembly](n64_controller.omg) |
@@ -17,7 +18,7 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 
 ## Bench placement
 
-[compute_nus005_rest_pose_from_lower](n64_controller_loft.omg) sends all lower shell vertices and the four cap corners to [Fabrica’s pitch solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md). The control joints expect zero roll. The nominal centre of mass (0, 14, −12) mm is an assumption. A physical assembly needs a mass and balance test.
+[compute_nus005_rest_pose_from_lower](n64_controller_loft.omg) sends all lower shell vertices to [Fabrica’s pitch solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md). The Controller Pak sits 0.40 mm inside the sleeve mouth. Its disassembly travel follows the tilted local Y axis. The control joints expect zero roll. The nominal centre of mass (0, 14, −12) mm is an assumption. A physical assembly needs a mass and balance test.
 
 On r5 the bench touches the socket at X = −23.589 and +24.227, Y = −24.500, Z = −37.843 mm, and the middle grip near (0, 11.507, 69.640) mm. Pitch is 18.521° and vertical translation is 11.210 mm. The [hardware regression](../../tests_audit.omg) tests all three witnesses and reverses the decoded vertex order. Earlier builds sampled by vertex index and could return supports several millimetres above the desk. The fourth corner of the socket sketch also missed its final tangent point, leaving only two contacts at zero roll.
 

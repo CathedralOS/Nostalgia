@@ -8,6 +8,7 @@ This is a dimensional prototype based on the original project’s Wesk section m
 |---|---|---|
 | Assembly | [nus001_datums.omg](nus001_datums.omg) | Board position, case bolt axes, drill pattern, connector axes, insertion and hinge datums |
 | Profile | [n64_console_surface.omg](n64_console_surface.omg) | Roof sections, shoulder blend and perimeter stations |
+| Memory cover | [cover.omg](../../../../../tools/n64_cad_compile/console/expansion/cover.omg) | Roof sampling, cavity stock, finger recess, tactile grip and ledge |
 | Shell | [console_compile.omg](../../../../../tools/n64_cad_compile/console_compile.omg) | Wall offset, parting, vents, panel cutouts and export checks |
 | Heat and shielding | [thermal.omg](thermal.omg), [shields.omg](../../../../../tools/n64_cad_compile/console/shields.omg) | Formed tray and cap, mounting pads, adhesive film, aluminium spreader and vent paths |
 | Floor | [base.omg](base.omg), [underbody.omg](../../../../../tools/n64_cad_compile/console/underbody.omg), [ext_bay.omg](../../../../../tools/n64_cad_compile/console/ext_bay.omg) | Cooling pattern, rubber feet, removable cover and EXT socket envelope |
@@ -99,3 +100,9 @@ build/cad/n64_cad_compile console
 ```
 
 The output under `build/` includes `n64_cad_top.stl`, `n64_cad_bot.stl` and two `n64_console_*_asset.omg` files. The same run produces `n64_power`, `n64_reset`, `n64_power_link` and `n64_reset_link` as STL, faceted STEP and FCAD modules. It also produces `n64_guide` in all three formats, plus `n64_dust_leaf` as STL and faceted STEP. Inspect the export and diagnostic log before promoting those assets into [assets/](../assets/). The compiler checks intermediate solid integrity and volume changes, then samples the centerlines and eight radial sectors per fastening site. These checks do not establish electrical completeness, structural strength or production fit.
+
+## Expansion opening
+
+The roof stock includes a continuous reinforcement before the aperture is cut. The 56.8 × 38.2 mm seat surrounds a 50 × 31.6 mm passage. Place the cored lid on the Y = 62.00 mm land, with the blind finger well toward the cartridge slot. It has a nominal 0.30 mm lateral clearance and follows the case roof with a 0.17 mm setback. Four 0.38 mm grip points and the finger well are solid features.
+
+Require `MEMORY_DOOR_OK seats=88` and a nonempty STEP file. At each sampled bearing position require 1.99 mm of support, 1.60 mm of cover and a height mismatch below 0.01 mm. These are nominal checks on the generated meshes. This is a lift-off prototype. Spring retention, marking depth, shrinkage, fit with a donor Expansion Pak and release forces remain open.
