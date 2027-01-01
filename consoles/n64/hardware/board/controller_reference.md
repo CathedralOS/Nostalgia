@@ -2,14 +2,14 @@
 
 [Hardware](../README.md) · [Assembly](../enclosure/controller/controller_pcba.omg) · [Audit tests](../tests_audit.omg)
 
-Use the **unpowered fit gauge** to test clearance before ordering a populated PCB. The KiCad electrical reference currently fails DRC. The workbench uses a separate reduced circuit for live button highlighting.
+Use the **unpowered fit gauge** to test clearance before ordering a populated PCB. The KiCad electrical reference currently fails DRC. The workbench and copper exports share a separate [unpowered prototype route](../../../../tools/n64_routing/README.md).
 
 | Task | Source | Scope |
 | --- | --- | --- |
 | Check the physical outline and holes | [KiCad gauge](reference/controller_fit_gauge.kicad_pcb) · [STEP](reference/controller_fit_gauge.step) | 140 × 60 × 1.6 mm, 26 line segments, 8 arcs and 10 nonplated holes. No copper or components. |
 | Inspect the 3D assembly | [Board profile](controller_profile.omg) · [Controls](controller_buttons.omg) · [Screw positions](../enclosure/controller/fasteners.omg) · [Pak](../enclosure/controller/pak_datums.omg) | The display uses the measured outline, drill centres and footprint origins. Component bodies, membrane stroke, shell pose and seating heights still need measurement on hardware. |
-| Follow the button signals | [Controller simulation](nus_ctrl_pcb.omg) | 20 driven nets and 27 single-ended Pak signals. Its DRC and ZIP tests cover the prototype only. |
-| Place the 57-net board | [Offline population](layout/population.omg) · [Placement tests](../../../../tools/n64_mechanics/population_tests.omg) | 43 footprint sites and 189 terminals. The initial board has 132 missing connections. |
+| Follow the button signals | [Routed controller](nus_ctrl_pcb.omg) | 57 connected nets. The workbench still highlights selected input and power nets. |
+| Place the 57-net board | [Placement](layout/population.omg) · [Placement tests](../../../../tools/n64_mechanics/population_tests.omg) | 43 footprint sites and 189 terminals. The initial board has 132 missing connections. |
 | Inspect electrical design | [RWeick CFS8120-200010-00](https://github.com/RWeick/N64-Controller-CFS8120-200010-00/tree/cb21baaaad183410c0439e65bd702f83788aa32f) | Upstream KiCad project, 51 footprints, 64-pad CNT-NUS, 32 Pak contacts and two shield tabs. Use this revision only. |
 
 ## Provenance and coordinate system
@@ -22,9 +22,9 @@ The PCB file SHA-256 is `31c4876dde37f904d0ab3fa47077fd844c3e556ece14075b07ad706
 * The other six H holes are Ø2.2 mm. The [machined locating pins](../../../../tools/n64_cad_compile/qualification/joints/README.md) use H2 at (63.107, 17.845) and H7 at (110.539, 18.826) from the underside. The reference identifies both as nonplated mounting holes. Confirm neither is reserved for donor components or flexible membranes. H1 and H6 retain their clamping screws. J1 has two Ø4.3 mm nonplated holes on 40 mm centres and a socket centre at (70.069, 51.05). The gauge omits all plated slots and contacts.
 * Confirm the actual controller revision before fitting. Measure stock thickness, both wing gaps, shoulder heights, connector travel and membrane compression on a donor. Verify the board sits without bending when the screws are tightened.
 
-## Check the reduced circuit against the gauge
+## Check the routed circuit against the gauge
 
-The reduced circuit uses positive Y toward the rear of the controller. The old approximation with three rectangular notches let a trace pass rule checks while crossing the true edge. Both electrical writers, the inspector and the assembled substrate use the same 106-point perimeter. The controller rounds the source chord endpoints to the nearest micrometre once, when building the board. The independent gauge retains the analytic arcs. Run [the offline copper check](../../../../tools/n64_mechanics/README.md#inspect-the-plotted-copper) to test every route, drill, annulus and land against that perimeter at 0.5 mm. The footprint boxes use 0.2 mm. The centre cut reaches Y = 12.0 mm. The ground return now runs at Y = 13.4 mm. C-right turns inboard of the sloping rear edge and C-up clears H4. For an independent check, export the reduced circuit to KiCad, replace its Edge.Cuts with the gauge lines and arcs translated by (−75.578, −63.844) mm, and check copper-to-edge clearance at 0.5 mm. Do not duplicate the drills. The two Ø4.3 mm nonplated holes at X = ±20 mm belong to J1's 50 × 10 mm courtyard. The donor lists them as local J1 holes. Treating those holes as unrelated board fixtures produces two KiCad 10 courtyard conflicts. This overlay checks fit of the reduced artwork only. It cannot qualify the upstream electrical project.
+The routed board uses positive Y toward the rear of the controller. The old approximation with three rectangular notches let a trace pass rule checks while crossing the true edge. Both electrical writers, the inspector and the assembled substrate use the same 106-point perimeter. The controller rounds the source chord endpoints to the nearest micrometre once, when building the board. The independent gauge retains the analytic arcs. Run [the offline copper check](../../../../tools/n64_mechanics/README.md#inspect-the-plotted-copper) to test every route, drill, annulus and land against that perimeter at 0.5 mm. The footprint boxes use 0.2 mm. The centre cut reaches Y = 12.0 mm. For an independent check, export the routed prototype to KiCad, replace its Edge.Cuts with the gauge lines and arcs translated by (−75.578, −63.844) mm, and check copper-to-edge clearance at 0.5 mm. Do not duplicate the drills. The two Ø4.3 mm nonplated holes at X = ±20 mm belong to J1's 50 × 10 mm courtyard. The donor lists them as local J1 holes. Treating those holes as unrelated board fixtures produces two KiCad 10 courtyard conflicts. This overlay checks fit of the proposed artwork only. It cannot qualify the upstream electrical project.
 
 ### Proposed switch stack
 
@@ -49,7 +49,7 @@ The [J1 mating study](../enclosure/controller/socket/README.md) uses the same re
 
 [The socket layout](layout/pak_socket.omg) assigns all 32 contact numbers from the pinned CFS8120 design. Each has one Ø1 mm plated drill and a Ø1.75 mm annular land. The four staggered rows preserve the donor's departure from nominal pitch to the nearest micrometre. J1.1 and J1.17 share GND, J1.15 and J1.31 share VCC (named VDD33 here), and J1.9 routes A2 to U1.41. The workbench still highlights A2 for aggregate Pak activity. The first trial routed the return across the right shoulder switch. At Y = 46.400 mm the revised 450 µm trace leaves 250 µm nominal clearance from the switch trace and leading row.
 
-The reduced U1 has 20 lands bearing selected donor pin numbers. Its positions and geometry do not match the 64-pin package. The remaining 27 Pak signals have individual names and holes but lack U1 endpoints. [The donor check](layout/pak_socket.omg) compares every J1 contact with its expected U1 pin numbers by identity. It reports 38 missing U1 terminals on these nets. In addition to the 27 primary terminals, D5 goes to both U1.50 and U1.51, VCC needs four further pads and GND needs six. KiCad 10 error-level DRC and the 10 µm and 25 µm readback checks detect no opens on the modeled netlist. Those checks cannot detect the omitted endpoints.
+The former workbench used only 20 U1 lands. Its DRC passed while 27 Pak signals had no peer and 38 expected U1 pins were absent. [The donor check](layout/pak_socket.omg) now requires all 32 contact numbers and their assigned U1 endpoints. This includes the two D5 pads and the multiple supply and ground pads. [The package](layout/cnt_nus.omg) registers all 64 formed leads to their actual lands. The lead bends, package body height and solder process are provisional.
 
 J1.33 and J1.34 are shield slots. Both 2.50 × 4.00 mm lands have ground returns on the lower face. Independent KiCad drill and Gerber exports from the pinned donor locate the slot centres at X = 55.394 and 84.744 mm, Y = 51.050 mm. The Ø1.35 mm tool strokes run 0.85 and 1.40 mm along Y. The 0.30 mm offsets move the **copper** outwards to X = 55.094 and 85.044 mm. The prototype ZIP contains 70 operations in `pth-drill.drl`, including two G85 strokes, and 10 holes in `npth-drill.drl`. Plotting the emitted board separately in KiCad 9 confirmed both tool tables, all positions and both lands. All 34 J1 plated operations agree with donor CAM after translation and rounding to the nearest micrometre. A reversed slot stroke has the same endpoints. The mechanical gauge excludes the plated holes and slots by design. **Do not order the powered controller board from these outputs.**
 
@@ -84,7 +84,7 @@ corners and changes mask, stencil and solder wetting requirements.
 | J6 | Pins 1–6 carry XA, VCC, GND, XB, YA, YB. U1 pins 6–9 read XA, XB, YB, YA. |
 | C1, C2, C8 | C1 positive is pin 1. The body center is 1.25 mm to its right. The other two have 7.60 mm pitch. Package heights remain proposals. |
 
-IDs 1–47 follow the reduced circuit. Here ID 3 is the internal side of
+IDs 1–47 preserve the earlier simulation mapping. Here ID 3 is the internal side of
 F3, ID 4 means OSC1 and ID 6 means XA. IDs 48–50 are XB, YA and YB.
 IDs 51–54 are OSC2, R2.OSC2, R3-C14 and CNT-NUS.P60. IDs 55–57 are
 cable ground, 3.3 V and data. An unknown part ID or component kind means
@@ -103,7 +103,9 @@ An unrouted KiCad 9.0.2 export returned zero error-level placement
 violations and 132 unconnected items. All 57 nets start open, with zero
 single-terminal nets. The regression checks that merging two optical
 channels fails the endpoint test even if placement DRC stays clean.
-Routing and manufacturing release require separate verification.
+[Route and verify](../../../../tools/n64_routing/README.md) with the offline driver. The current board required four deterministic passes and has 647 tracks and 72 additional plated vias. KiCad 9.0.2 found no violations or unconnected items. Both 25 and 10 µm Gerber readbacks identified 391 layer contacts in 57 connected components. The router protects the eleven switch windows, each H1/H6 clamp face and the D-pad bearing. Mechanical clearance assumes the stated mounting and guide tolerances.
+
+The board is a design trial. Validate the conflicting donor signals, connector pin orientation, power distribution, component heights, actuator stack and fabrication limits before any powered build.
 
 ## Regenerate and check the unpowered gauge CAM
 
