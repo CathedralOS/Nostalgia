@@ -1,0 +1,222 @@
+// Run the native RDP reference and check nearby frames against the live
+// crop. The caller owns the emulator memory and both image buffers.
+use metrics.omg;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {silicon_core}/fault.omg;
+use buffers.omg;
+use script.omg;
+use pixels.omg;
+
+public const CRT_W: u32 = 640u32;
+public const CRT_H: u32 = 480u32;
+// Run canonical native CPU RDP (`consoles/n64/core`) to `sc.stop_frame` and align VI swap phase (+0..+3) in ONE pass.
+public machine run_native_cpu_ref(
+    rom: @[u8],
+    rom_len: u64,
+    sc: @|script|::AuditScript,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    sram: @mutable [u8],
+    raw_fb: @mutable [u8],
+    wgpu_640x480: @[u8],
+    cand_640x480: @mutable [u8],
+    out_640x480: @mutable [u8],
+    out_tris: @mutable u32,
+    out_st: @mutable |metrics|::AuditDiffStats,
+    out_phase: @mutable u32
+) -> bool8
+    reaches none
+{
+    let clen: u64 = match rom_len <= rom.length { true -> rom_len, false -> rom.length };
+    let ok: bool8 = (clen >= 4096u64) && (rdram.length >= 8_388_608u64) && (hidden.length >= 1_048_576u64) && (sram.length >= 131_072u64);
+    transition ok {
+        false -> false,
+        true -> run_core(@rom[..clen], sc, rdram, hidden, sram, raw_fb, wgpu_640x480, cand_640x480, out_640x480, out_tris, out_st, out_phase)
+    }
+
+    machine zero_u8(buffer: @mutable [u8], offset: u64) requires offset <= buffer.length terminates by buffer.length - offset reaches none {
+        transition offset < buffer.length { false -> {}, true -> clear_byte(buffer, offset) }
+    }
+    machine clear_byte(buffer: @mutable [u8], offset: u64) requires offset < buffer.length terminates by buffer.length - offset reaches none {
+        buffer[offset] = 0u8;
+        zero_u8(buffer, offset + 1u64);
+    }
+
+    machine scan_to_640(con: @|n64_core|::N64Console, rdram: @[u8], hidden: @[u8], raw_fb: @mutable [u8], dst: @mutable [u8]) -> bool8 reaches none {
+        let vi_w: u32 = con.io.vi_width;
+        let is_hires: bool8 = vi_w > 400u32;
+        let fw: u32 = match is_hires { true -> 640u32, false -> 320u32 };
+        let fh: u32 = match is_hires { true -> 480u32, false -> 240u32 };
+        _ = |n64_core|::scanout_n64_frame(con, rdram, hidden, raw_fb, fw as u64, fh as u64);
+        |pixels|::resize_rgba_nearest(@raw_fb[..], fw, fh, CRT_W, CRT_H, dst)
+    }
+
+    machine run_core(
+        rom_s: @[u8],
+        sc: @|script|::AuditScript,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        sram: @mutable [u8],
+        raw_fb: @mutable [u8],
+        wgpu_640x480: @[u8],
+        cand_640x480: @mutable [u8],
+        out_640x480: @mutable [u8],
+        out_tris: @mutable u32,
+        out_st: @mutable |metrics|::AuditDiffStats,
+        out_phase: @mutable u32
+    ) -> bool8
+        reaches none
+    {
+        zero_u8(rdram, 0u64);
+        zero_u8(hidden, 0u64);
+        zero_u8(sram, 0u64);
+        mutable con: |n64_core|::N64Console = |n64_core|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64_core|::boot_n64_from_rom(@mutable con, rdram, rom_s);
+        step_loop(@mutable con, rdram, hidden, rom_s, sram, sc, 0u32, sc.stop_frame);
+        $out_tris = (con.rdp.triangles_drawn & 0xFFFF_FFFFu64) as u32;
+        let ok0: bool8 = scan_to_640(@con, @rdram[..], @hidden[..], raw_fb, out_640x480);
+        $out_phase = 0u32;
+        match ok0 {
+            true -> {
+                $out_st = diff_mid_640(@out_640x480[..], wgpu_640x480);
+                // Check +1, +2, +3 VI frames in-place (zero reboot!) for double/triple-buffered N64 swap alignment.
+                phase_loop(@mutable con, rdram, hidden, rom_s, sram, sc, raw_fb, wgpu_640x480, cand_640x480, out_640x480, out_st, out_phase, 1u32);
+            },
+            false -> { $out_st = |metrics|::AuditDiffStats { flagged: true, flag_code: 1u32, .. }; }
+        };
+        ok0
+    }
+
+    machine phase_loop(
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_s: @[u8],
+        sram: @mutable [u8],
+        sc: @|script|::AuditScript,
+        raw_fb: @mutable [u8],
+        wgpu_640x480: @[u8],
+        cand_640x480: @mutable [u8],
+        out_640x480: @mutable [u8],
+        out_st: @mutable |metrics|::AuditDiffStats,
+        out_phase: @mutable u32,
+        ph: u32
+    )
+        requires ph >= 1u32 && ph <= 4u32
+        terminates by 4u32 - ph
+        reaches none
+    {
+        let want: bool8 = (ph <= 3u32) && out_st.flagged && (out_st.rgb_skew < 14.0) && (out_st.white_pct < 70.0) && (out_st.black_pct < 95.0);
+        transition want {
+            false -> {},
+            true -> phase_step(con, rdram, hidden, rom_s, sram, sc, raw_fb, wgpu_640x480, cand_640x480, out_640x480, out_st, out_phase, ph)
+        }
+    }
+
+    machine phase_step(
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_s: @[u8],
+        sram: @mutable [u8],
+        sc: @|script|::AuditScript,
+        raw_fb: @mutable [u8],
+        wgpu_640x480: @[u8],
+        cand_640x480: @mutable [u8],
+        out_640x480: @mutable [u8],
+        out_st: @mutable |metrics|::AuditDiffStats,
+        out_phase: @mutable u32,
+        ph: u32
+    )
+        requires ph >= 1u32 && ph <= 3u32
+        terminates by 4u32 - ph
+        reaches none
+    {
+        let f_cur: u32 = sc.stop_frame +% (ph - 1u32);
+        let pad: |script|::PadSample = |script|::eval_script_pad(sc, f_cur);
+        let ctrl: |n64_pif|::N64ControllerState = |n64_pif|::N64ControllerState {
+            connected: true,
+            buttons: pad.buttons,
+            stick_x: pad.stick_x,
+            stick_y: pad.stick_y
+        };
+        _ = |n64_core|::set_controller_input(con, 0u64, ctrl);
+        _ = |n64_core|::run_n64_until_frame(con, rdram, hidden, rom_s, sram, 2_000_000u64);
+        let ok_c: bool8 = scan_to_640(@$con, @rdram[..], @hidden[..], raw_fb, cand_640x480);
+        match ok_c {
+            true -> {
+                let st_c: |metrics|::AuditDiffStats = diff_mid_640(@cand_640x480[..], wgpu_640x480);
+                match (st_c.ssim > out_st.ssim) || (!st_c.flagged && out_st.flagged) {
+                    true -> {
+                        $out_st = st_c;
+                        $out_phase = ph;
+                        _ = |buffers|::copy_fixed(out_640x480, @cand_640x480[..]);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        phase_loop(con, rdram, hidden, rom_s, sram, sc, raw_fb, wgpu_640x480, cand_640x480, out_640x480, out_st, out_phase, ph + 1u32);
+    }
+
+    machine step_loop(
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_s: @[u8],
+        sram: @mutable [u8],
+        sc: @|script|::AuditScript,
+        frame_index: u32,
+        lim: u32
+    )
+        requires frame_index <= lim
+        terminates by lim - frame_index
+        reaches none
+    {
+        transition frame_index < lim {
+            false -> {},
+            true -> step_one(con, rdram, hidden, rom_s, sram, sc, frame_index, lim)
+        }
+    }
+
+    machine step_one(
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_s: @[u8],
+        sram: @mutable [u8],
+        sc: @|script|::AuditScript,
+        frame_index: u32,
+        lim: u32
+    )
+        requires frame_index < lim
+        terminates by lim - frame_index
+        reaches none
+    {
+        let pad: |script|::PadSample = |script|::eval_script_pad(sc, frame_index);
+        let ctrl: |n64_pif|::N64ControllerState = |n64_pif|::N64ControllerState {
+            connected: true,
+            buttons: pad.buttons,
+            stick_x: pad.stick_x,
+            stick_y: pad.stick_y
+        };
+        _ = |n64_core|::set_controller_input(con, 0u64, ctrl);
+        _ = |n64_core|::run_n64_until_frame(con, rdram, hidden, rom_s, sram, 2_000_000u64);
+        step_loop(con, rdram, hidden, rom_s, sram, sc, frame_index + 1u32, lim);
+    }
+}
+
+machine diff_mid_640(reference: @[u8], candidate: @[u8]) -> |metrics|::AuditDiffStats reaches none {
+    transition (reference.length >= 1054720u64) && (candidate.length >= 1054720u64) {
+        true -> compare_middle_rows(reference, candidate),
+        false -> |metrics|::compute_diff_stats(reference, candidate, CRT_W, CRT_H)
+    }
+    machine compare_middle_rows(reference: @[u8], candidate: @[u8]) -> |metrics|::AuditDiffStats
+        requires reference.length >= 1054720u64 && candidate.length >= 1054720u64
+        reaches none
+    {
+        |metrics|::compute_diff_stats(@reference[153600u64..1054720u64], @candidate[153600u64..1054720u64], CRT_W, 352u32)
+    }
+}
