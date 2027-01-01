@@ -21,7 +21,9 @@ The proposed laminate with adhesive totals 0.20 mm. It sits on the Y = 1.60 mm f
 
 ## Render packet reuse
 
-The [scene builder](../../../consoles/n64/hardware/enclosure/n64_mesh.omg) finishes local vertex edits, compacts the three index buckets in GPU staging storage, then adds the long cord and uploads the assembled mesh. External vertex offsets become stale at compaction. Geometry, shading and rigid motion all depend on retaining the complete vertex record.
+The [scene builder](../../../consoles/n64/hardware/enclosure/n64_mesh.omg) finishes vertex edits in two stages. It compacts the console and bench before placing the controller. After attaching the plugs it compacts only appended vertices, then adds the long cord. Preserve the full vertex record and finish any offset-based edits to each stage before compacting it. The [WebAssembly host](wasm/wasm_main.omg) exposes `mesh_valid` to check for overflow after boot. The [RDP and VI frame descriptor](wasm/rdp_frame.omg) is independent of the assembly mesh.
+
+On the populated controller and recessed cartridge scene, expanding 729,678 indices before and after the second-stage optimization gave byte-identical triangle streams. The build used 224,574 vertices. Check active counts again after each model revision.
 
 In a pinned wasm32 comparison on the [four-block scene](https://github.com/CathedralOS/Nostalgia/commit/993a3a54), active vertices dropped from 226,888 to 207,783, saving 764,200 bytes in the live packet. Expanding all 683,862 indices produced identical 27,354,480-byte streams. The fixed session allocation stayed at 141,134,960 bytes. The module grew by 2,480 bytes. Nine alternating Node instances per variant after warm-up measured median user CPU for boot plus GPU activation at 335 ms before and 362 ms after on a shared Linux worker. This measures startup and excludes module compilation. Do not infer frame rate from it. Repeat measurements after changing geometry or the renderer.
 
