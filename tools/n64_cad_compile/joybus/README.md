@@ -53,3 +53,7 @@ build/n64-compiler/n64_cad_compile harness
 - `P1_BOOT` measures surface separation across the nominal 0.040 mm radial bond line, requiring at least 0.015 mm. The controller sleeve has a nominal line fit on the jacket, with the same polygon clocking. Check the sleeve against both shell halves via the controller compiler.
 - [Installed clearance](installed.omg) decodes and welds the shading seams of each FCAD surface. `JACKET_CLEARANCE` checks the complete jacket against both pairs of socket housings, both case halves of each device, both shoulder keys and the Pak body. The minimum is 0.50 mm. Search stops at 1.50 mm. A failure prints a witness or `invalid_asset`. Surface separation cannot rule out complete containment.
 - These are stationary fit models. The grip is a solid overmould envelope and each split spring represents the seated shape. No internal conductors, solder terminations, contact load, gravity solution or electrical continuity are implied.
+
+### Inspect assembled contacts
+
+Each six-pin FCAD export keeps isolated exposure and exposure measured in the corresponding housing, using the same 64 directions and 11 mm range. Both parts move under the same transform. The runtime selects the isolated plane for X-ray and cutaway modes. Only the viewing data changes. The individual STEP files and grouped STLs still contain the terminal solids alone.
