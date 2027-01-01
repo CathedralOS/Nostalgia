@@ -65,3 +65,21 @@ memory and 128 KiB of SRAM. These observations can detect changes to
 execution, memory and profiling. They omit some internal device latches
 and the displayed image. A deliberate profiling change can affect the
 cache counters or hot list even if guest-visible state agrees.
+
+## PI status polling
+
+With Silicon `209e583` and Omega `67a11e155d7`, compare the board at
+`b0b4795` with DMA status polling enabled in the CPU chunk. Use CPU 1,
+tmpfs and eight launches of each build in the order above. All timed
+records, the three 256-call audits and the 64-call LZ77 record matched
+byte for byte. Median process times in milliseconds on a shared host follow.
+
+| Program | Calls | Before | With PI polling | User CPU before | User CPU after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 363 | 242.5 | 341 | 215.5 |
+| Cube | 64 | 533.5 | 538.5 | 512 | 455 |
+| N64NICCC | 64 | 342 | 290 | 327.5 | 272.5 |
+
+Cube elapsed time was inconclusive. In a separate eight-call LZ77 run
+using the development replay, Callgrind counted 3.049 billion host
+instructions before and 2.119 billion after the change.
