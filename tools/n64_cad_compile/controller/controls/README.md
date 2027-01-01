@@ -6,6 +6,8 @@ The [button stack](../../../../consoles/n64/hardware/enclosure/controller/button
 
 Every height starts at the uncompressed membrane surface. The centre post presses the pad while a bell around it allows 1.00 mm stroke. The nominal 0.12 mm flange endplay and 0.18 mm radial running allowance are design inputs. The rounded edge, 1.65 mm roof and 1.05 mm retaining lip are prototype dimensions. The stroke model assumes axial motion on a registered pad. Independent button-to-button clearance, compressed silicone displacement, rotation restraint, flexure and release qualification are open.
 
+The labels are cuts into the body. A and B use closed counters and each arrow follows its switch direction. The Start tooling cuts 0.19 mm into the roof, the other keys 0.27 mm. The shoulder pair uses the same [drafted tooling](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/README.md#drafted-markings) at 0.30 mm. Each cut must reduce material and preserve topology. Use the three `face` views to review the edge transitions. Small engravings need a separate process resolution check.
+
 ## Stick joint
 
 Use [stick.omg](stick.omg) for the radial profiles and [stick_mount.omg](../../../../consoles/n64/hardware/enclosure/controller/stick_mount.omg) for the pin, bearing, housing and motion datums. Build the [mechanical compiler](../../README.md) and run `build/n64-compiler/n64_cad_compile stick`. The [export driver](compile.omg) emits four FCAD assets, binary STLs and faceted STEPs from the paired solids. The assets go under the hardware package's `enclosure/assets/controls/` directory after review. Use [matched and low views](../../../n64_mechanics/README.md) to compare the assembly.

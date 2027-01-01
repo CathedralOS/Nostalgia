@@ -7,16 +7,17 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 | [guides.omg](guides.omg) | Plan curves of the raised crown and its rolled edge. The intermediate guide distributes sections across the control face. |
 | [survey.omg](survey.omg) | Nominal smooth crown heights, board frame, and changing shoulder cross-section along the raised central spine. |
 | [section.omg](section.omg) | Profile joins, grip knuckles, landing and cavity section constraints. |
-| [form.omg](form.omg) | Common grip cage and rim adjustment, stock for the three recessed controls. |
+| [Paired upper](../upper_cage.omg) and [lower](../lower_cage.omg) cages | Grip widths, wing cutbacks, center stem, rear shoulders and common plan sections at the parting rim. |
+| [form.omg](form.omg) | Stock for the three recessed controls. |
 | [loft.omg](loft.omg) | Replace the old cover, keep the tangent loop and connect the matched sections. |
 
 ## Construction
 
-One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror across X = 0. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Both ends of the axis collapse to a common vertex. The upper comes from this connected surface before drilling the controls and attaching the posts.
+One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror across X = 0. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 20 exterior stations and 16 cavity stations per meridian, selected from the 29-point design profile. The upper comes from this connected surface before drilling the controls and attaching the posts.
 
 Fabrica's [section tools](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/sections) interpolate each fitted curve and height field, trace cubic spans and bridge the indexed meridians. Opening the old cover requires a single closed boundary. The replacement must have consistent winding, no open edges, positive volume and Euler characteristic 2. Opposing-wall distances and non-neighbor crossings need the separate checks on the finished part.
 
-The cavity starts on the 1.8 mm inward offset of the retained base. It uses the same profile family as the exterior with a 2.16 mm inset of the crest in plan and a 2.02 mm allowance below the crown. The well stock increases the latter locally. The tighter turns ease into the existing inside wall. A normal offset of the completed shape would cross at some of these returns.
+The cavity starts on the 1.8 mm inward offset of the retained base. It uses the same profile family as the exterior with a 2.16 mm inset of the crest in plan and a 2.02 mm allowance below the crown. The well stock increases the latter locally. The tighter turns ease into the existing inside wall. The deck and grip have different plan normals. Near the front arch the cavity follows the knuckle normal as the grip turns into the arch. Compared to carrying the crest normal into the grip, this moved the sampled base wall bound from 1.30 to 1.56 mm on the isolated shell. Recheck thickness after changing the L/R openings.
 
 ## Evidence and limits
 
