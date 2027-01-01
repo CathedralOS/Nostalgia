@@ -22,9 +22,18 @@ Measure from the substrate. The epoxy starts at 0.15 mm and retains the existing
 
 ### Via-bearing surfaces
 
-The flat from the heel tangent to each IC toe spans 0.690 × 0.400 mm. Of 72 flats, 36 cover a same-net Ø0.300 mm via. The remaining area drops from 0.276000 to 0.205314 mm² before process tolerances. [The pin-by-pin audit](layout/packages_test.omg) compares the actual lower flat to the copper and subtracts the independent drill schedule. Check these sites for solder loss along with the sixteen CE sites before release. Reroute the vias or specify and qualify fill and cap plating.
+The [authored trunks](nus_fabrica_pcb.omg) originally placed 97 plated drills in solderable lands. One more annulus reached U3.6. Net checks and ordinary DRC passed because the copper shared a net. Solder could still drain down a barrel. The [pin audit](layout/packages_test.omg) retains this intermediate geometry as a negative control.
 
-| Device | Pins over vias |
+| Nominal copper under a terminal | Originally over a drill | Original minimum | After fan-out |
+| --- | ---: | ---: | ---: |
+| IC heel tangent to toe, 0.690 × 0.400 mm | 36 of 72 | 0.205314 mm² | 0.276000 mm² |
+| Electrolytic contact on the existing land | 16 of 20 | 0.709314 mm² | 0.780000 mm² |
+
+[Fabrica's local escape](https://github.com/CathedralOS/Fabrica/blob/main/source/pcb/README.md#move-routing-vias-off-surface-lands) shifts those 98 routing vias. It retains 112 Ø0.300 mm drills, their 0.200 mm annular rings, all 165 pads, 131 trunk traces and three zones. The 119 extensions are 1.00–1.30 mm long. A new feeder uses 0.400 mm width by default. An arriving track supplies its own width. The minimum gap from the edge of any plated land to any rectangular pad is 0.250 mm over 18,480 checked pairs. Allow for mask expansion and registration errors in a fabrication review.
+
+The original pin schedule follows. The assembled board has zero via hits on those feet. The electrolytic lands still fall short of the proposed heel and toe extents. Nominal support alone does not qualify those packages or the solder process.
+
+| Device | Pins over vias in the negative control |
 | --- | --- |
 | U1 | 5, 6 |
 | U2 | 8, 9, 14–16 |
@@ -38,7 +47,9 @@ The flat from the heel tangent to each IC toe spans 0.690 × 0.400 mm. Of 72 fla
 | U11 | 1, 2 |
 | U12 | 1, 3 |
 
-The runtime [motherboard](../enclosure/console/motherboard.omg) cuts the 112 plated drills and the mounting holes from the substrate. The IC and CE land stock follows those bores up to the underside of the terminals. At a drilled seat a ray from the reverse face crosses 1.600 mm of board depth plus 0.035 mm of copper before first reaching tin. The [CAM export](../manufacturing/exports.omg) keeps copper flashes and the plated Excellon program separate. Read both files together. These holes do not require additional Gerber cutouts. The terminal footprint test does not qualify passive package envelopes or artwork clearances elsewhere on the board.
+The [motherboard](../enclosure/console/motherboard.omg) cuts the revised drill table and the mounting holes from the substrate. The [CAM export](../manufacturing/exports.omg) keeps copper flashes and the plated Excellon program separate. Read both files together. The [copper inspection](../../../../tools/n64_mechanics/README.md#inspect-the-plotted-copper) found the same 33 connected components and 613 layer contacts at both 25 and 10 µm pitch before and after the move. Both layouts had zero opens and zero shorts. Run `MotherboardPackageTests::run` to check the independent land and lead criteria.
+
+For independent review, write `kicad.emit_kicad_pcb_with_limits` on the output of `init_nus_cpu04_board`. Use `place_cpu04_trunks` only to reproduce the negative control. On KiCad 9.0.2, refill all three zones and save before running `kicad-cli pcb drc --all-track-errors`. Both layouts showed 76 open connections and 79 dangling via warnings before refill. Both returned zero violations and zero unconnected items after refill under the default project rules. This comparison covers the reduced model. Check project limits, current, timing, plane return paths and the full donor netlist before any powered use.
 
 ## What the available data establishes
 
@@ -149,7 +160,7 @@ kicad-cli pcb drc --refill-zones --all-track-errors --severity-error -o default.
 | CE3–6, CE8, 33 µF | 5 × 5.4 | 5.30 square | 0.75–3.25 | 0.65 / 0.65 | 3.0 × 1.6 on 4.4 |
 | CE1–2, CE7, CE9–10, 100 µF | 6.3 × 7.7 | 6.60 square | 0.90–3.90 | 0.50 / 1.30 | 3.5 × 1.6 on 5.4 |
 
-Sixteen terminals have Ø0.30 routing vias at their centres. After deducting the drill area, each has 0.709314 mm² of bearing. Only the four CE3 and CE4 terminals retain the full 0.780 mm². These are area checks before finish and solder, independent of the display. The tab spans each bore. Specify a qualified fill-and-cap process or move the vias clear of paste to avoid solder loss.
+[Via escape](#via-bearing-surfaces) restored the full 0.780 mm² of nominal bearing on all twenty terminals. Sixteen Ø0.30 mm drills previously reduced bearing to 0.709314 mm² on those terminals. The unsupported heel and toe extents in the table still apply. Confirm a revised footprint, solder fillet and process on real packages before release.
 
 All dimensions are millimetres. The two Nichicon case families come from KiCad's [5 × 5.4](https://github.com/KiCad/kicad-footprints/blob/7ebfa6b23cc292a56f751b7b5f4a0e12eeef69dd/Capacitor_SMD.pretty/CP_Elec_5x5.4.kicad_mod) and [6.3 × 7.7](https://github.com/KiCad/kicad-footprints/blob/7ebfa6b23cc292a56f751b7b5f4a0e12eeef69dd/Capacitor_SMD.pretty/CP_Elec_6.3x7.7.kicad_mod) roundrect footprints with R0.25 corners. [Small STEP](https://github.com/KiCad/kicad-packages3D/blob/b8b3cfdfad88ba66f21002b3de51dc6f7d55ba5a/Capacitor_SMD.3dshapes/CP_Elec_5x5.4.step) and [large STEP](https://github.com/KiCad/kicad-packages3D/blob/b8b3cfdfad88ba66f21002b3de51dc6f7d55ba5a/Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.step) are © 2018 KiCad StepUp, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) with its electronic-design exception. Only measurements enter the new section model.
 
