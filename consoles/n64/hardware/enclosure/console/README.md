@@ -2,6 +2,8 @@
 
 This is a dimensional prototype based on the original project’s Wesk section measurements. The outer shape is an approximation. The fastener sizes, mounting adaptations and PCB artwork are design proposals. No original scan or manufacturer drawing is required to regenerate the shells.
 
+The [material proposal](n64_console_details.omg) uses a single graphite ABS pigment for the lid, shell halves and actuators. The shell finish is matte and the actuator surfaces are satin. The previous blue-black lower swatch suppressed the front seam. Compare `n64_inspect shared` and `trace-shared` under the two studio passes. The uncalibrated set photograph can guide a contrast review. Check a molded coupon under controlled lighting before specifying resin or pigment.
+
 ## Find a dimension
 
 | Part | Authoring source | What to change |
