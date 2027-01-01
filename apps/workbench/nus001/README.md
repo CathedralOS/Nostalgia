@@ -19,6 +19,12 @@ The proposed laminate with adhesive totals 0.20 mm. It sits on the Y = 1.60 mm f
 
 **Simulation Gerbers** contain reduced circuits for workbench checks. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
 
+## Render packet reuse
+
+The [scene builder](../../../consoles/n64/hardware/enclosure/n64_mesh.omg) finishes local vertex edits, compacts the three index buckets in GPU staging storage, then adds the long cord and uploads the assembled mesh. External vertex offsets become stale at compaction. Geometry, shading and rigid motion all depend on retaining the complete vertex record.
+
+In a pinned wasm32 comparison on the [four-block scene](https://github.com/CathedralOS/Nostalgia/commit/993a3a54), active vertices dropped from 226,888 to 207,783, saving 764,200 bytes in the live packet. Expanding all 683,862 indices produced identical 27,354,480-byte streams. The fixed session allocation stayed at 141,134,960 bytes. The module grew by 2,480 bytes. Nine alternating Node instances per variant after warm-up measured median user CPU for boot plus GPU activation at 335 ms before and 362 ms after on a shared Linux worker. This measures startup and excludes module compilation. Do not infer frame rate from it. Repeat measurements after changing geometry or the renderer.
+
 ## Browser bundle
 
 With the same toolchain, run from the Nostalgia root. The last command writes the local HTML bundle.
@@ -50,6 +56,7 @@ Eleven alternating pairs of new Node processes instantiated the modules, allocat
 
 The [native view check](view_check.omg) emits review PNGs before reporting the final verdict. Compare `/tmp/n64_step3_ctrl_front.png` with `/tmp/n64_step3_ctrl_top.png` to review where the step turns on each side. Use `/tmp/n64_step3_ctrl_explode.png` to inspect the assembled order. A failed scene review returns status 1 after releasing the buffers. Use the printed part numbers with the [assembly map](../../../consoles/n64/hardware/enclosure/n64_mesh.omg). The assembly index buffer contains opaque parts, shells that support X-ray mode and translucent parts, in that order. Earlier checks omitted the shell stream from Gates 13 and 14.
 
+- `depth_separated` counts close pairs distinguished by the diagnostic depth model at the specified camera range. It is a subset of the raw warnings. Check the actual camera and depth format before drawing conclusions. `max_section_rise_mm` reports the largest chord deviation at a flagged joint and identifies the part. Inspect that section to distinguish a designed corner from an undersampled curve.
 - Gate 13 prints a breakdown of every near and far overlap candidate. Check storage overflow and truncated queries before comparing counts. The old 64-entry search limit missed candidates in dense buckets. Part pair 4 and 8 includes motherboard and screw contacts. Pair 38 and 38 includes layers within the controller assembly. Opposed faces can indicate contact or interference. No overlap class passes automatically.
 - Gate 14 keeps the raw faceted-edge count. Read `COVERAGE` to verify that all five clearance and four closed-state rules ran. `SHELL_FACETS` separates the four shell parts for inspection. The [board review](view_review.omg) compares each flagged edge with the [KiCad-derived profile](../../../consoles/n64/hardware/board/controller_profile.omg) in its assembled pose. Each declared shoulder junction must appear exactly once with the correct part number, endpoints and turn. Missing, ambiguous or unexpected edges fail. The eight source corners on the original controller are deliberate changes in direction, including line-to-arc joints.
 - Gate 15 aims 1,144 exterior rays at each protected part in the closed scene. Check `targets` and `missing` as well as hits. `GATE_15_CONTROLLER` repeats the scan on the isolated controller. The desk can block views from below.
