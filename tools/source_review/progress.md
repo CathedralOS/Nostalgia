@@ -203,3 +203,38 @@ All assertions passed. Concurrent builds make the timing inconclusive.
 
 Both source scans passed. The boundary check found no violations in
 197 manifests and 1,686 edges.
+
+## Fifth review of startup, benchmarking and image comparison
+
+| Entry point | Lines before | Lines after | Largest extracted file | One-letter locals and parameters across affected modules |
+| --- | ---: | ---: | ---: | ---: |
+| [x86 reset](https://github.com/CathedralOS/Silicon/blob/1a6c32b66bae47fd4edbe2d1f744339606f5efd1/processors/x86-reset/README.md) | 2,664 | 955 | 434 | 21 → 0 |
+| [PS1 Tier 2 benchmark](../../apps/bench/README.md#tracing-a-ps1-tier-2-run) | 2,178 | 523 | 534 | 67 → 0 |
+| [N64 WebGPU audit](../n64_webgpu_audit/README.md) and metrics | 1,857 + 874 | 304 + 355 | 495 | 340 → 0 |
+
+The refactors added 119 production lines in total, including the benchmark
+worker call site. Eight enclosure guides now connect workbench callers to
+the mesh builders and individual parts.
+
+Across both repositories, files of at least 1,500 lines fell from 52 to 49,
+one-letter locals and parameters from 12,386 to 11,963 and flagged directories
+without a guide from eight to zero. These totals include concurrent work on
+main between Nostalgia `c348d8e2` and `f446876a` and Silicon `a19fb96` and
+`1a6c32b`, plus the guides. Both scans passed. The boundary check found
+no violations in 197 manifests and 1,686 edges.
+
+### Verification and limits
+
+- Native and Psi agreed on 107 reset, 437 CPU, 22 execution and 168 Xbox
+  cases. Three interleaved pairs of native runs each repeated 13 startup
+  cases 350 times. All assertions passed.
+- The benchmark plan registers no comparisons. The built-in PS1 workload
+  matched at one and twelve frames before and after. Both fleets matched
+  64 of 64 instances. No retail disc was used.
+- The audit passed six native and Psi tests. On 17 generated image pairs,
+  all 12 statistics and 768 panel bytes per pair matched the old implementation.
+  The stock macOS launcher could not collect telemetry on Windows. With
+  temporary Windows Brave settings, the before and after comparison PNGs
+  matched byte for byte at frames 24 and 260 of Super Mario 64. Both runs
+  used the WebGL2 reference. The first baseline attempt at frame 24 missed
+  its screenshot and passed on retry.
