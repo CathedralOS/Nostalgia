@@ -24,7 +24,7 @@ The board origin is its front-left corner. Convert micrometres to console millim
 ## Mounting design
 
 * Six 3.2 mm PCB holes register with 5.8 mm diameter supports. Proposed M2.5 × 10 screws enter 2.2 mm pilot bores 9.2 mm deep. The nominal penetration after the PCB is 8.4 mm.
-* Six M3 × 30 case screws load separate towers outside the board perimeter. A 6.7 mm counterbore seats each head at Y = 8. A 3.6 mm passage reaches the joint at Y = 30.65. A 2.6 mm pilot ends at Y = 39, leaving 1 mm beyond the screw. The tower faces touch while the perimeter retains its 0.15 mm gap.
+* Six M3 × 30 case screws load separate towers outside the board perimeter. A 6.7 mm counterbore seats each head at Y = 8. A 3.6 mm passage reaches the joint at Y = 30.65. A 2.6 mm pilot ends at Y = 39, leaving 1 mm beyond the screw. The tower faces touch while the two returns retain their [axial and lateral clearances](#front-corner-shoulders).
 * The rear power-side tower moved from (−54.5, −72.8) to (−88.5, −75) in X,Z to clear the power header and removable brick. The front middle tower moved from (12, 75.7) to (12, 82.3) to clear the PCB edge and expansion recess. The minimum nominal gap between a tower and the PCB perimeter is 1.7 mm. These axes are specific to this design.
 * The preview represents a screw by its head, plain shank and thread root. Validate the tap, screw material, print shrinkage, counterbore access, post strength and tightening torque with the intended fabricator before use.
 
@@ -58,9 +58,13 @@ A straight flank leaves the plinth tangent to the arc. It gains 7.05 mm in X ove
 
 The 28-ring loft uses 30° samples on the shelf and hood rolls. The hood turns around a 23.6 mm plan radius and rolls into the deck with a 1.60 mm outside radius. The [outer wings](n64_console_surface.omg) use one sloping plane per side with a tangent blend into the saddle and controls. The cap crowns follow the same deck. The guide seats, switch links and PCB remain at their assembly datums.
 
+The shelf tapers from the plinth axis at |X| = 102.50 mm to the apron station at |X| = 75.50 mm. At intermediate sections give the shelf about a quarter of the vertical run. A uniform progression squeezed the shallow lip into the vertical wall where the shelf narrows. This left a diagonal ridge visible at both ends.
+
+For the `shelf turn` check, cast from the front at X = ±85 mm and from each side at Z = 28.50 mm. Compare successive outer face normals from Y = 35 through 39.50 in 0.125 mm steps. Allow up to 36°, the 30° sampling interval plus 6° for turning in plan. The earlier loft reached 52.7° at the front and 43.6° on the side. The revised loft reaches 34.5° and 24.5°. These sections detect that ridge. Inspect the full shoulder from above and below for creases outside the sections.
+
 The [lower return](../../../../../tools/n64_cad_compile/console/shoulder.omg) steps out beneath the apron just above Y = 12. The Evan-Amos three-quarter view shows this line around both front feet. The return fades into the skirt before the side vents. An early all-around tuck blocked the centre screw land and hit the RF tray near X = 109.3, Y = 11.3, Z = −74.5. The revised draw retains room around the centre boss and the full rear skirt.
 
-The `CASE_BLANK` check compares all triangles of the uncut exterior and cavity before applying tools. The nominal 2.20 mm offset is taken from the rounded reference. The exposed profile can differ, so the compiler requires a conservative separation bound of at least 1.80 mm. The revised profile gives a 1.856 mm bound. Check local stock again after machining. Applying the same test indiscriminately to all face tags on the finished case would include adjoining faces at openings and screw posts.
+The `CASE_BLANK` check compares all triangles of the uncut exterior and cavity before applying tools. The nominal 2.20 mm offset is taken from the rounded reference. The exposed profile can differ, so the compiler requires a conservative separation bound of at least 1.80 mm. The revised profile gives a 1.860 mm bound. Check local stock again after machining. Applying the same test indiscriminately to all face tags on the finished case would include adjoining faces at openings and screw posts.
 
 Each `SURFACE_SCREEN` checks the finished shell for unresolved triangle pairs using the [same separation query](../../../../../tools/n64_cad_compile/qualification/shape/README.md) as the controller. It skips faces sharing a vertex and cannot exclude local folds on those faces. Inspect the witness face IDs and location on failure. Invalid or incomplete queries block publication.
 

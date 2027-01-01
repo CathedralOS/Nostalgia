@@ -14,7 +14,7 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 
 ## Construction
 
-One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror across X = 0. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 20 exterior stations and 16 cavity stations per meridian, selected from the 29-point design profile. The upper comes from this connected surface before drilling the controls and attaching the posts.
+One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror across X = 0. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations and 16 cavity stations per meridian, selected from the 29-point design profile. The upper comes from this connected surface before drilling the controls and attaching the posts.
 
 Fabrica's [section tools](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/sections) interpolate each fitted curve and height field, trace cubic spans and bridge the indexed meridians. Opening the old cover requires a single closed boundary. The replacement must have consistent winding, no open edges, positive volume and Euler characteristic 2. Opposing-wall distances and non-neighbor crossings need the separate checks on the finished part.
 
@@ -108,7 +108,7 @@ in X,Z. Keep both tangent half widths equal to their rim values.
 In the deck files set the landing X at 22 to 75.94 and knuckle X,Z at
 21 and 22 to (75.66, −28.10) and (76.12, −24.06). Start the cavity
 blend at 22. This passed both side silhouettes and return seams but left a
-0.628 mm reversal. The finished profile measures 0.087 mm.
+0.628 mm reversal. The initial correction measured 0.087 mm. The tangent returns below reduce this to 0.043 mm.
 
 There is a second failure inside the corrected contour. Starting only
 the cavity blend at 22 turns the pair of triangles between meridians
@@ -116,6 +116,60 @@ the cavity blend at 22 turns the pair of triangles between meridians
 the non-neighbor check. Starting that blend at 24 reduces the angle
 to about 45° on the same cell. Use the shape report for opposing
 walls, clearance and crossings after all cuts.
+
+## Tangent returns
+
+The grip used to meet the ledge with a sharp inward turn. A second sharp
+turn at the knuckle produced an extra ridge across the grip. Meridians
+23…57 in [section.omg](section.omg) now trim the adjoining spans at both
+turns with Fabrica’s [tangent return](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/sections/profile.omg).
+The 1.42 and 3.50 mm setbacks scale by local speed and stop short of the
+next feature. These are design lengths. The resulting blends have a
+common tangent at each join, with varying curvature. Keep station 21 in
+the web when sampling the outer loft. This costs 320 triangles across
+the full upper. At meridians 20…22 there is too little space for a
+second knee. Connect the landing directly to the retained tangent ring.
+
+For a negative control, restore [the three former deck files](https://github.com/CathedralOS/Nostalgia/tree/bc91952e/tools/n64_cad_compile/controller/deck)
+`guides.omg`, `loft.omg` and `section.omg`. The old shape passes the
+cheek width test despite a local fold. Before openings or mating cuts,
+[WING_RETURN](../feature_checks.omg) compares adjacent face normals
+across every edge with either end at Z ≥ −45 mm, in every direction.
+The 35° limit catches the fold and both sharp turns. At cheek edge
+midpoints with |X| ≥ 73, Y ≥ 26 and −33 ≤ Z ≤ −21 mm, neither incident
+face may point down. The old master peaks at 112.95° with 66 offending
+cheek edges. The new one peaks at 33.61° over 14,428 edges, with no
+downward faces on 370 cheek edges. Keep the finished wall and pull
+tests too. This angle budget depends on the sampling pitch.
+
+To compare section shape, take the highest Y on the upper at each
+|X| = 48…67 mm in 0.5 mm steps. Use the mean of mirrored heights, at
+the archive’s stored coordinates. On each section, step Z from −14
+to 0 by 0.25 mm. At each station compare the angles of two consecutive
+0.5 mm chords in the Y,Z plane, taking positive turn as recovery at
+the foot of the ledge. Keep the largest recovery on each section.
+
+| Upper | Median of 39 peaks | Largest turn |
+| --- | ---: | ---: |
+| Archived | 20.93° | 26.83° |
+| Earlier master | 55.46° | 64.12° |
+| Revised master | 22.98° | 31.10° |
+
+For an independent transverse test use the integer grid |X| = 47…77,
+Z = 0…36 mm with both flanks present on all three surfaces. Across
+923 sites, RMS of mirrored Y residuals falls from 0.989 to 0.982 mm.
+Subtracting the mean of each Z row gives 0.370 and 0.362 mm. The worst
+centered error remains about 3.5 mm near the steep arch at (47, 1).
+The separate finished-section turn errors in 6115 fall from 33.16 to
+20.85° on the left but rise from 24.32 to 30.06° on the right.
+
+At Z = −27 mm the finished seam reaches |X| = 75.618 mm, about 0.235 mm
+inside the finished rim. The archived upper sides here are at 75.350
+and 75.278 mm. The fixed targets in 6310 and 6311 remain failed.
+Check 6316 measures the connected face, and 6317 the seam, against
+the same finished rim with separate 0.45 and 0.30 mm design budgets.
+The archived silhouette comparisons in 6105 probe the maximum Z of
+the grip tips and do not measure the front ledge.
 
 ## Grip depth and taper
 
