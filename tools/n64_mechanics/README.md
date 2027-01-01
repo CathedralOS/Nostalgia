@@ -130,7 +130,7 @@ For the front pair use the same origin at the centre of the laminate's upper fac
 
 For the [rear pair](../n64_cad_compile/controller/controls/rear/README.md), place the coupon origin at controller (0, 21.20, −7.00) mm. Local X, Y, Z correspond to controller +X, +Z, −Y. The bond plane is 1.185 mm from the board. Inspect the three rear sections at 0.022 mm pixel spacing. The [probe](key_coupon.omg) checks the split, both lands, insert, web head, board, shoes and paddle in the assembled scene. In the workbench the rear board travels with the keeper. Main PCB visibility counts for part 38 exclude that separate switch. Check these sections independently.
 
-Use `n64_inspect z-board` to produce the [unpowered rear PCB and Gerbers](rear/README.md). Run `--group RearBoardTests::run` to check the split, isolated wiring, J5 holes, U1 connection and mask windows.
+Use `n64_inspect z-board` for the [unpowered rear PCB, Gerbers, cut sheet and wire views](rear/README.md). The command checks the leads against the moving paddle, shell, installed Pak, mounting holes and actual J5 bores. Run `--group RearBoardTests::run` to check the split, isolated wiring, J5 holes, U1 connection, mask windows and a failed wire route.
 
 ## Compare the Game Pak fixture with donor hardware
 
