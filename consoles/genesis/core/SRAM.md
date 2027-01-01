@@ -465,7 +465,14 @@ See the [controller comparisons](../../../apps/genesis_probe/compatibility.md#64
 
 The [board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L140-L157)
 identifies eight local images with both registers and bank selection.
-Pokémon Stadium has only the bank selector. A write to the low byte in
+It lists only bank selection for Pokémon Stadium. The game also
+[exercises the registers during battle](../../../apps/genesis_probe/compatibility.md#stadium-battles-and-campaign-orders).
+At PC `$1B88` it starts a transaction that writes `$20` to `$660031`
+and mode `$02` to `$660033`, then checks for `$02` at `$660035`.
+Nostalgia selects the full LK3 model for this image based on that
+nibble exchange. Other modes on this cartridge remain unverified.
+
+A write to the low byte in
 `$700000–$7FFFFF` latches D0–D5. In the first MiB those bits force the
 corresponding ROM lines A15–A20 high. For example, writing 1 makes the
 first two 32 KiB blocks both read from the second block. Writing zero
