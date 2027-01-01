@@ -6426,6 +6426,65 @@ payloads), 95 matches (91 payloads), six early stops and 16 inputs
 outside the candidate set. Earlier results still include menus and
 demos.
 
+## Football and soccer after kickoff
+
+Use [the gameplay recordings](README.md#generate-the-regression-tapes)
+in export NTSC at interval 60. The input and first picture columns
+are field numbers. The counts apply separately to each listed image.
+
+| Game | Pair | Fields | First input change | First different picture | Different pictures |
+| --- | --- | ---: | --- | ---: | ---: |
+| NFL Sports Talk Football '93 Starring Joe Montana, original and Rev A | `montana` | 5400 | P1 3821 | 4140 | 22 of 90 |
+| Both revisions, later play | `montana-late` | 8400 | P1 6511 | 6840 | 27 of 140 |
+| European Club Soccer and World Trophy Soccer | `first-half` | 8400 | P1 6161 | 6180 | 38 of 140 |
+| ESPN Sunday Night NFL, USA and beta | `pontiac-a` | 7200 | P2 4681 | None | 0 of 120 |
+| Same two images | `pontiac-b` | 7200 | P2 4681 | 5040 | 36 of 120 |
+
+**Joe Montana.** Both revisions reach the line of scrimmage.
+At 4620 Left shows live play and Right shows the formation screen.
+Both longer runs repeat `montana-left` through 5400 before trying
+a new direction. At 7860 in the original, Left shows first and ten
+while Right shows third and one. At 7680 in Rev A, Left shows
+fourth and five while Right shows third and one.
+
+**Soccer.** Down at 1550 and B at 1820 select the second mode.
+Start at 2070 joins P1. In World Trophy Soccer the opponent is
+still being chosen at 4151. Keep the same direction through setup
+so both runs play France against Japan. At 8400 the score is 0–1
+on Left and 0–0 on Right. European Club Soccer has the same score
+on both runs, but at 7920 Left shows midfield and Right shows
+the goalmouth.
+
+**ESPN.** P2 calls the coin toss. Repeating Start through 3370
+can pause the game, so finish those presses before the toss.
+Using A on both pads after the toss leaves the kicker waiting.
+With B the kickoff and subsequent plays proceed. On both images
+at 7200 Left shows fourth and 12 at the 28, Right shows fourth
+and ten at the 30.
+
+The local ESPN beta has **unresolved field corruption**. At 3120
+white and green streaks cover the stationary field. They recur
+during play at 5040. The play menus remain legible. Retail renders
+the same scenes cleanly. Both 2 MiB images have identical headers
+and first halves. Only retail matches the header checksum.
+For each 64 KiB block in the second MiB, compare odd offsets in
+the upper 32 KiB with the corresponding offsets in the lower 32 KiB.
+All 262,144 comparisons match on the beta versus 96,007 on retail.
+This suggests a dump fault. Verify against an independent dump
+before drawing conclusions about the video hardware. Count the
+input response but keep video unverified.
+
+All 20 runs have varying PCM through the final field, including the
+stationary kickers. Both soccer games still report four dropped
+Z80 RAM writes per run, the first at `$A00000`. FM, DAC and PSG
+are active. Individual effects, full matches and any persistent
+state remain unverified.
+
+These six paths bring the [rolling comparison](#selected-results-after-detune)
+to 1592 differing paths (1552 distinct payloads), 89 matches
+(85 payloads), six early stops and 16 inputs outside the candidate
+set. Differences still include menus and demos.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
