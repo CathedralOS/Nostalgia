@@ -21,7 +21,7 @@ The NOSTALGIA maker mark behind the cartridge opening replaces the previous floa
 
 ## Rear approach to each control
 
-The two thumb recesses in the [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) and this [second view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp) end near a common shoulder. The long fade of the former design followed the moving cap. The new [roof field](../../../../consoles/n64/hardware/enclosure/console/n64_console_surface.omg) rounds each approach behind the rear POWER detent. The model uses a 2.15 mm pocket, a 3 mm flat radius and an 8 mm quintic blend. The end of the straight portion is 17.10 mm behind the housing centre. Confirm these design choices on a measured case before tooling.
+The two thumb recesses in the [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) and this [second view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp) end near a common shoulder. The long fade of the former design followed the moving cap. The new [roof field](../../../../consoles/n64/hardware/enclosure/console/n64_console_surface.omg) rounds each approach behind the rear POWER detent. A circular pocket rises continuously from its centre, then rounds into the deck on a 1.25 mm radius. The sag is 2.23 mm across a 9.50 mm radial run. The end of the straight portion is 17.10 mm behind the housing centre. Confirm these design choices on a measured case before tooling.
 
 For a photographic cross-check, project the old deck on a 1 mm grid in the canted guide frame. Measure from the rear detent, 3.50 mm behind the housing centre for POWER and coincident for RESET. For each row compare the green channel to the row 34 mm back at the same offsets from −15 through +15 mm. Take the largest absolute change among the 31 samples, in 8-bit counts.
 
@@ -30,16 +30,22 @@ For a photographic cross-check, project the old deck on a 1 mm grid in the cante
 | Evan-Amos, 1600 × 859 | 24, 4 | 41, 5 |
 | Second view, 520 × 520 | 9, 4 | 10, 6 |
 
-Treat those changes as clues about the extent of the feature. They also depend on the camera and lighting. Landmark RMS was 9.37 px in the first frame and 2.00 px at 800 × 800 in the second fit. The resulting station uncertainty is several millimetres. Reprojecting the first photo on the revised roof moves the POWER contrast at 22 mm from 24 to 3 counts without changing a pixel of the source. Neither image establishes pocket depth.
+Treat those changes as clues about the extent of the feature. They also depend on the camera and lighting. Landmark RMS was 9.37 px in the first frame and 2.00 px at 800 × 800 in the second fit. The resulting station uncertainty is several millimetres. Reprojecting the first photo on the earlier quintic roof moves the POWER contrast at 22 mm from 24 to 3 counts without changing a pixel of the source. Neither image establishes pocket depth.
 
-Run `n64_cad_compile console` and inspect both `ramp` records. The 15 and 19 mm probes remain relative to the rear detent. The return is now checked in the fixed housing frame on both sides. Require 0.20–1.20 mm drop at 25 mm and recovery to within 0.25 mm at 27.50 mm and at the old POWER probe 25 mm beyond the detent. At the new 27.50 mm probe the [previous roof](https://github.com/CathedralOS/Nostalgia/blob/1a35b45c/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) retained 0.954 mm at POWER and 0.367 mm at RESET. Both failed recovery. The new drops there are within 0.002 mm of zero.
+Run `n64_cad_compile console` and inspect both `ramp` records. The 15 and 19 mm probes remain relative to the rear detent. The return is now checked in the fixed housing frame on both sides. Require 0.20–1.20 mm drop at 25 mm and recovery to within 0.25 mm at 27.50 mm and at the old POWER probe 25 mm beyond the detent. At the new 27.50 mm probe the [previous roof](https://github.com/CathedralOS/Nostalgia/blob/1a35b45c/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) retained 0.954 mm at POWER and 0.367 mm at RESET. Both failed recovery. The two drops now measure −0.006 mm at 27.50 mm.
+
+A second check measures **where the side steepens**. At a fixed 19 mm behind each guide centre, measure height above the bottom of the pocket after subtracting the surrounding camber. On each side the first 4 mm must rise by more than 0.25 mm. From 7 to 9 mm the rise must exceed 0.62 mm and beat the rise from 5 to 7 mm by more than 0.04 mm. These bounds distinguish the intended form. They are design checks pending measurement.
+
+The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.403–0.415 mm near the centre, 0.624–0.629 mm from 5 to 7 mm and 0.763–0.825 mm from 7 to 9 mm.
+
+The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 3.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The assembled blank retains at least 1.86 mm of stock in the separation check.
 
 Refinement uses midpoint errors on the blank. The independent checks use finished Y sections at 41 lateral positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.15 mm departure from the continuous field at each of the 656 samples per control. The following values are measured on the generated shape.
 
 | Control | Max departure, mm | Min Y span, mm | Max cross slope | Max turn per 0.50 mm |
 | --- | --- | --- | --- | --- |
-| POWER | 0.082 | 2.199 | 26.16° | 12.82° |
-| RESET | 0.095 | 2.201 | 26.84° | 15.83° |
+| POWER | 0.102 | 2.207 | 24.99° | 19.40° |
+| RESET | 0.084 | 2.188 | 23.95° | 20.87° |
 
 Slope and change of slope describe the recess after subtracting the camber of the deck. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
 
