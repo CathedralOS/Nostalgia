@@ -7,6 +7,7 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | Choose a target and reserve scratch space | [main.omg](main.omg), [build.omg](build.omg) |
 | Change the case, fasteners and board seats | [console_compile.omg](console_compile.omg), [assembly datums](../../consoles/n64/hardware/enclosure/console/README.md), [fastener stack](console/fastener_stack.omg) |
 | Change the power and reset mechanism | [actuators.omg](console/actuators.omg), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
+| Change the RF shields and heat spreader | [shields.omg](console/shields.omg), [assembly](../../consoles/n64/hardware/enclosure/console/thermal.omg) |
 | Change the intake banks or EXT pocket | [underbody.omg](console/underbody.omg), [ext_bay.omg](console/ext_bay.omg), [base parts](../../consoles/n64/hardware/enclosure/console/base.omg) |
 | Change the Game Pak guide or dust doors | [cartridge_guide.omg](console/cartridge_guide.omg), [door extrusion](../../consoles/n64/hardware/enclosure/peripherals/nus01_door.omg) |
 | Change the trident housing | [controller_compile.omg](controller_compile.omg), [shape, mating and gauges](controller/README.md) |
@@ -50,7 +51,7 @@ do
 done
 ```
 
-`console` rebuilds the case, the underside EXT cover, both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `controller` rebuilds the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. Each master produces one FCAD Omega module, a binary STL and a faceted solid STEP. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+`console` rebuilds both RF shields, the spreader, the case, the underside EXT cover, both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `controller` rebuilds the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. Each master produces one FCAD Omega module, a binary STL and a faceted solid STEP. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
 
 Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
@@ -67,6 +68,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | --- | --- | --- |
 | nus001_lower, nus001_upper | n64_console_bottom, n64_console_top | n64_cad_bot, n64_cad_top |
 | nus005_lower, nus005_upper | n64_ctrl_lower, n64_ctrl_upper | n64_ctrl_lower, n64_ctrl_upper |
+| nus001_rf_tray, nus001_rf_cap, nus001_spreader | n64_rf_tray, n64_rf_cap, n64_spreader | n64_rf_tray, n64_rf_cap, n64_spreader |
 | nus001_ext_cover | n64_ext_cover | n64_ext_cover |
 | nus001_guide, nus001_dust_leaf | n64_guide, n64_dust_leaf | n64_guide, n64_dust_leaf |
 | nus005_dpad | n64_ctrl_dpad | n64_ctrl_dpad |
