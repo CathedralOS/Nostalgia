@@ -49,3 +49,9 @@ The grey camera hit the 1800 mm search limit, so treat it as close to an
 orthographic view with uncertain perspective. Pixel residuals cannot certify
 dimensional accuracy or mechanical fit. Keep measured sections, interference
 tests and physical measurements alongside the screenshots.
+
+## Find a board opening
+
+Run `../inspect/n64_inspect visibility` from the same review directory. Use an empty directory to avoid old PNGs. It builds each populated device independently and prints the rest transform, count, first 16 hits in scene millimetres and unit ray directions. If a board is exposed it saves the first view in `controller-exposure.png` or `console-exposure.png`. The sampled line passes through the image centre. A subpixel gap may appear only at high magnification. No aperture exemptions apply. This command reports observations and returns a process error for missing geometry, failed scans or failed file writes. Check the exposure count itself for the design decision.
+
+Use `detail` for the forehead, rear trigger and cable seat. Use `all` for the complete rotation and detail set. Keep the visibility scan independent as its image count depends on the current geometry.
