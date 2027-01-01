@@ -8,11 +8,19 @@ The [controller teardown](https://github.com/SaifSabban/N64-WirelessControllerMo
 
 The pivot locations, angles and dimensions are a proposed mechanism. Each pin turns about Y. The left and right keys rotate +0.032 and −0.032 rad respectively. Fit both pins to the lower shell before closing the upper half. Each key stays in both journals through the nominal stroke. The finger surface has a 0.90 mm edge round and [recessed legend](legend.omg). The rear return rises above the board top while the separate arm sits inboard of the return. The tapered underside follows the grip. [Both tools](solid.omg) use the same swinging profile. A relief below the PCB opens the actuator side of the key toward the switch. Omitting that relief left a thin film across the slot.
 
+## Shell around the slot
+
+At X = 40 mm the previous lower skin ended at D = 60.18 mm while the key started at D = 62.14 mm. The 1.96 mm gap in plan exposed the underside of the PCB. Compare sections 0.025 mm below the nominal tapered sill and 0.01 mm above the key bottom. [Four cage rows](../shoulders.omg) now carry the lower skin to D = 64.09 mm at that station. The nominal 0.32 mm axial gap remains. Moving only the lower tangent row folded the offset surface.
+
+The [pocket](solid.omg) opens the actuator window through Y = 21.50 mm, then returns to the normal key envelope by Y = 22.05 mm. The [return](return.omg) reserves stock from Y = 22.15 mm across the opening and down beside each lever tip. Its inner edge follows the [donor outline](../../../../consoles/n64/hardware/board/controller_profile.omg) at 1.20 mm setback along D. These are proposed fit dimensions. Check the pad, guides, board and both keys together.
+
+The pocket removes the ordinary parting lip. Route the same joint around the outer end of each return. Starting at |X| = 65.75 mm leaves stock around the swept tip. Extending this step farther inboard left a thin wall. `SHOULDER_RETURN_OK` checks both leaves of the finished joint at X = ±66.4 mm and D = 47.4 and 48.7 mm. Require nominal axial clearance within 0.005 mm and at least 0.35 mm of vertical overlap between the lower outer leaf and upper inner leaf. A plain split met the axial gap target but failed the overlap test on both sides.
+
 ## Checks
 
 [Finished geometry](fit.omg) supplies all limiting faces. Compile output reports the lower then upper full-stroke clearance bounds and a point on each limiting moving region in its rest pose. The nominal shell minimum is 0.05 mm. For the PCB, split the stroke into eight equal intervals. Rotate the key to each midpoint, clip against [all profile edges](../../qualification/joints/perimeter.omg) over the extended height band and subtract the registration allowance and the longest remaining arc of any key vertex in that interval. Require 0.10 mm residual. Seventeen axial sections check the pin, blind ends and both shoulder lands. These tests address rigid parts on the intended axes.
 
-[Workbench checks](../../../../apps/workbench/nus001/view_review.omg) compare the resolved pivot and tip to the CAD orbit under L alone, R alone, both together and release. Inspect both sloping board edges from the rear at rest, half stroke and full stroke. The original r5 assembly exposed 210 of the 224 sampled targets at rest. Occlusion is a sampled check.
+[Workbench checks](../../../../apps/workbench/nus001/view_review.omg) compare the resolved pivot and tip to the CAD orbit under L alone, R alone, both together and release. Inspect both sloping board edges from the rear and the underside of the board from two oblique directions at rest, half stroke and full stroke. See [GATE_15_UNDERSIDE](../../../../apps/workbench/nus001/README.md) for sampling and accepted parts. The original r5 assembly exposed 210 of the 224 sampled targets at rest. Occlusion is a sampled check.
 
 ## Bearing and wear allowances
 
