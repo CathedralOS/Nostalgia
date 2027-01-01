@@ -45,6 +45,10 @@ identify the grey view as derived from Evan-Amos and the blue view as
 unattributed. The photographs are external review material. Neither assets
 nor design dimensions are generated from them.
 
+Use `loaded` to inspect the populated console with a seated Game Pak and open doors at the angle of [N64-Console-Set](../n64_cad_compile/console/controls/README.md). Match the three unobstructed Joybus faces, two switch caps and the cartridge walls at the intersection with the deck. The initial 1600 × 859 fit had 9.37 px RMS and 15.40 px worst error. Cap centres and wall heights are estimates. Assess the perimeter, exhausts, badge, expansion lid and cartridge crown separately. This view also runs in `sealed`.
+
+In the first loaded view, pixel (1007, 536) hit the main board near (12.52, 16.80, 72.03) mm. Using the reported camera eye, a ray through the exported shell and port meshes missed the face and flange. Offsetting it laterally by −0.1 mm hit the upper shell. At +0.1 mm it hit the port. Keep this oblique view in the suite when adjusting the port profile or location.
+
 Compare the shell boundary, arches, ridge transitions and stick independently
 of the fitted controls. The original fits had 1.84 and 0.55 px RMS respectively.
 The grey camera hit the 1800 mm search limit, so treat it as close to an
