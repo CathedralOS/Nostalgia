@@ -16,4 +16,4 @@ Directory slots are reused as traversal proceeds. A scan fails on more than 512 
 
 ## Source review
 
-Review local Markdown links, descriptive import aliases and package paths in both checkouts. Check that literal package imports resolve to files under the corresponding package roots. Build the affected plans to verify local imports and visibility.
+Run the [Omega source review](../source_review/README.md) in both checkouts for directory structure, source size, naming, repeated guards and local Markdown links. Check that literal package imports resolve to files under the corresponding package roots. Build the affected plans to verify local imports and visibility.
