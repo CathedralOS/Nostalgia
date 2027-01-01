@@ -6485,6 +6485,61 @@ to 1592 differing paths (1552 distinct payloads), 89 matches
 (85 payloads), six early stops and 16 inputs outside the candidate
 set. Differences still include menus and demos.
 
+## Track events and pitching
+
+Use the [generated tapes](README.md#generate-the-regression-tapes)
+with export NTSC, one controller, blank saves and a picture every
+60 fields. Both runs in a pair use the same menu selections. P1
+is the first different input field. Counts are per image.
+
+| Image | Pair | Fields | P1 | First different picture at field | Different pictures |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Olympic Gold, original and Rev A | `training` | 3960 | 2220 | 2280 | 29 of 66 |
+| Both revisions, shared sprint | `finish` | 3300 | 2428 | 2460 | 14 of 55 |
+| Olympic Summer Games | `atlanta` | 5460 | 3880 | 3900 | 27 of 91 |
+| Same image, second event | `hurdles` | 6960 | 5460 | 5520 | 12 of 116 |
+| Triple Play Gold Edition | `triple` | 6600 | 4950 | 4980 | 28 of 110 |
+| Triple Play 96 | `triple` | 6600 | 4950 | 4980 | 27 of 110 |
+| Gold Edition, later play | `triple-late` | 10800 | 6690 | 6960 | 64 of 180 |
+| 96, later play | `triple-late` | 10800 | 6690 | 7200 | 56 of 180 |
+| Tecmo Super Baseball | `maddux` | 6120 | 3450 | 3540 | 44 of 102 |
+| Same image, later play | `maddux-late` | 10200 | 6330 | 6480 | 63 of 170 |
+
+In Olympic Gold the training runner crosses the line sooner with
+alternating A and B. The second pair starts both runners at the same
+pace. Only one keeps pressing near the finish. The original records
+11.75 versus 12.28 seconds and Rev A records 10.90 versus 12.23.
+Read the track clock before the event selector returns.
+
+Olympic Summer Games shows 15.48 versus 29.26 seconds for David
+in the 100 m results. For the 110 m hurdles both tapes complete
+the same first race and keep the same A and B cadence. Adding C
+changes the runner's motion over the hurdles. Both reach the pole
+vault prompt. The other events remain unchecked.
+
+In Triple Play, Start accepts the teams. Earlier directional changes
+on that screen picked a different opponent. Both longer runs repeat
+`triple-left` through field 6600. In Gold Edition the right branch
+shows a home run and Cleveland leading 2–0 while the left branch
+reaches McDowell at the plate. In 96 the left branch shows Toronto
+leading 1–0 while the right branch still follows a ball in the field.
+
+In Tecmo Super Baseball, A gets past the pitch selection with Maddux.
+One branch shows a ball in play while the other shows a called ball.
+Both longer runs repeat `maddux-left` through field 6120. At field
+7320 Conine is batting on the left and Sheffield on the right.
+
+All 24 runs have varying PCM after the first different input and no
+unmapped Z80 accesses. Olympic Gold has quiet stretches after the
+finish. The final varying field on the right in the longer Tecmo run
+is 9395 of 10200. Sound fidelity, complete games and saves still
+need verification.
+
+Counting these six images once brings the [rolling comparison](#selected-results-after-detune)
+to 1598 differing paths (1558 distinct payloads), 83 matches
+(79 payloads), six early stops and 16 inputs outside the candidate
+set. Differences include menus and demos.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
