@@ -9,6 +9,7 @@ Use the **unpowered fit gauge** to test clearance before ordering a populated PC
 | Check the physical outline and holes | [KiCad gauge](reference/controller_fit_gauge.kicad_pcb) · [STEP](reference/controller_fit_gauge.step) | 140 × 60 × 1.6 mm, 26 line segments, 8 arcs and 10 nonplated holes. No copper or components. |
 | Inspect the 3D assembly | [Board profile](controller_profile.omg) · [Controls](controller_buttons.omg) · [Screw positions](../enclosure/controller/fasteners.omg) · [Pak](../enclosure/controller/pak_datums.omg) | The display uses the measured outline, drill centres and footprint origins. Component bodies, membrane stroke, shell pose and seating heights still need measurement on hardware. |
 | Follow the button signals | [Controller simulation](nus_ctrl_pcb.omg) | 20 driven nets and 27 single-ended Pak signals. Its DRC and ZIP tests cover the prototype only. |
+| Place the 57-net board | [Offline population](layout/population.omg) · [Placement tests](../../../../tools/n64_mechanics/population_tests.omg) | 43 footprint sites and 189 terminals. The initial board has 132 missing connections. |
 | Inspect electrical design | [RWeick CFS8120-200010-00](https://github.com/RWeick/N64-Controller-CFS8120-200010-00/tree/cb21baaaad183410c0439e65bd702f83788aa32f) | Upstream KiCad project, 51 footprints, 64-pad CNT-NUS, 32 Pak contacts and two shield tabs. Use this revision only. |
 
 ## Provenance and coordinate system
@@ -51,6 +52,58 @@ The [J1 mating study](../enclosure/controller/socket/README.md) uses the same re
 The reduced U1 has 20 lands bearing selected donor pin numbers. Its positions and geometry do not match the 64-pin package. The remaining 27 Pak signals have individual names and holes but lack U1 endpoints. [The donor check](layout/pak_socket.omg) compares every J1 contact with its expected U1 pin numbers by identity. It reports 38 missing U1 terminals on these nets. In addition to the 27 primary terminals, D5 goes to both U1.50 and U1.51, VCC needs four further pads and GND needs six. KiCad 10 error-level DRC and the 10 µm and 25 µm readback checks detect no opens on the modeled netlist. Those checks cannot detect the omitted endpoints.
 
 J1.33 and J1.34 are shield slots. Both 2.50 × 4.00 mm lands have ground returns on the lower face. Independent KiCad drill and Gerber exports from the pinned donor locate the slot centres at X = 55.394 and 84.744 mm, Y = 51.050 mm. The Ø1.35 mm tool strokes run 0.85 and 1.40 mm along Y. The 0.30 mm offsets move the **copper** outwards to X = 55.094 and 85.044 mm. The prototype ZIP contains 70 operations in `pth-drill.drl`, including two G85 strokes, and 10 holes in `npth-drill.drl`. Plotting the emitted board separately in KiCad 9 confirmed both tool tables, all positions and both lands. All 34 J1 plated operations agree with donor CAM after translation and rounding to the nearest micrometre. A reversed slot stroke has the same endpoints. The mechanical gauge excludes the plated holes and slots by design. **Do not order the powered controller board from these outputs.**
+
+## Populate the offline routing input
+
+Call [population.populate](layout/population.omg) with an exclusive mutable
+Fabrica `Board`. The call resets the board and installs the same perimeter,
+ten nonplated holes, eleven split membrane switches and 34 J1 terminals
+as the live circuit. It sets 200 µm minimum trace width and clearance on
+two layers. There are 131 surface lands, 58 owned plated terminals and
+no routing vias, traces or zones. The 43 sites plus the eight standalone
+H holes account for the 51 source footprints. Both oscillator sites are
+present. Identify the populated option on hardware before assembly.
+
+The source is the pinned [CFS8120-200010-00](#provenance-and-coordinate-system)
+PCB above. Reconstruct pad positions and widths from the footprint transforms.
+For a local KiCad pad at (u,v) rotated by footprint angle a, add
+(u cos a + v sin a, v cos a − u sin a) to its KiCad origin. Then apply the
+board transform above and round to micrometres. Use the pad’s final
+orientation for width and height. No routes, pours or switch artwork are
+copied. All 167 non-switch terminals agree in center and outer dimensions
+with that source to the nearest micrometre. **75 oval and 12 rounded
+rectangular lands use rectangular envelopes.** This adds copper at their
+corners and changes mask, stencil and solder wetting requirements.
+
+| Element | Source facts and model assumptions |
+| --- | --- |
+| [U1](layout/cnt_nus.omg) | The 64 land centers retain the 3 µm shift at pins 17–19. Pins 50 and 51 both use D5. Pins 22 and 23 share the internal data net. Pin 60 has C3 to ground. |
+| J1 | The socket body extends from Y = 22.4 to 11.5 mm under the board. Its 50 × 10 mm courtyard is on the bottom. Using the source top courtyard in this placement overlaps C13. Preserve tool and land coordinates in either case. |
+| J2 | Contacts 1, 2 and 4 have Ø1 mm drills. Contact 3 is a surface ground termination. F1, F2 and F3 separate cable and local ground, supply and data respectively. Verify part identities and orientation. |
+| J3, J4, J5 | L, R and Z have signal at pin 1, ground at pin 2. J5 rotates −90°. These terminals locate wires. The switch axes have separate mounting datums. |
+| J6 | Pins 1–6 carry XA, VCC, GND, XB, YA, YB. U1 pins 6–9 read XA, XB, YB, YA. |
+| C1, C2, C8 | C1 positive is pin 1. The body center is 1.25 mm to its right. The other two have 7.60 mm pitch. Package heights remain proposals. |
+
+IDs 1–47 follow the reduced circuit. Here ID 3 is the internal side of
+F3, ID 4 means OSC1 and ID 6 means XA. IDs 48–50 are XB, YA and YB.
+IDs 51–54 are OSC2, R2.OSC2, R3-C14 and CNT-NUS.P60. IDs 55–57 are
+cable ground, 3.3 V and data. An unknown part ID or component kind means
+the catalog still lacks that assignment. See [unresolved conflicts](reference/electrical.md#work-required-on-200010-00)
+for disputed U1 ground, supply and D5 ties, R1 numbering and ERC issues.
+The PCB supplies working hypotheses. Continuity measurements, a verified
+schematic and component data are still required.
+
+From the Nostalgia root, run the placement and independent pin checks.
+
+```sh
+omega build --offline --compare-tests --group PopulationTests::run --psi-work-budget 1200000000 tools/n64_mechanics/build.omg
+```
+
+An unrouted KiCad 9.0.2 export returned zero error-level placement
+violations and 132 unconnected items. All 57 nets start open, with zero
+single-terminal nets. The regression checks that merging two optical
+channels fails the endpoint test even if placement DRC stays clean.
+Routing and manufacturing release require separate verification.
 
 ## Regenerate and check the unpowered gauge CAM
 
