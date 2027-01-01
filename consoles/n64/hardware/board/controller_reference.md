@@ -71,6 +71,17 @@ omega build --offline --compare-tests --group Nus001AuditTests::run --psi-work-b
 
 Use the unposed STL pair and the 1.60 mm STEP gauge. Tessellate the gauge, apply the rigid transform above and run triangle contact detection against each shell separately. Keep intended seat contacts visible. In VTK, use all contacts with box and cell tolerances set to zero. Group contact endpoints by height and check the footprint of each group against the two screw axes.
 
+### Current continuous deck
+
+On NUS-005.r5 the zero-tolerance VTK screen found contacts only at the intended H1/H6 annuli. No endpoints appeared between Y = 22.401 and 23.999 mm. The separate nominal screens for component envelopes, seven axial button cylinders, eleven membrane cylinders and the two shoulder envelopes found no contact with the revised shell surfaces. The [106-segment perimeter test](../../../../tools/n64_cad_compile/qualification/joints/README.md#pcb-perimeter) includes an assumed process and registration allowance. These screens do not validate the populated board or its wiring.
+
+| r5 STL | SHA-256 | Gauge contact plane |
+| --- | --- | --- |
+| Upper | `b4d2e5798b2c5be763746b5231c26240160bd70642616c0c8cb4a230a630d462` | Y = 24.00 mm |
+| Lower | `8d510686b435ed7fda0ebb68f258cfdef43834f3f5a57cda41158278a11aee77` | Y = 22.40 mm |
+
+### Earlier independent pads
+
 | Reviewed STL | SHA-256 | Gauge contacts |
 | --- | --- | --- |
 | Reinforced upper | `097d8102787d27d37c5b156ff50652f4d00dc37cf6074acaf1192df6398cf9c7` | H1/H6 shoulders at Y = 24.00 mm |
