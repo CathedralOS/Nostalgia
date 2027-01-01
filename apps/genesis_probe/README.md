@@ -644,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 521 with `--gameplay`.
+output directory. It writes ten input files by default or 545 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -677,6 +677,17 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [racing controls](compatibility.md#racing-controls), compare `gear-b`
+and `gear-c` in Top Gear 2 at interval 60. Check speed and lap count
+even when both pairs give the same number of different pictures.
+Use `gearbox` to steer earlier and follow recovery from a rollover.
+
+~~~sh
+build/replays/omega-program --gameplay build/racing
+build/genesis/omega-program --pairs 60 build/racing/gearbox-left-6000.pad build/racing/gearbox-right-6000.pad build/track topgear2.zip
+build/replays/omega-program --review 60 build/racing/gearbox-left-6000.pad build/racing/gearbox-right-6000.pad build/track 1
+~~~
 
 For [basketball tipoffs and controller assignment](compatibility.md#basketball-tipoffs-and-controller-assignment),
 compare the original NBA Jam with `jam-te`, `jump` and `whistle`.
