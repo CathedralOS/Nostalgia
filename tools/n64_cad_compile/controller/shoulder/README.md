@@ -99,7 +99,7 @@ towards the board until 0.35 mm above the pocket floor. Ease back over
 D = 58 measured 0.542 mm after the PA12 allowance. Carrying it through
 the joint instead left a detached chip at Y = 18.71 mm. Check both
 the local wall survey and single-component finish. The finished journal
-has a continuous 5.637…14.430 mm span on axis. Assess the thicker root
+has a continuous 5.641…14.430 mm span on axis. Assess the thicker root
 for distortion and possible coring independently of the pin clearance.
 
 ### Brace the inboard guide

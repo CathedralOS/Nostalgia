@@ -687,22 +687,34 @@ source with the fit.
 
 | Absolute X range, mm | Z range, mm | Readings | Prior RMS, mm | New RMS, mm | Prior peak, mm | New peak, mm |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 30…58 | −32…−2 | 1798 | 0.342 | 0.326 | 0.975 | 0.891 |
-| 42…58 | −52…−45 | 272 | 4.223 | 0.336 | 5.824 | 0.600 |
-| 42…70 | −44…−33 | 696 | 1.647 | 0.390 | 3.396 | 1.384 |
-| 58…70 | −36…−21 | 416 | 0.761 | 0.713 | 1.709 | 1.809 |
-| 59…70 | −21…−17 | 120 | 1.663 | 0.986 | 2.398 | 1.616 |
-| 59…75 | −9…6 | 544 | 0.518 | 0.421 | 1.423 | 1.083 |
+| 30…58 | −32…−2 | 1798 | 0.342 | 0.322 | 0.975 | 0.878 |
+| 42…58 | −52…−45 | 272 | 4.223 | 0.351 | 5.824 | 0.602 |
+| 42…70 | −44…−33 | 696 | 1.647 | 0.386 | 3.396 | 1.346 |
+| 58…70 | −36…−21 | 416 | 0.761 | 0.511 | 1.709 | 1.344 |
+| 59…70 | −21…−17 | 120 | 1.663 | 0.627 | 2.398 | 1.068 |
+| 59…75 | −9…6 | 544 | 0.518 | 0.243 | 1.423 | 0.770 |
 
 The archived left and right heights in the 272-reading band differ
-by up to 3.13 mm. Treat the mean as a shape guide. The peak error
-in the 416-reading band grew by 0.10 mm and moved to |X| = 70 and
-Z = −25. The 234 stored root comparisons now measure 0.366 mm RMS,
+by up to 3.13 mm. Treat the mean as a shape guide. The first fit
+increased the peak in the 416-reading band to 1.809 mm at |X| = 70
+and Z = −25. Rolling both adjacent palm rows reduced it to 1.344 mm
+while the 272-reading RMS rose from 0.336 to 0.351 mm. The 234
+stored root comparisons now measure 0.365 mm RMS,
 0.869 mm peak. The planes containing the screw bores and socket have
 much larger differences. At |X| = 29, Z = −38 the error remains
 7.41 mm. Do not move the bosses or the socket to match unregistered
 holes in the archive. Recheck body pose and the [assembled accessory
 bay](../README.md) independently.
+
+Check between stations too. Start 0.25 mm inside each lower grid limit
+and advance by 0.5 mm on both axes until the next step would leave
+the rectangle. In the |X| = 58…70, Z = −34…−22 band this gives 1,152
+readings. The second fit brings their RMS from 0.726 to 0.517 mm.
+At |X| = 67…74, Z = −17…2 it falls from 0.611 to 0.334 mm. Taking
+outermost |X| at Y = 4…12 and Z = −10…10 on that pitch instead,
+an intermediate fit worsened RMS half-width error from 0.125 to 0.245 mm.
+The chosen fit measures 0.118 mm with a peak of 0.418 mm, up from
+0.323 mm. The grids still use the same uncalibrated archive.
 
 The lower control rows now wrap below both keys and continue around the
 outside palms. Keep the station row at the lip and the palm support fixed.
@@ -713,11 +725,11 @@ flares more gradually into the new base. The revised [journal support](../should
 reaches the skin below it.
 
 Together these changes bring projected blocked area from 353 to 310 mm²
-on the upper and from 278 to 259 mm² on the lower. Steep blocked faces
+on the upper and from 278 to 257 mm² on the lower. Steep blocked faces
 now account for more material on the lower, where the unprojected sum
-rises from 1,994 to 2,168 mm². The upper sum falls from 2,050 to
-1,872 mm². Straight pull still fails. Total solid volume rises from 110,373 to
-114,493 mm³, or 4.29 g more at the assumed ABS density. The proposed
+rises from 1,994 to 2,194 mm². The upper sum falls from 2,050 to
+1,874 mm². Straight pull still fails. Total solid volume rises from 110,373 to
+114,566 mm³, or 4.36 g more at the assumed ABS density. The proposed
 shoulder supports contain thick sections. Check sink, cooling, tool
 access and bore alignment before considering an injection tool.
 
