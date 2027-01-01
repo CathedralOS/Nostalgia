@@ -637,7 +637,44 @@ The short band behind the tip still needs attention. The change removes
 The four older turn findings remain. These are comparisons to the same
 uncalibrated archive used for fitting.
 
-The resulting lower settles at 0.221 radians with 11.332 mm of vertical translation. The palm support is 1.938 mm outside the screw entry and the installed Pak clears the bench by 0.440 mm. Recheck the resting pose and each contact after moving the flank. With the common camera the left, centre and right tips project 5.81, −0.76 and 9.48 px below the photographic observations. These are held out of the camera fit.
+The first flank revision settles at 0.221 radians with 11.332 mm of vertical translation. The palm support is 1.938 mm outside the screw entry and the installed Pak clears the bench by 0.440 mm. Recheck the resting pose and each contact after moving the flank. With the common camera the left, centre and right tips project 5.81, −0.76 and 9.48 px below the photographic observations. These are held out of the camera fit.
+
+### Lower root curvature
+
+The mirrored archive mean at |X| = 53.5 and Z = −10.5 is Y = 1.247 mm.
+The two individual readings differ by 4.124 mm. Do not assume the
+archive is a calibrated scan or copy this apparent asymmetry. Compare
+the minimum Y of each finished half to the same mirrored mean.
+At Z = −23.5 the first flank revision was 1.28 mm below that mean.
+At −10.5 it was 1.80 mm above it. Changing the depth uniformly would
+therefore move one section farther from the reference.
+
+Fit the underside between the finger trough and the outside palm.
+The revised [lower cage](../lower_cage.omg) brings the two sides of this
+turn closer in plan and redistributes their elevations. Keep the rim,
+the palm support row, screw stations and all upper controls fixed.
+The upper triangulation can still change where the same master feeds
+the joint. A trial that improved the vertical fit to 0.450 mm RMS
+formed a 39.56° diagonal near |X| = 41.68 and Z = −2.31. Check the
+intact master before accepting the relief.
+
+For a second sampling grid, use integer |X| = 30…58 and Z = −32…−2 mm
+inclusive, separate left and right rays, and the same −2.616 mm
+registration of the archive. Use every crossing, including sloping
+sections. The fit used a half-integer grid. Both evaluations share the
+same reference and some regions were reviewed during fitting.
+
+| Vertical residual, mm | First flank RMS | Revised RMS | First peak | Revised peak |
+| --- | ---: | ---: | ---: | ---: |
+| 234 registered readings | 0.772 | 0.369 | 1.804 | 0.869 |
+| 1,798 integer readings | 0.783 | 0.342 | 1.784 | 0.975 |
+
+The integer peak moves to |X| = 53 and Z = −24. Check the outboard
+continuation too. At integer |X| = 58…70, Z = −36…−21 the RMS rises
+from 0.66 to 0.76 mm. The lower projected area obstructed on a straight
+pull rises from about 262 to 278 mm² in the seven-corner guide assembly.
+These local improvements leave the draft and mold-access issues open.
+
 
 ## Rounding the three grip ends
 
