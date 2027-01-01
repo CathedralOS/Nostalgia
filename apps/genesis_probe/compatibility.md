@@ -6618,6 +6618,56 @@ differing paths (1566 distinct payloads), 75 matches (71 payloads),
 six early stops and 16 inputs outside the candidate set. Differences
 still include setup, menus and demos.
 
+## Role-playing games and cartridge RAM
+
+Generate the [gameplay tapes](README.md) and run each left and right
+pair with `--pairs 120` on export NTSC. The last column counts differing
+pictures through the end of each recording, per path. The input and
+picture columns give the first differing field.
+
+| Images | Tape stem | Fields | Input | Picture | Different |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Might and Magic III prototype (two copies) | terra | 6000 | 2580 | 2640 | 28 |
+| Brave Battle Saga translation and Barver Battle Saga | festival | 8880 | 6360 | 6480 | 21 |
+| Tun Shi Tian Di III (both versions) | festival | 8880 | 6360 | 6480 | 21 |
+| Nadia translation | festival | 8880 | 6360 | 6960 | 17 |
+| Exile (retail and Sega Channel) | exile | 11280 | 9300 | 9600 | 15 |
+| Might and Magic, Gates to Another World | middlegate | 7080 | 3720 | 3840 | 28 |
+| Warsong (beta and retail) | baldarov | 10080 | 8190 | 8280 | 16 |
+
+* On both copies of Isles of Terra, holding C at 1400 produced a
+  battery RAM error before the [cartridge change](../../consoles/genesis/core/SRAM.md).
+  Both tapes stayed at the title. With the low lane connected, the
+  party enters town and turns down different streets. The right
+  route reaches the fountain prompt.
+* In both Battle Saga versions the character walks around the bedroom
+  and the right route returns to conversation. Check leaving the
+  house next. In both Tun Shi Tian Di III images the routes pass
+  different villagers outside the house. In Nadia the same inputs
+  advance the street dialogue before the player walks in opposite
+  directions. In Exile wait through the introductory scroll, then
+  compare the trees, buildings and town boundary as the party walks.
+* In Gates the party leaves the inn at Middlegate. Left encounters
+  monsters and reaches combat commands. Right encounters the spirit of
+  Corak. In both Warsong versions the tapes place the commanders
+  before turn one. Left selects Baldarov's Move command and a
+  destination. Right scrolls the map. Check combat resolution next.
+
+Run `terra-new-6720.pad` and `terra-empty-6720.pad` independently
+with `--series 120 6720` and `--reload 3401`. Only the first presses
+C at 1400. Both transfer 8192 cartridge bytes to a newly powered
+board and select Load at 4820. At 5040 the initialized file gives
+a party in town and the empty one reports invalid battery RAM.
+The party can walk again. This verifies loading the initial record.
+The visit to the tavern before power-off did not persist.
+
+All 24 ordinary runs had varying PCM in the final field and no
+unmapped Z80 accesses. Sound accuracy and longer progression remain
+open. The [rolling comparison](#selected-results-after-detune) now
+has 1618 differing paths (1577 payloads), 63 matches (60 payloads),
+six early stops and 16 inputs outside the candidate set. These
+figures include menus and demos. The power-cycle check adds no path.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

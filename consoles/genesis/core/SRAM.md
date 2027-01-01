@@ -145,6 +145,15 @@ observed storage. Physical capacity and mirroring still need confirmation.
 * Madden NFL 98 (`E051EA62`) accesses odd bytes through `$208003`
   on the setup route. Use 32 KiB on the low lane of the
   [provisional 64 KiB window](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L21280-L21285).
+* Might and Magic III, Isles of Terra prototype (`6EF7104A`) leaves
+  the descriptor blank. New Game clears 8192 even addresses from
+  `$200000` through `$203FFE` but checks the marker on odd addresses
+  `$200001–$200007`. With the low lane connected, all 13844 reads
+  in a 4200-field startup trace were odd, reaching `$203EF3`.
+  Use 8 KiB provisionally. [MAME lists a 32768-byte SRAM area](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L22219-L22233).
+  The [power-cycle replay](../../../apps/genesis_probe/compatibility.md#role-playing-games-and-cartridge-ram)
+  checks the observed range. Capacity above it and the effect of
+  even-byte writes on the prototype board remain unknown.
 * HardBall III (`A4F2F011`, `ACLD012`) leaves the descriptor blank.
   [MAME identifies this dump as an SRAM cartridge](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L19264-L19274).
   [BlastEm's board table](https://sources.debian.org/src/blastem/0.6.3.4-3/rom.db/)
