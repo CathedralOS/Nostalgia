@@ -20,6 +20,11 @@ public data WebAudioResampler [copy] {
     target_fill_frames: u32;
     last_left: f32;
     last_right: f32;
+    gain: f32;
+    target_gain: f32;
+    gain_step: f32;
+    ramp_left: u32;
+    ring_was_empty: bool8;
     initialized: bool8;
 }
 
@@ -67,6 +72,11 @@ public machine web_audio_init(
         target_fill_frames: compute_target_fill(safe_host),
         last_left: 0.0f32,
         last_right: 0.0f32,
+        gain: 0.0f32,
+        target_gain: 0.0f32,
+        gain_step: 0.0f32,
+        ramp_left: 0u32,
+        ring_was_empty: true,
         initialized: true
     }
 }
@@ -88,14 +98,19 @@ public machine web_audio_set_rates(
     };
     match !state.initialized || state.src_rate_hz != safe_src || state.host_rate_hz != safe_host {
         true -> {
-            state.resampler = |resampler|::resampler_new(safe_src as u64, safe_host as u64);
-            state.src_rate_hz = safe_src;
-            state.host_rate_hz = safe_host;
-            state.target_fill_frames = compute_target_fill(safe_host);
-            state.initialized = true;
+            $state = web_audio_init(safe_src, safe_host);
         },
         false -> {}
     };
+}
+
+// The sink decays its last sample while rebuffering. Bring the next PCM
+// back from silence, keeping resampler phase independent of output gain.
+public machine web_audio_restart_gain(state: @mutable WebAudioResampler) reaches none {
+    state.gain = 0.0f32;
+    state.target_gain = 0.0f32;
+    state.gain_step = 0.0f32;
+    state.ramp_left = 0u32;
 }
 
 // Convert and resample `in_frames` stereo `i16` samples into ready-to-play volume-scaled
@@ -126,6 +141,13 @@ public machine web_audio_resample_i16_to_f32(
         true -> max_out,
         false -> WEB_AUDIO_F32_CAP_FRAMES
     };
+    // Consecutive drains can see the same worklet report. Re-arm only on
+    // the transition to empty, even if this tick has no source samples.
+    match discard || (ring_fill_frames == 0u32 && !state.ring_was_empty) {
+        true -> web_audio_restart_gain(state),
+        false -> {}
+    };
+    state.ring_was_empty = ring_fill_frames == 0u32;
     match discard {
         true -> {
             |resampler|::resampler_reset(@mutable state.resampler);
@@ -175,7 +197,17 @@ public machine web_audio_resample_i16_to_f32(
             true -> out_frames,
             false -> cap_out
         };
-        convert_f32(@scratch_i16[..], out_f32, safe_out, 0u64, gain);
+        // Five milliseconds at the output clock, including partial blocks.
+        // A second volume change starts from the current gain.
+        match gain != state.target_gain {
+            true -> {
+                state.target_gain = gain;
+                state.ramp_left = state.host_rate_hz / 200u32;
+                state.gain_step = (gain - state.gain) / |floats|::F32::from_u32(state.ramp_left);
+            },
+            false -> {}
+        };
+        convert_f32(@scratch_i16[..], out_f32, safe_out, 0u64, state);
         match safe_out > 0u64 {
             true -> update_last(state, @out_f32[..], safe_out),
             false -> {}
@@ -244,7 +276,7 @@ public machine web_audio_resample_i16_to_f32(
         dst: @mutable [f32],
         frames: u64,
         idx: u64,
-        gain: f32
+        state: @mutable WebAudioResampler
     )
         requires frames <= 2048u64 && frames * 2u64 <= src.length && frames * 2u64 <= dst.length && idx <= frames
         terminates by frames - idx
@@ -252,7 +284,7 @@ public machine web_audio_resample_i16_to_f32(
     {
         transition idx < frames {
             false -> {},
-            true -> step_cv(src, dst, frames, idx, gain)
+            true -> step_cv(src, dst, frames, idx, state)
         }
     }
 
@@ -261,16 +293,27 @@ public machine web_audio_resample_i16_to_f32(
         dst: @mutable [f32],
         frames: u64,
         idx: u64,
-        gain: f32
+        state: @mutable WebAudioResampler
     )
         requires frames <= 2048u64 && frames * 2u64 <= src.length && frames * 2u64 <= dst.length && idx < frames
         terminates by frames - idx
         reaches none
     {
         let p: u64 = idx * 2u64;
+        let gain: f32 = state.gain;
         dst[p] = f32_from_i32(src[p] as i32) * gain;
         dst[p + 1u64] = f32_from_i32(src[p + 1u64] as i32) * gain;
-        convert_f32(src, dst, frames, idx + 1u64, gain);
+        match state.ramp_left > 0u32 {
+            true -> {
+                state.ramp_left = state.ramp_left - 1u32;
+                state.gain = match state.ramp_left == 0u32 {
+                    true -> state.target_gain,
+                    false -> gain + state.gain_step
+                };
+            },
+            false -> {}
+        };
+        convert_f32(src, dst, frames, idx + 1u64, state);
     }
 }
 
@@ -291,8 +334,11 @@ public machine web_audio_emit_starvation_fade(
         true -> frames,
         false -> max_out
     };
-    match take * 2u64 <= out_f32.length {
-        true -> fade_loop(state, out_f32, take, 0u64),
+    match take > 0u64 && take * 2u64 <= out_f32.length {
+        true -> {
+            web_audio_restart_gain(state);
+            fade_loop(state, out_f32, take, 0u64);
+        },
         false -> {}
     };
     take
