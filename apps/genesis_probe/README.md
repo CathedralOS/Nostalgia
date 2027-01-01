@@ -644,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 619 with `--gameplay`.
+output directory. It writes ten input files by default or 631 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -677,6 +677,11 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [role-playing games](compatibility.md#role-playing-games-and-cartridge-ram)
+compare the left and right routes with `--pairs 120`. Run
+`terra-new-6720.pad` and `terra-empty-6720.pad` separately with
+`--series 120 6720` and `--reload 3401` to check cartridge initialization.
 
 For [strategy turns and campaign saves](compatibility.md#strategy-turns-and-campaign-saves)
 use `--pairs` for orders and movement. For saves run each tape
