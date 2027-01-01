@@ -14,11 +14,11 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 
 ## Construction
 
-One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror across X = 0. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations and 16 cavity stations per meridian, selected from the 29-point design profile. The upper comes from this connected surface before drilling the controls and attaching the posts.
+One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror the exterior across X = 0. Evaluate the two interior cutter envelopes independently. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations and 16 cavity stations per meridian, selected from the 29-point design profile. The upper comes from this connected surface before drilling the controls and attaching the posts.
 
 Fabrica's [section tools](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/sections) interpolate each fitted curve and height field, trace cubic spans and bridge the indexed meridians. Opening the old cover requires a single closed boundary. The replacement must have consistent winding, no open edges, positive volume and Euler characteristic 2. Opposing-wall distances and non-neighbor crossings need the separate checks on the finished part.
 
-The cavity starts on the 1.8 mm inward offset of the retained base. It uses the same profile family as the exterior with a 2.16 mm inset of the crest in plan and a 2.02 mm allowance below the crown. The well stock increases the latter locally. The tighter turns ease into the existing inside wall. The deck and grip have different plan normals. Near the front arch the cavity follows the knuckle normal as the grip turns into the arch. Compared to carrying the crest normal into the grip, this moved the sampled base wall bound from 1.30 to 1.56 mm on the isolated shell. Recheck thickness after changing the L/R openings.
+The cavity starts on the 1.8 mm inward offset of the retained base. It uses the same profile family as the exterior with a 2.16 mm inset of the crest in plan and a 2.02 mm allowance below the crown. The well stock increases the latter locally. Sample the crown symmetrically, then pass signed station X to [form.stock](form.omg) when computing cavity height. Reusing the C-cluster allowance at the opposite X position used to leave only 1.133 mm beneath the D-pad dish. A 0.40 mm D-pad allowance restores about 1.39 mm at the thinnest sampled section. Check the opposing D-pad recess and cavity faces, and re-run both rocker sweeps. The control axes and the outer meridians stay fixed. The tighter turns ease into the existing inside wall. The deck and grip have different plan normals. Near the front arch the cavity follows the knuckle normal as the grip turns into the arch. Compared to carrying the crest normal into the grip, this moved the sampled base wall bound from 1.30 to 1.56 mm on the isolated shell. Recheck thickness after changing the L/R openings.
 
 ## Evidence and limits
 
@@ -70,6 +70,88 @@ Keeping the new guides and restoring only [the old rear tangent](https://github.
 leaves 0.900 mm on both sides and fails this check. The revised minimum
 is 1.069 mm. Check 4228 still measures wall along the local surface normal.
 These samples do not establish draft, a continuous lower bound or moldability.
+
+### Plan turn above L and R
+
+A chord measured in Y can locate the spine step and still miss a long
+ramp in plan. Check the *bare* upper first. The right shoulder key reaches
+D = 66.70 near X = 34. It partly hides the shell when
+looking down the button axes. Compare the populated `reference` and
+`joints` views separately.
+
+Use the [archived FCAD pair](../README.md#face-and-grip-reference) in
+its stored frame. At fixed X cut the triangles by that plane. Take the
+rear intersection D = −Z every 0.05 mm in Y and retain the greatest D
+on each shell. For comparison sample at X = ±i + 0.003 mm with integer
+i from 24 to 65. The small offset avoids a coincident edge. Average the
+mirrored depths. The baseline is [#940](https://github.com/CathedralOS/Nostalgia/tree/a2375528).
+Disagreement between the two sides includes reference pose uncertainty.
+The archived heights differ by about 1.9 mm across X = ±40 and 3.2 mm
+across X = ±66 at D = 46. They cannot establish a calibrated Y datum.
+
+| Plan RMS to archive, mm | Before | After |
+| --- | ---: | ---: |
+| Upper, i = 24…65 | 1.759 | 0.695 |
+| Upper, odd i only | 1.750 | 0.710 |
+| Lower, i = 24…65 | 2.385 | 1.594 |
+| Lower, odd i only | 2.359 | 1.603 |
+
+The lower shell is still over 2 mm RMS away near the inboard hinge.
+From the cord centre to X = 24, its RMS rises from 0.52 to 0.68 mm.
+Measure a physical unit before committing the split to tooling.
+
+The [shared cage](../shoulders.omg) carries the turn through two
+successive stations at |X| = 31. Their upper tangents straddle that
+station. Carrying only the outer guides inward folded eight triangles
+in the offset below the pivot. The lower tangent and underside follow
+the same turn. The upper tangent continues over the moving key while
+[the rolled shoulder](section.omg) pulls back towards the crown.
+
+Preserve [the height net](survey.omg) around the C-up flange. The broader
+trial changed the ordinates at X = 50 and 60, D = 52 and failed
+button guide construction. With those ordinates retained, compare
+the highest Y on integer stations X = 34…62, D = 44…60. Average
+opposite sides only where all six samples exceed Y = 25.
+RMS across 402 sites falls from 0.46 to 0.39 mm. At fixed Y = 28,
+rear depth RMS from X = 30…64 worsens from 1.38 to 1.54 mm. The
+highest point and the rearmost point do not determine the whole roll.
+
+[The `LOCAL_SECTIONS` plan check](../feature_checks.omg) measures
+the rear intersection at Y = 25, above the 24.82 mm blade cut. Two
+successive 6 mm chords must retreat on each side and the first retreat
+must be at least twice the second. This design limit distinguishes
+a turn from a broad ramp. It allows more spread than the archive.
+
+| Absolute X interval, mm | Archived retreat, mm | Before, mm | After, mm |
+| --- | ---: | ---: | ---: |
+| 28…34 | 8.37 | 4.27 | 5.88 |
+| 34…40 | 0.97 | 3.29 | 2.30 |
+
+Rebuild `controller` keeping [the check](../feature_checks.omg) and
+restoring the prior [cage rules](https://github.com/CathedralOS/Nostalgia/blob/a2375528/tools/n64_cad_compile/controller/shoulders.omg),
+section and survey. `WING_RETURN`, `CORD_ARCH` and `SHOULDER_TAPER`
+pass while `LOCAL_SECTIONS` fails. A passing turn does not establish
+stock behind the pivot, PCB clearance or draft.
+
+For a separate check, hold the two [reference cameras](../../../n64_mechanics/README.md)
+fixed. In each 800 × 800 source start at row 300, walk up each column to
+the first alpha value below 128 and use the boundary of the last opaque
+pixel. Compare with the highest projected triangle crossing at that
+column. These are vertical RMS errors in pixels. The second number
+includes both shoulder keys at rest. The blue cord hides much of the
+right shoulder, so only the outer end is included.
+
+| Camera and columns | Before, bare / with keys | After, bare / with keys |
+| --- | ---: | ---: |
+| Grey 230…390 | 6.72 / 5.93 | 4.66 / 4.36 |
+| Grey 570…690 | 5.44 / 5.90 | 4.54 / 6.20 |
+| Blue 125…288 | 16.16 / 9.16 | 11.57 / 8.50 |
+| Blue 640…675 | 20.75 / 14.05 | 12.09 / 12.08 |
+
+The right grey silhouette with the key installed is worse. The rear
+paddle projects beyond the shell near the hinge. Its overlap and
+motion still need separate evaluation against a physical part. Neither
+the photographs nor these residuals set nominal dimensions.
 
 ## Cord arch
 
@@ -311,7 +393,7 @@ this change. Check tip *positions* separately in the reference views.
 This correction changes curvature and leaves controller reach nearly
 unchanged.
 
-### Lower palm sections
+### Lower palm sections in the first depth fit
 
 A transverse rise and a plan silhouette can both pass when the underside
 rolls the wrong way. Keep the common rim and the upper controls unchanged.
@@ -511,6 +593,51 @@ shrinkage or part tolerance. For a negative control use both cages and
 the unblended inverse distance field from `74f2f884`. The projected tip
 lengths alone miss the seam error. Inspect shoulder and arch tangents
 in the oblique and side views too.
+
+### Where the fingers meet the palm
+
+A palm fit can still leave an overfilled root. At X = 45.5 and Z = −2.5 the first depth fit put the lower surface 9.51 mm too far down. Its original 12 palm measurements and 17 joint rays all passed. Probe the underside separately with [the independent lower STL review](../../review/README.md#inspect-the-grip-roots). The [measurements](../../qualification/shape/roots.omg) refer to the stored archive, with the 2.436 mm overlap and the 0.180 mm joint gap removed. The largest remaining vertical errors occur on the steep flanks. No scale, camera pose or per-grip offsets are fitted in the review.
+
+The [lower control net](../lower_cage.omg) needs separate rows for the rising floor, inside flank and tangent guide. Adjust the rows straddling the turn together. Bring the outside of the common rim and the two tangent rows inward at the wing, retaining the joint immediately next to the arch. The [knuckle](section.omg) follows this change up to the end of the web. Moving the crest forward at the same time formed a 65.8° turn in one trial. Another change left two unresolved faces where the first screw post entered the cover. Use the printed `WING_RETURN` and `SURFACE_SCREEN` locations to find both errors on the actual solids.
+
+The combined fit brings 234 underside readings from 4.735 mm RMS to 0.826 mm. Peak vertical error falls from 9.513 to 1.803 mm. The close fit shares some of the measured stations, so these are regression statistics. An intermediate trial reached 0.821 mm RMS but formed a 38.7° crease. Moving the support profile toward the front also made the controller balance on a screw recess. Check the contacts and fit the accessory on the desk before accepting any change in these sections.
+
+### Checking the inner flank after the root fit
+
+At |X| = 55–58 mm the first root fit moved the inner limb too far toward
+the center. The largest extra forward reach was 1.768 mm on the upper
+and 1.905 mm on the lower. The vertical root survey missed it because its
+last Z plane is −2.5 mm. Restore the width of the gap near Z = 27 mm
+and adjust the two preceding meridians together to retain the root.
+Only the X ordinates of the common rim and its two tangent rows change.
+A larger shift on the arch failed the deck drop at |X| = 36 mm.
+A separate trial that shortened the 27 mm row also failed the upper tip
+profile. Keep both checks.
+
+For a cross-check, section each finished shell and its archive at Z =
+1.5 through 35 mm in 0.5 mm steps. Record the smallest |X| of the side
+grip (|X| > 35 mm), separately for each side. Compute the RMS of the
+differences over both sides. Use the same frame as [the original
+outline test](../../qualification/shape/metrology.omg). Include both
+edges of each triangle crossing a section. Ignore the center grip.
+
+| Measurement in mm | First root fit | Revised flank |
+| --- | ---: | ---: |
+| Upper flank X RMS | 0.363 | 0.273 |
+| Lower flank X RMS | 0.396 | 0.283 |
+| Upper flank X RMS over 5 < Z ≤ 16 | 0.181 | 0.299 |
+| Lower flank X RMS over 5 < Z ≤ 16 | 0.185 | 0.302 |
+| Upper flank X RMS over 25 < Z ≤ 35 | 0.534 | 0.065 |
+| Lower flank X RMS over 25 < Z ≤ 35 | 0.598 | 0.110 |
+| Lower root Y RMS | 0.826 | 0.772 |
+| Lower root peak absolute Y | 1.803 | 1.804 |
+
+The short band behind the tip still needs attention. The change removes
+13 new failures of checks 6101–6104 on the original 1 mm outline stations.
+The four older turn findings remain. These are comparisons to the same
+uncalibrated archive used for fitting.
+
+The resulting lower settles at 0.221 radians with 11.332 mm of vertical translation. The palm support is 1.938 mm outside the screw entry and the installed Pak clears the bench by 0.440 mm. Recheck the resting pose and each contact after moving the flank. With the common camera the left, centre and right tips project 5.81, −0.76 and 9.48 px below the photographic observations. These are held out of the camera fit.
 
 ## Rounding the three grip ends
 
