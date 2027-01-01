@@ -6114,7 +6114,7 @@ of the two aim tapes.
 The three scoring pairs have varying PCM through their final fields on
 both sides. A chip activity check cannot establish audio fidelity. The
 replays exercise the [receiver pins and external interrupt](../../consoles/genesis/core/video/VDP.md#external-input).
-Optical calibration and Konami Justifier support remain open.
+Optical calibration remains open.
 
 Body Count already had a controller response. The other two scoring
 pairs move the [rolling comparison](#selected-results-after-detune) to
@@ -6124,6 +6124,37 @@ earlier menus and demos. The [audio totals](#three-button-pad-release)
 are unchanged. The eight Sonic, Ristar, Shinobi III and Gunstar Heroes
 picture series and all four paired execution logs matched the earlier
 three-button runs byte for byte.
+
+## Konami Justifier
+
+On export NTSC run the [blue gun comparison](README.md#replay-a-justifier)
+for 3000 fields, sampling every 30. Use the stems below with
+`-3000.pad` appended. Both branches use the same buttons, scanlines and
+offscreen intervals. Only horizontal timing changes at field 1221.
+The score columns show the first player's score at field 1590.
+
+| Game | Buttons | Aim pair | First picture change | Different pictures | Early score | Late score |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Lethal Enforcers (US) | `patrol-shots` | `door-early`, `door-late` | 1530 | 48 of 100 | 0 | 8 |
+| Lethal Enforcers (US, August 13 beta) | `patrol-shots` | `door-early`, `door-late` | 1530 | 48 of 100 | 0 | 8 |
+| Lethal Enforcers II – Gun Fighters (US) | `patrol-west` | `horse-early`, `horse-late` | 1350 | 53 of 100 | 10 | 0 |
+
+The first game shows the impact on opposite sides of the bank. With
+the later edge the enemy on the left drops his weapon. In both builds
+the empty cylinder at 1560 is full again at 1590. In the sequel the
+earlier edge hits the gunman on the left. Keeping that position also
+hits a civilian later. The games use different [counter timing](../../consoles/genesis/core/video/VDP.md#external-input).
+These comparisons cover the opening encounters. Later stages,
+calibration and two-player play remain unverified.
+
+All six branches had varying PCM after the aim change. This measures
+activity only. The sequel already had a controller response. Adding
+the two first-game results brings the [rolling comparison](#selected-results-after-detune)
+to 1564 differing paths (1525 distinct payloads), 117 matches (112
+payloads), six early stops and 16 inputs outside the candidate set.
+This still includes menus and demos. The eight picture series and
+four logs for Sonic, Ristar, Shinobi III and Gunstar Heroes matched
+the previous runs byte for byte.
 
 ## Remaining groups
 

@@ -247,8 +247,8 @@ stays set. Mode 4 rendering remains unimplemented.
 
 ### External input
 
-The [Menacer receiver](../menacer.omg) supplies one falling TH edge
-per field at a caller-specified time. The [port](../ports.omg) drives
+The [Menacer or selected Justifier](../lightgun.omg) supplies a falling
+TH edge at a caller-specified time. The [port](../ports.omg) drives
 HL if control bit 7 is set and bit 6 selects input. The [bus](../memory.omg)
 limits a batch of instructions or a STOP wait to this edge. The VDP
 samples the beam at the requested tick even when the final instruction
@@ -260,6 +260,15 @@ bit clear does not queue a request. An enabled request stays pending
 until acknowledged and ranks below levels 4 and 6. The [interrupt
 tests](../../tests/interrupts.omg) exercise priority, STOP, a field
 wrap, counter capture and the port's output mask.
+
+The [Justifier protocol](https://gendev.spritesmind.net/mirrors/eke/gen_lightgun.pdf#page=8)
+uses TH as an output for identification. Driving it high then low gives
+low nibbles 0 and 3 (device ID 1). With TH back on input, drive bit 4
+low to acquire and use bit 5 to select blue (low) or pink (high).
+Reading bits 0 and 1 gives the selected trigger and Start, active low.
+An absent or disabled gun releases both buttons and supplies no edge.
+Changing selection releases the previous pulse. It does not acknowledge
+an interrupt already pending.
 
 This follows the [port and counter observations in Sega Genesis
 Lightguns](https://gendev.spritesmind.net/mirrors/eke/gen_lightgun.pdf#page=2).

@@ -9,9 +9,10 @@ The [SVP cartridge](core/svp/README.md) adds an SSP1601 and
 mapping. The extra storage also increases the size of an ordinary
 console snapshot, even when the DSP is inactive.
 
-For [Menacer replays](../../apps/genesis_probe/README.md#replay-a-menacer-receiver),
-call `aim_menacer` in [ports.omg](core/ports.omg) each field and put
-the button mask on port 2. The [external input](core/video/VDP.md#external-input)
+For [Menacer](../../apps/genesis_probe/README.md#replay-a-menacer-receiver)
+or [Justifier](../../apps/genesis_probe/README.md#replay-a-justifier)
+replays, call `aim` in [ports.omg](core/ports.omg) each field with the
+receiver model and put the button mask on port 2. The [external input](core/video/VDP.md#external-input)
 can latch the beam and request level 2 independently.
 
 ## Run the checks
