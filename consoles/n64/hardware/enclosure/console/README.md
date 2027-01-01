@@ -9,6 +9,7 @@ This is a dimensional prototype based on the original project’s Wesk section m
 | Assembly | [nus001_datums.omg](nus001_datums.omg) | Board position, case bolt axes, drill pattern, connector axes, insertion and hinge datums |
 | Profile | [n64_console_surface.omg](n64_console_surface.omg) | Roof sections, shoulder blend and perimeter stations |
 | Shell | [console_compile.omg](../../../../../tools/n64_cad_compile/console_compile.omg) | Wall offset, parting, vents, panel cutouts and export checks |
+| Floor | [base.omg](base.omg), [underbody.omg](../../../../../tools/n64_cad_compile/console/underbody.omg), [ext_bay.omg](../../../../../tools/n64_cad_compile/console/ext_bay.omg) | Cooling pattern, rubber feet, removable cover and EXT socket envelope |
 | Fasteners | [fastener_stack.omg](../../../../../tools/n64_cad_compile/console/fastener_stack.omg) | Unions, counterbores, pilots and final section tests |
 | Board | [nus_fabrica_pcb.omg](../../board/nus_fabrica_pcb.omg) | Footprints, holes, reliefs, routing and Game Pak contacts |
 | Integration | [motherboard.omg](motherboard.omg), [port_fit.omg](port_fit.omg), [n64_mesh.omg](../n64_mesh.omg) | Substrate, connector envelopes, package and shield positions |
@@ -54,6 +55,20 @@ The [rear pocket cutters](../../../../../tools/n64_cad_compile/console/rear.omg)
 | A/V | 27.00 × 16.60 | −83.80 | 18.80 × 8.80 | 17.50 × 7.50 |
 
 All dimensions are proposed millimetres. The plug enters the jack by 3 mm with 0.25 mm side clearance and 0.35 mm at the end. The compiler checks 28 sections through the finished shells, including the window edges, backing web and case rim. The insertion checks also account for the rounded cutter corners and the transverse board offset. A passing fit does not establish electrical compatibility or mains safety.
+
+### Cooling slots and EXT cover
+
+[The underside photograph](https://github.com/borti4938/n64adv2_pcb/blob/fbdcbedef0db11190e296cecda44dcd484c24a69/doc/img/Screws_bot.jpg) shows the banked intake slots, central service lid, two large front feet and two smaller rear supports. The [interior photograph](https://github.com/borti4938/n64adv2_pcb/blob/fbdcbedef0db11190e296cecda44dcd484c24a69/doc/img/Screws_inside.jpg) shows the heat spreader and upper shield. These photographs establish the arrangement. Spacing, dimensions, fasteners and attachment methods here belong to the prototype.
+
+The floor has 111 obround through slots, each 2.50 × 13.00 mm on a 5.10 × 15.30 mm pitch within each bank. The compiler subtracts eight or fewer pairs at a time and checks each batch for the expected change in Euler characteristic. After final mesh simplification it probes both ends of every opening and one adjoining web per slot. Four 1.60 mm thick rubber feet carry the base. The two front rings have outside and inside diameters of 30 and 23 mm. The two rear discs have an 11 mm diameter. The compiler samples all four seat perimeters.
+
+The 97.00 × 24.60 × 1.10 mm lid fits a 97.50 × 25.10 mm recess. Attach two replaceable 7 × 15 × 0.20 mm pressure-sensitive strips to the wings centered at X = ±42.50 mm, Z = −35.50 mm. The half-round finger relief gives access for peeling the lid. Replace the strips after removal and qualify peel strength and any residue on the chosen polymer.
+
+[An independent EXT adapter project](https://github.com/bigbass1997/n64-ext-adapter/blob/4134b8366b73d6ba7cdbce10a60f24ef8c36532e/README.md) reports an approximately 65.2 × 2.6 mm female opening on 2.50 mm pitch. The former 61 mm case opening could not accommodate that width. The 73.20 × 21.00 mm opening now clears a proposed 71 × 10 mm socket body mounted on the underside of the board. The adapter is explicitly untested. Its listed 1.2 and 1.6 mm PCBs sum to 2.8 mm, exceeding its stated 2.6 mm target. Check the hardware directly before choosing a connector. The EXT body is a mechanical envelope without contacts, artwork, retention or a verified interface to J1.
+
+### Board scale and evidence
+
+The authored board is a 218 × 145 mm design. The independent [OpeN64 revision 03 layout](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.kicad_pcb) has Edge.Cuts extrema X = 58.68 to 217.61, Y = 31.14 to 157.47 mm. Its 158.93 × 126.33 mm envelope is 59.07 mm narrower and 18.67 mm shorter. Treat this as a comparison between two designs. Neither file establishes factory CPU-04 dimensions. Verify a single board revision, including its connector axes, shield tabs and fastener stack, before attempting a donor fit or manufacturing release.
 
 ### Game Pak assumptions
 
