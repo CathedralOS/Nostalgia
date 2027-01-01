@@ -25,25 +25,26 @@ build/n64-compiler/n64_cad_compile verify
 | Check tool survival | [features.omg](features.omg) | Expected roles on finished faces after every operation |
 | Follow the finished face and its boundary | [Surface relationships](deck.omg), [independent STL regression](../review/README.md) |
 | Check the substrate | [board.omg](board.omg) | Reviewed KiCad and STEP bytes, stock and all ten NPTH positions |
-| Reconcile fit and strength | [Joint map](joints/README.md), [locator.omg](joints/locator.omg) | Feasible diameter range under process variation |
+| Reconcile fit and strength | [Joint map](joints/README.md), [locator.omg](joints/locator.omg) | Separate H2/H7 location, H1/H6 clamp and mean pressure |
 | Bound moving surface clearance | [rocking.omg](joints/rocking.omg) | D-pad sweep with free and coupled plunge |
 | Inspect seats and travel | [assembly.omg](joints/assembly.omg) | All seven screws, pilot, radial paths, H1/H6, rocker to contact plane |
 | Inspect the screw wall | [web.omg](joints/web.omg) | Three bearing sections and the exposed mouth on axes 6 and 7 |
 | Compare processes | [process.omg](process.omg) | PA12 printing, ABS tooling, locator pitch and load assumptions |
 | Compare the exterior | [metrology.omg](metrology.omg) | Archived stations, signed sections, projected tips, turning angle and distances both ways |
 | Inspect locator spacing | [fixture.omg](joints/fixture.omg) | Analytic bored STEP gauge based on the reference drill coordinates |
-| Conduct a physical trial | [trial.omg](trial.omg) | 36 required observations and the bench protocol |
+| Conduct a physical trial | [trial.omg](trial.omg) | 52 required observations and the bench protocol |
 
 ## Interpret the files
 
-`build/features.json` maps triangle ranges to persistent features and includes SHA-256 of three binary STLs, three faceted STEP solids, two [board reference files](../../../consoles/n64/hardware/board/reference/) and the analytic locator plate. The PCB source files remain in that reference directory. The compiler re-encodes the three solids and compares every STL triangle byte and the complete STEP files before hashing them. The compiled FCAD and STL share triangle order and coordinates. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices. For rocker sweeps the first face belongs to part 3 and its neighbor belongs to part 1.
+`build/features.json` maps triangle ranges to persistent features and includes SHA-256 of four binary STLs (three finished parts and one oversize lower pin blank), three faceted STEP solids, two [board reference files](../../../consoles/n64/hardware/board/reference/) and the analytic locator plate. The PCB source files remain in that reference directory. The compiler re-encodes the four solids and compares every STL triangle byte and the complete STEP files before hashing them. For the three finished parts the compiled FCAD and STL share triangle order and coordinates. `n64_ctrl_lower_stock.stl` is an alternative machining blank for the lower shell. Its pins cannot enter the board until machined. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices. For rocker sweeps the first face belongs to part 3 and its neighbor belongs to part 1.
 
 `build/qualification.json` binds every check to the exact manifest. The same digest appears on `build/trial.blank`. Preserve all bytes and line endings. Change the plan revision in [run.omg](run.omg) when acceptance semantics change. The datum and tolerance choices are engineering proposals. The counts overlap when multiple statistics describe one feature. A sampled success leaves the corresponding obligation unresolved.
 
 | IDs | Meaning |
 | --- | --- |
-| Part 1, 2, 3, 4, 5 | Upper shell, lower shell, D-pad rocker, unpowered PCB gauge, locator gauge |
+| Part 1, 2, 3, 4, 5, 6 | Upper shell, lower shell, D-pad rocker, unpowered PCB gauge, locator gauge, lower machining blank |
 | Feature 0, 1–7 | Whole part, screw axes in [fastener order](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) |
+| 8–9 | H2 and H7 locating posts on the lower and its blank |
 | 10–15 | D-pad, stick, Pak, PCB, Z, START |
 | 16–21 | C up, down, left, right, A and B |
 | 22–24 | Left and right inspection paths, central grip and spine. The two inspection paths lie on one continuous face. |
@@ -51,20 +52,20 @@ build/n64-compiler/n64_cad_compile verify
 | 29, 30 | Continuous exterior control deck and interior relief |
 | Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
 | Checks 4100–4201, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
-| 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8135 | Feature survival, gauge, screw wall, open scope, trial |
+| 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8151 | Feature survival, gauge, screw wall, open scope, trial |
 
 For the patch witness, face and neighbor identify the right and left anchor faces on the same component. For each return seam they identify the two meeting surfaces at the outside anchor. The [form contract](deck.omg) uses independently declared regions, a face-normal limit, constrained paths and the [rail checks](deck_trace.omg). The limits describe design intent and do not establish an OEM manufacturing tolerance.
 
 ### Limits on interpretation
 
 - The board has no copper or components. The pinned 140 × 60 × 1.60 mm KiCad gauge preserves 26 lines, eight arcs and ten drills. Match drills by dimension and position because the gauge renumbered its holes. H1/H6 in the donor correspond to screw axes 6 and 7. Board stock, solder mask, populated geometry and drill tolerances need supplier data. The [electrical reference](../../../consoles/n64/hardware/board/reference/electrical.md) has unresolved DRC findings. Simulation Gerbers cannot be ordered as this controller.
-- Each bearing web is checked at 0.02 mm, one quarter and half the head height from the seat. A separate test at the outer end of the nominal head detects an interrupted 3 mm radius ring at axes 6 and 7. Measure head protrusion directly. The annular check alone cannot establish it.
+- Each bearing web is checked at 0.02 mm, one quarter and half the head height from the seat. The outer end of the nominal head has a separate continuity check for a 3 mm radius ring at axes 6 and 7. Measure head protrusion directly. The annular check alone cannot establish it.
 - The process screen uses 96 area strata and two-sided Y pull. The provisional axial case uses 10 N per screw, factor 2, thread shear 4 MPa and net tension 12 MPa. Mechanical stack and material limits are separate. Run coupons for pilot sizing, pullout and torque. ABS mold draft and obstruction results apply only to the proposed straight-pull tool.
 - `upper-sections.svg` and `lower-sections.svg` show 153 sampled residuals in total. The archive at `ee3d767e` is a quantized historical reconstruction with asymmetric ledges. It supplied some original design stations. Keep this as regression evidence. Only independent metrology can establish actual errors. Blank areas carry no data. Preserve the registration and masks when comparing candidates.
 
 ## Physical trial
 
-1. Calibrate the [analytic locator gauge](joints/fixture.omg) if used. The 82.950 × 18.000 × 1.600 plate has a pair of Ø4.40 GO bores on a 69.950 pitch. Verify stock, pitch, roundness and diameters before use. With the board and controls removed, seat the GO pair without force. The Ø4.00 NO-GO must stop on each individual pin. Use the Ø6.40 relief on the opposite pin and flip left to right. These proposed limits check relative pitch and diameter. The plate floats and cannot establish absolute pin position.
+1. Follow the [machining, inspection and alignment procedure](joints/README.md). Calibrate the [locator plate](joints/fixture.omg) before use. Verify availability of the H2/H7 holes and approach the board from below. Record all datum and switch offsets after torque.
 2. Identify a single donor, board revision and article. Keep individual observations, instruments, calibration, conditions, screw type and torque in the bench log. Copy `trial.blank` to a separate file. Replace `DONOR ?` with the donor token and replace each pair of question marks with unsigned integer micrometres and positive absolute uncertainty, or a 0/1 flag and zero uncertainty. Keep the ASCII format and the exact rows. The [protocol](trial.omg) defines contact points and extrema.
-3. Record all seven head-seat gaps, support and bow, full button and stick travel, return and input events over ten cycles. Check five insertions, retention and removal of the donor Pak with the case closed. Measure seam openings and steps. Log any cracking, filing, shimming or rescaling as a failure.
+3. Record all seven head-seat gaps, support and bow, full button and stick travel, return and input events over ten cycles. Check five insertions, retention and removal of the donor Pak with the case closed. Measure seam openings and steps. Machining the specified stock is part of this route. Log any subsequent filing, shimming, rescaling, rework or cracking as a failure.
 4. Run `build/n64-compiler/n64_cad_compile qualify path/to/completed.trial`. A stale, blank, partial or edited contract is rejected. An interval crossing a limit is unknown. Missing observations cannot be replaced by simulator values. A completed trial does not authorize a production order.

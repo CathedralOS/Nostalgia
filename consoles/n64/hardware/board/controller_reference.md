@@ -18,7 +18,7 @@ The gauge is a mechanical extraction from RWeick's [N64_Controller.kicad_pcb](ht
 The PCB file SHA-256 is `31c4876dde37f904d0ab3fa47077fd844c3e556ece14075b07ad7061848137d2` for the upstream revision. KiCad to local XY in mm is `(x − 75.578, 123.844 − y)`. The STEP uses this local frame. Local XYZ to unposed controller XYZ is `(x − 69.75, 22.4 + z, −7.5 − y)`. The stock moves rigidly. The workbench triangulates KiCad's 106-point outline and 32 chords per drill. Use the analytic gauge for machining.
 
 * H1 and H6 use Ø4.8 mm drills at (34.9735, 36.5) and (104.9235, 36.5). Their footprint library names say 4.5 mm. The drill coordinates govern. The display rounds positions to integer micrometres.
-* The other six H holes are Ø2.2 mm. J1 has two Ø4.3 mm nonplated holes on 40 mm centres and a socket centre at (70.069, 51.05). The gauge omits all plated slots and contacts.
+* The other six H holes are Ø2.2 mm. The [machined locating pins](../../../../tools/n64_cad_compile/qualification/joints/README.md) use H2 at (63.107, 17.845) and H7 at (110.539, 18.826) from the underside. The reference identifies both as nonplated mounting holes. Confirm neither is reserved for donor components or flexible membranes. H1 and H6 retain their clamping screws. J1 has two Ø4.3 mm nonplated holes on 40 mm centres and a socket centre at (70.069, 51.05). The gauge omits all plated slots and contacts.
 * Confirm the actual controller revision before fitting. Measure stock thickness, both wing gaps, shoulder heights, connector travel and membrane compression on a donor. Verify the board sits without bending when the screws are tightened.
 
 ## Regenerate and check the unpowered gauge CAM
@@ -76,7 +76,7 @@ Use the unposed STL pair and the 1.60 mm STEP gauge. Tessellate the gauge, apply
 | Reinforced upper | `097d8102787d27d37c5b156ff50652f4d00dc37cf6074acaf1192df6398cf9c7` | H1/H6 shoulders at Y = 24.00 mm |
 | Lower | `46ec91227fb10508d1ba4386801637ea2061567e81e006904e1b2c407d9c7c2d` | H1/H6 shoulders at Y = 22.40 mm |
 
-No gauge contacts occurred between Y = 22.401 and 23.999 mm. The same shell pair cleared nominal envelopes for U1 with leads, C1, the 22 smaller passives, Y1/Y2, J1–J6 and the Pak tongue. The seven axial buttons were checked as full-radius cylinders through the bores. The eleven membranes were bounded by Ø7.2 mm cylinders. The two shoulder caps were bounded by their unchamfered crescents from Y = 11.80 through 21.90 mm. Both cleared the gauge and shells with a nominal 0.50 mm vertical gap to the stock.
+This table records an earlier shell pair, before the machined locating pins. On that pair no gauge contacts occurred between Y = 22.401 and 23.999 mm. The same shell pair cleared nominal envelopes for U1 with leads, C1, the 22 smaller passives, Y1/Y2, J1–J6 and the Pak tongue. The seven axial buttons were checked as full-radius cylinders through the bores. The eleven membranes were bounded by Ø7.2 mm cylinders. The two shoulder caps were bounded by their unchamfered crescents from Y = 11.80 through 21.90 mm. Both cleared the gauge and shells with a nominal 0.50 mm vertical gap to the stock.
 
 The Z paddle, dome, switch housing, optical case, three mounting ears and stick barrel cleared the shells and board in their rest positions. The stick rim touched the upper ledge only at Y = 34.80 mm. For the Pak, extend each bounding box 48 mm along negative Y from the seated pose. The swept body, cap, latch, ribs and tongue cleared the lower shell and both nominal socket rails along this straight path.
 

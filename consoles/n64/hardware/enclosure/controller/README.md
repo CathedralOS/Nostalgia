@@ -18,12 +18,14 @@ Fit this prototype to the CFS8120-200010-00 board revision. The housing is an ad
 
 1. With both shells in their unposed frame, compare the three grip sections, shoulder transitions and seam against the intended reference. Use the same camera and scale for top, underside, face-on, rear, side and exploded views. Inspect moving strip reflections across the grips. Record deviations against raw measurements before further smoothing.
 2. Reopen the manufactured files in a second tool. Inspect triangle degeneracy, nonadjacent self-intersections and signed volume. When comparing the two shells, distinguish the five mating faces at Y = 12, 19 and 22 mm from volumetric penetration. The other two screws clamp the PCB. Require physical clearance outside those designated interfaces.
-3. Fit a board outline gauge and measure the left and right shoulder clearances, H1/H6 annular clearance, driver reach, thread engagement and seated head depth. Repeat with the actual component envelopes, solder joints, cable exit and strain relief. Check the full insertion sweep of the Controller Pak and the full travel of the stick, triggers and membranes. An axis passing through a cutout tests only that one line.
+3. Fit a board outline gauge and measure the left and right shoulder clearances, H1/H6 annular clearance, [H2/H7 registration](../../../../../tools/n64_cad_compile/qualification/joints/README.md), driver reach, thread engagement and seated head depth. Repeat with the actual component envelopes, solder joints, cable exit and strain relief. Check the full insertion sweep of the Controller Pak and the full travel of the stick, triggers and membranes. An axis passing through a cutout tests only that one line.
 4. Print an assembly trial. Record pilot diameter after processing, insertion torque, strip torque, boss cracking and seam alignment over repeated closure cycles. Verify the resin, draft, tool pull direction, undercuts, shrink compensation, gate location, sink and rib thickness with the supplier before mold release.
 
 ## Earlier prototype measurements
 
 The following measurements predate the continuous control deck. Repeat them on the exact exported revision before relying on them. See the [current deck checks](../../../../../tools/n64_cad_compile/review/README.md) for reproducible comparisons.
+
+The following measurements refer to the earlier STL pair before the independent locating posts. Recheck the finished candidate.
 
 The [reviewed STL pair](../../board/controller_reference.md#repeat-the-static-fit-review) includes the reinforced stepped face and stick seat. Blender 4.3 BVH checks found one connected component per shell, positive signed volume, paired edges and no degenerate triangles, reversed STL normals or intersections between nonadjacent faces. Cross-shell triangle pairs shared only the mating planes at Y = 12, 19 and 22 mm.
 
