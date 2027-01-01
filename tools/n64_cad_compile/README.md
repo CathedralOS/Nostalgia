@@ -6,6 +6,7 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | --- | --- |
 | Choose a target and reserve scratch space | [main.omg](main.omg), [build.omg](build.omg) |
 | Change the case, fasteners and board seats | [console_compile.omg](console_compile.omg), [assembly datums](../../consoles/n64/hardware/enclosure/console/README.md), [fastener stack](console/fastener_stack.omg) |
+| Check the front shelves on either a solid or an exported STL | [Wall and slope measurements](console/apron/README.md#front-pedestals), [section survey](console/apron/survey.omg) |
 | Build a seated identification plate or a print transfer | [Front identification plate](console/apron/README.md) |
 | Change the power and reset mechanism | [caps, guides and lettering](console/controls/README.md), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
 | Change the RF shields and heat spreader | [shields.omg](console/shields.omg), [assembly](../../consoles/n64/hardware/enclosure/console/thermal.omg) |
