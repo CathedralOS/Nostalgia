@@ -123,11 +123,47 @@ other changes merged during the review.
   IS-Viewer run still lacked a completion marker. This retail image checks
   output parity only. Live Tier 2 loading and hardware test ROMs remain unverified.
 
-### Where to look next
+## Third review of instruction fetch and oracle comparison
 
-The x86 driver still owns instruction fetch, dispatch and retirement.
-Trace cache misses and fault ordering before moving fetch across the dispatch
-boundary. On MIPS keep the 913-line block loop under a cycle-by-cycle check
-when changing exit conditions. For the N64, [oracle comparison](../n64_soak/oracle_diff.omg)
-still spans 1,274 lines with 70 one-letter locals and parameters. Start with
-a known capture pair and compare the reported first mismatch.
+These counts cover each driver and the files extracted from it. They exclude
+tests, plans and existing callers. The x86 count includes the public CPU
+entry points used by the reset core.
+
+| Change | Driver before | Driver after | Largest new file | Driver and new files | One-letter locals and parameters |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Silicon #238](https://github.com/CathedralOS/Silicon/pull/238) from `9a16065` to `6b9b75d` | 4,679 | 3,330 | 386 | 4,862 | 0 → 0 |
+| [Nostalgia #801](https://github.com/CathedralOS/Nostalgia/pull/801) from `2ae85688` to `6d5f10fb` | 1,274 | 197 | 251 | 1,232 | 70 → 0 |
+
+### x86 fetch and dispatch
+
+Follow [fetch](https://github.com/CathedralOS/Silicon/blob/6b9b75d45c6c0f87a78c2518456909bed1f897de/processors/x86/instructions/fetch.omg)
+from page translation through decode, then
+[dispatch](https://github.com/CathedralOS/Silicon/blob/6b9b75d45c6c0f87a78c2518456909bed1f897de/processors/x86/instructions/dispatch.omg)
+through scalar fallback and retirement checks. Native and Psi agreed on
+435 CPU, 107 reset and 55 translation tests.
+
+Ten fetch, breakpoint, compatibility and fault cases ran 2,400 times per
+process. Eight alternating runs per build took 0.699–0.731 seconds before
+and 0.701–0.880 after. The first four pairs slowed down. The repeat
+overlapped the baseline. A separate eight-million-instruction ADD/JMP loop
+took 0.242–0.288 seconds before and 0.220–0.277 after. It checked EAX, RIP,
+retirements, fetch count and a single page walk. The temporary Omega
+benchmarks give mixed timing evidence.
+
+### N64 oracle
+
+The [comparison guide](../n64_soak/README.md#comparing-one-frame) explains
+packed pixel differences, RGB error and short files. All 55 core and five
+soak tests agreed on native and Psi. Recapturing frame 260 of Super Mario 64
+(USA) reproduced both binary files. A 300-frame profile 1 soak reproduced
+the strip and coverage line.
+
+An Omega fixture derived reference data from the saved metadata. Equal,
+altered, truncated and missing references all preserved the logs and exit
+codes. All three generated PPMs matched byte for byte. The altered fixture
+changed two RDRAM bytes and one hidden byte. The first differing pixel was
+at (7, 2). This checks comparison behavior only. Independent validation
+against an Angrylion render remains open.
+
+Both scans found zero missing links and errors. The boundary check passed
+on 196 manifests and 1,673 edges.
