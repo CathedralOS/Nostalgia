@@ -18,6 +18,8 @@ For [Game Pak hinge travel](cartridge_tests.omg) use `--group CartridgeTests::ru
 
 Run `--group GamePakContactTests::run` for the [CPU J1 connection](../../consoles/n64/hardware/enclosure/console/edge/README.md). The negative controls exchange a net, flip and shift a finger, move an SMT pad and allow the earlier loose guide. The [cartridge compiler](../n64_cad_compile/cartridge/terminals.omg) also inspects the formed solids, including the free contact.
 
+The `loaded` capture also checks the actual opaque terminal mesh. It selects the gold material on the edge connectors, groups triangles by shared edges in the resolved scene and requires eight connected components supported to within 0.002 mm of the CPU pad plane. The earlier exposed-land model in `d23dc134` left eight components unsupported by 6.465 mm. An injected break across the new eight tails left eight unsupported upper pieces. The compiler separately checks the footprint, contact shape and spring motion.
+
 ## Inspect the assemblies
 
 Build the native [inspector](inspect.omg) from the same checkout and assets as
