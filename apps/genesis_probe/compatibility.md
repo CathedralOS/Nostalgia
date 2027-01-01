@@ -6243,8 +6243,8 @@ identical pictures across the two files. Longer flight remains open.
 In Wimbledon, P2 joins with Start at 1130. P1 moves to opposite
 sidelines at 3300. Both runs show a game won by the server at 3900
 and continue into the next game. See [racing controls](#racing-controls)
-for Super Monaco GP on Mega Games. Other selections and sound accuracy
-still need verification.
+for Super Monaco GP and [the third selection](#mega-games-and-worms-selections)
+for Alien Storm. The other Sega Sports selections remain open.
 
 Adding the three responding paths brings the [rolling comparison](#selected-results-after-detune)
 to 1575 differing paths (1535 distinct payloads), 106 matches (102
@@ -6308,6 +6308,66 @@ The [rolling comparison](#selected-results-after-detune) now has 1580
 differing paths (1540 distinct payloads), 101 matches (97 payloads),
 six early stops and 16 inputs outside the candidate set. This includes
 menus and demos.
+
+## Mega Games and Worms selections
+
+Run [the gameplay recordings](README.md#generate-the-regression-tapes)
+in export NTSC. Sample `storm-pack` every 30 fields and the other
+pairs every 60. Each row gives the result per image. The first three
+apply to both [Mega Games files](#compilation-controls). The last
+two apply to both Worms (U) and the June 1995 USA beta.
+
+| Game | Pair | Fields | P1 change | First different picture | Different pictures | Last varying PCM, Left and Right |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Alien Storm | `storm-pack` | 3900 | 2571 | 2700 | 41 of 130 | 3900, 3900 |
+| Super Monaco GP | `grid` | 7800 | 5191 | 5220 | 44 of 130 | 7800, 7747 |
+| Super Monaco GP | `grid-pause` | 7800 | 5191 | None | 0 of 130 | 4533, 4533 |
+| Worms | `league` | 6000 | 3751 | None | 0 of 100 | 6000, 6000 |
+| Worms | `league-start` | 6000 | 3751 | 3780 | 38 of 100 | 4621, 4620 |
+
+For Alien Storm, press Right at 160 and 213 before playing the
+standalone inputs. Both runs enter the first fight. At 3900 Left is
+near the left edge and Right has moved toward the barrels. This
+covers the third selection alongside Super Thunder Blade and Super
+Monaco GP. Each Mega Games recording reproduces the same pictures
+across the two files.
+
+For Super Monaco GP, continue [`monaco-right`](#racing-controls)
+through 4200. Start at 4270 enters the main race. Hold B from 4570.
+By 7200 Left shows the drivers' standings while Right is still
+driving. Right reaches Game Over by 7800. Adding Start at 4530
+leaves the race clock at zero despite the changing pause display.
+
+For Worms, choose League with A at 1350. Select two teams with A
+at 1700, Down at 1830 and A at 1960. The prompt changes from exit
+to play. At 2150 A leaves both runs in team selection. Start at
+the same field begins the match. At 4800 the camera follows Wiz
+on Left and Pete on Right. Both versions have the same difference
+counts, but the picture series differ between versions.
+
+For a separate check of later turns, extend `league-start-right`
+from 6000 to 9000. Keep P2 idle. For P1 use Left throughout the
+direction column on one run and Right on the other. Entries give
+the first field and the number of fields to hold. Release all
+buttons between holds.
+
+| Up | Direction | A |
+| --- | --- | --- |
+| 6070 for 17 | 6131 for 14 | 6200 for 36 |
+| 7150 for 20 | 7100 for 12 | 7280 for 54 |
+| 8220 for 14 | 8160 for 24 | 8300 for 46 |
+
+In both versions the first sampled difference is at 6180 and
+48 of 150 pictures differ. A blast at 6360 leaves Wiz with 77
+health on Left and 63 on Right at 6600. The later turns include
+more sound activity. PCM last varies at 8387 and 8418 respectively.
+This check covers damage and turn changes. Full matches and sound
+accuracy remain open.
+
+Only the two Worms images add to the [rolling comparison](#selected-results-after-detune).
+There are now 1582 differing paths (1542 distinct payloads), 99
+matches (95 payloads), six early stops and 16 inputs outside the
+candidate set. The differences include menus and demos.
 
 ## Remaining groups
 
