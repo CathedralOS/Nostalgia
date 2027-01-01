@@ -29,6 +29,8 @@ build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_wo
 
 The revised workbench uses the same FCAD files as the export CLI. The wider controller posts bring the mechanical assets to 92,780 triangles. The [qualification compiler](../../../tools/n64_cad_compile/qualification/README.md) runs separately from the viewer. The full bench also includes internals, attached peripherals, controls and furniture.
 
+The NUS-005.r2 bundle contains 3,983,461 WASM bytes, an increase of 1,869 over f61e05a0. The native full scene has 188,152 vertices and 187,182 triangles, an increase of 38 triangles. The timing measurements below cover the two earlier builds only.
+
 | Cold Node 24.22.3 run | Previously bundled at 7a0afa0b | Prototype at f61e05a0 |
 | --- | ---: | ---: |
 | WASM bytes | 3,101,951 | 3,981,592 |
@@ -40,4 +42,4 @@ The revised workbench uses the same FCAD files as the export CLI. The wider cont
 
 Eleven alternating pairs of new Node processes instantiated the modules, allocated memory and timed boot plus GPU activation separately from module compilation. Each process ran 70 idle tick and paint calls. Mesh generation stayed constant. The ranges overlap. Under CPU contention boot can also exceed these observations. There is no demonstrated bound on startup, no GPU draw timing and no game benchmark in these results.
 
-The native view check emits review PNGs before reporting failed scene checks. The last review recorded 1,857 near and 4,387 distant overlap candidates. The printed examples are PCB and screw contacts. A full classification still needs visibility and contact checks for the board artwork, mating surfaces and soldered components. The eight curvature warnings belong to the controller board outline at deliberately sharp transitions. Preserve the source board profile when diagnosing them. The enclosure occlusion check found zero board hits on 1,144 sampled rays. Ray coverage cannot guarantee visual correctness at every angle.
+The native view check emits review PNGs before reporting failed scene checks. The last review recorded 1,844 near and 4,366 distant overlap candidates. The printed examples are PCB and screw contacts. A full classification still needs visibility and contact checks for the board artwork, mating surfaces and soldered components. The eight curvature warnings belong to the controller board outline at deliberately sharp transitions. Preserve the source board profile when diagnosing them. The enclosure occlusion check found zero board hits on 1,144 sampled rays. Ray coverage cannot guarantee visual correctness at every angle.
