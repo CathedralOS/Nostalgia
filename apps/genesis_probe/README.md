@@ -644,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 593 with `--gameplay`.
+output directory. It writes ten input files by default or 619 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -677,6 +677,19 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [strategy turns and campaign saves](compatibility.md#strategy-turns-and-campaign-saves)
+use `--pairs` for orders and movement. For saves run each tape
+independently with [a fresh board](#reload-a-cartridge-save-on-a-fresh-board).
+Use `--reload 5401` for Romance of the Three Kingdoms III and
+`--reload 7801` for Nobunaga's Ambition. Check the slot and the
+first order after loading against the empty run.
+
+~~~sh
+build/replays/omega-program --gameplay build/strategy
+build/genesis/omega-program --series 120 8280 game.zip build/saved.ppm 288000000 --reload 5401 --tape build/strategy/beiping-save-8280.pad
+build/genesis/omega-program --series 120 8280 game.zip build/empty.ppm 288000000 --reload 5401 --tape build/strategy/beiping-empty-8280.pad
+~~~
 
 For [track events and pitching](compatibility.md#track-events-and-pitching)
 use interval 60. Compare `sprint` with `coast` on the track, `c` with
