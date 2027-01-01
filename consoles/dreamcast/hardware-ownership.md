@@ -19,12 +19,14 @@ The board chooses the installed devices, memory sizes, connections and physical 
 
 The [sort engine](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/sort_dma.omg) prepares a link or packet edge. The [board](core/bus/sort_dma.omg) resolves one contiguous RAM window and commits that edge only on acceptance. The [SH-4](https://github.com/CathedralOS/Silicon/blob/main/processors/sh4/store_queue.omg) encodes little-endian queue bursts. [PowerVR2](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/vram.omg) writes alternating banks for queues, [direct DMA](core/bus/direct_dma.omg) and [sector transfers](core/gdrom/gd_read.omg).
 
+[G2](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/g2/g2.omg) owns channel state, address protection, suspend, timeout signaling and [wave DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/g2/wave_dma.omg). Save `g2.controller` including the pending edge. The [board](core/devices/g2.omg) selects RAM and wave memory mirrors, provides the 128-tick burst interval and keeps expansion policy, diagnostic counters and the optional zero read of SB_G2APRO.
+
 ## Other devices still on the board
 
 | Area | Hardware to isolate or reuse | Board responsibility |
 | --- | --- | --- |
 | [Channel 2](core/bus/direct_dma.omg) | Check length and count agreement at the Holly and SH-4 handshake | Select the RAM mirror, route the selected endpoint and acknowledge the SH-4 after success |
-| [G2](core/devices/g2.omg) and [AICA](core/devices/aica.omg) | Bus protection, wave DMA, channel and sample state, ARM reset, timer edges and interrupt lines around the Silicon ARM7DI and DSP | Schedule clocks, supply wave RAM and select launch assumptions |
+| [AICA](core/devices/aica.omg) | Channel and sample state, ARM reset, timer edges and interrupt lines around the Silicon ARM7DI and DSP | Schedule clocks, supply wave RAM and select launch assumptions |
 | [G1 and drive](core/gdrom/gdrom.omg) | Controller registers, packet phases, drive status, transfer handshakes and DMA completion | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
 | [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
 | [RTC](core/devices/rtc.omg) and [modem](core/devices/modem.omg) | Identify actual clock, register and pin behavior separately from unimplemented probes | Select initial time and installed peripherals |
