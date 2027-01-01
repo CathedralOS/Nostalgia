@@ -311,6 +311,55 @@ this change. Check tip *positions* separately in the reference views.
 This correction changes curvature and leaves controller reach nearly
 unchanged.
 
+### Lower palm sections
+
+A transverse rise and a plan silhouette can both pass when the underside
+rolls the wrong way. Keep the common rim and the upper controls unchanged.
+The [lower cage](../lower_cage.omg) moves the palm outward in depth near
+the front screws and eases its underside upward at the rounded ends.
+Rebuild both halves. The shared subdivision also affects the upper
+tangent before the cut.
+
+[PALM_ROLL](../feature_checks.omg) checks both sides at the following
+absolute X positions in millimetres. Use the lowest Y crossing at fixed
+X and Z. For each span take the final height minus the starting height.
+The targets average the two sides of the archived lower at `ee3d767e`
+in its stored frame. Each side of the finished part must stay within
+the same 0.75 mm rise budget as the transverse grip checks.
+
+| Absolute X | Z span | Archive | Before | Revised |
+| ---: | ---: | ---: | ---: | ---: |
+| 62 | 10–28 | 3.49 | 0.38 | 2.87 |
+| 66 | 10–28 | 2.95 | −0.89 | 2.63 |
+| 70 | 10–28 | 2.75 | −1.34 | 2.31 |
+| 62 | 28–40 | 7.21 | 6.10 | 7.46 |
+| 66 | 28–40 | 5.81 | 4.44 | 5.90 |
+| 70 | 28–40 | 5.91 | 4.28 | 5.65 |
+
+For an independent check use odd X from 59 to 71 and integer Z from
+0 to 15 and 26 to 41. Average the two lower Y values before taking
+differences. Keep only sites with both grips present on both models.
+On these 221 sites the RMS error in rise from Z = 28 falls from
+3.04 to 0.38 mm. Over the 207 adjacent pairs, RMS error in the angle
+of a 1 mm chord falls from 9.53° to 2.30°.
+
+Measure depth separately on each integer Z section. Use the average
+of the highest Y in the outermost 0.8 mm on both edges of a grip,
+minus its lowest Y. This cancels any constant offset between scans.
+Average the left and right values. The previous grip was 5.55 mm
+shallower at Z = 0 and 1.13 mm deeper at Z = 42. RMS depth error
+falls from 3.294 to 0.175 mm at Z = 0…30 and from 0.838 to 0.154 mm
+at Z = 31…42. The width still differs by 0.65 mm at Z = 15.
+
+Run [the installed support check](../../../n64_mechanics/view/pak_support.omg)
+with `n64_inspect pak`. A counterbore can interrupt the smooth contact
+area. Each grip must carry a support point at least 1.0 mm outside
+the fastener recess in plan. The trial contacts are 2.19 mm outside.
+The nearest counterbore lip is only about 0.009 mm above the nominal
+desk. Manufacturing variation and loaded contact area need a real
+support test. See the [rest pose](../../../../consoles/n64/hardware/enclosure/controller/README.md#bench-placement)
+and the [held-out cameras](../../../n64_mechanics/README.md).
+
 ## Center grip crown
 
 The plan outline and the axial slope both passed while the upper grip was
