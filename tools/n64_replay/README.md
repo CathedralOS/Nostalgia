@@ -1,0 +1,67 @@
+# N64 CPU replay
+
+Run a fixed number of calls to the [console core](../../consoles/n64/core/console.omg)
+from power-on. Each call ends at a frame boundary or 3,000,000 guest
+steps. A call need not finish a frame. The LZ77 sample, for example,
+reaches its final spin loop by the ninth checkpoint.
+
+## Run on Linux x86-64
+
+Keep Silicon and Nostalgia in sibling directories. From Nostalgia use
+a release Omega build (tested with `67a11e155d7`) and a large stack for
+the fixed board and memory arrays.
+
+```sh
+ulimit -s 131072
+omega build --offline --build-dir build/replay tools/n64_replay/build.omg
+build/replay/n64_replay 64 < "$ROM" > build/short.bin
+build/replay/n64_replay 256 < "$ROM" > build/audit.bin
+```
+
+Set `ROM` to an uncompressed, big-endian image of exactly 1,052,672
+bytes with the standard `80 37 12 40` header. This tool targets the
+following [public-domain programs](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b).
+Supply the images locally. No cartridge data ships with the tool.
+
+| Program | Image SHA-256 |
+| --- | --- |
+| [N64NICCC](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/N64NICCC) | `0f9be3f772137412806a79697946ec09f3b0ed61c9386165f6dbe19fa98b8cb3` |
+| [Cube](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/16BPP/Triangle/Cube/FillTriangle320x240) | `884a256638e0932ea560ca085df946d6502ee56e64e6e0eadfd3899b66326259` |
+| [LZ77](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/Compress/LZ77/LZ77Decode) | `6486e2f7973f28244bfe329edc2bcf2256a40918af5865af0da7b0f884f6f0f9` |
+
+Use eight calls for LZ77 startup and 64 for the animated demos.
+For a matched comparison build the same tool in both checkouts. Keep
+the ROM, compiler, CPU affinity and output filesystem fixed. Alternate
+launch order in groups of four (ABBA and BAAB). Compare the outputs
+with `cmp` and report medians across all launches. Timings include
+initialization and writing the result. The longer audit includes
+additional observations and has a different output size.
+
+| Argument | Calls | Per-call bytes | Total output bytes |
+| --- | ---: | ---: | ---: |
+| `8` | 8 | 32 | 8,389,376 |
+| `64` | 64 | 32 | 8,391,168 |
+| `256` | 256 | 656 | 9,736,704 |
+
+Exit status 2 means invalid arguments, 3 means input failure or wrong
+image size or magic, and 4 means execution or output failed. Discard
+partial output on any failure.
+
+## Record order
+
+All counters, flags, addresses and registers are little-endian u64.
+Each call records executed steps, PC, cumulative cycles and completed
+frames. The 256-call mode appends these fields to **each** record.
+
+* Retired instructions, Count half tick, pending branch, delay slot flag,
+  branch target and delay slot EPC
+* 32 COP0 registers and 32 GPRs in register order
+* Device clock, MI interrupt bits, VI origin, current line, last sync cycle
+  and field, then Tier 1 cache hits and lifts
+
+After the last call, all modes write the final 32 GPRs, 32 hottest
+Tier 1 PCs and raw 8 MiB RDRAM. The audit also writes 1 MiB of hidden
+memory and 128 KiB of SRAM. These observations can detect changes to
+execution, memory and profiling. They omit some internal device latches
+and the displayed image. A deliberate profiling change can affect the
+cache counters or hot list even if guest-visible state agrees.
