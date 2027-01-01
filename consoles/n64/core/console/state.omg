@@ -1,0 +1,778 @@
+// Nintendo 64 Console Core State, Boot, Peripheral Wiring, Snapshots, and DMA/Code-Page Sync.
+use domains.omg;
+use {silicon_core}/clock.omg;
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg;
+use {silicon_mips}/vr4300_registers.omg as registers;
+use {silicon_mips}/vr4300_cache.omg as vr4300_cache;
+use {silicon_mips}/vr4300.omg;
+use {silicon_mips}/vr4300_lifter.omg as vr4300_lifter;
+use tier2_host.omg as tier2_host;
+use rcp/rcp.omg as rcp_io;
+use pif/pif.omg;
+use {silicon_rsp}/rsp.omg;
+use {silicon_rdp}/rdp.omg;
+use boot.omg as boot;
+
+public data N64Console {
+    cpu: |registers|::MipsCoreState;
+    rsp: |rsp|::RspState;
+    rdp: |rdp|::RdpState;
+    io: |rcp_io|::RcpIoState;
+    pif: |pif|::PifState;
+    rcp_clock: |clock|::ClockDomain;
+    code_pages: |code_generation|::CodePageTracker<2048>;
+    vr4300_cache: |vr4300_lifter|::Vr4300BlockCache<4096>;
+    tier2_table: |tier2_host|::Vr4300Tier2Table;
+    l1_cache: |vr4300_cache|::Vr4300L1Cache;
+    events: |event_wheel|::EventWheel<32>;
+    console_index: u32;
+    master_cycle: u64;
+    powered_on: bool8;
+    reset_count: u64;
+    last_fault: |fault|::GuestHardwareFault;
+    has_fatal_fault: bool8;
+    tier1_disabled: bool8;
+}
+
+public data SaveHardwareKind [copy] {
+    case Eeprom4K;
+    case Eeprom16K;
+    case Sram32K;
+    case FlashRam128K;
+}
+
+// Auto-detect authentic cartridge save hardware from the 3-byte N64 game ID (`ROM[0x3B..0x3D]`).
+public machine detect_save_hardware_from_rom(
+    rom: @[u8]
+) -> SaveHardwareKind
+    reaches none
+{
+    let save_tag: u8 = |boot|::detect_save_hardware_tag(rom);
+    transition save_tag {
+        |boot|::SAVE_HW_TAG_FLASH_128K -> SaveHardwareKind::FlashRam128K,
+        |boot|::SAVE_HW_TAG_EEPROM_16K -> SaveHardwareKind::Eeprom16K,
+        |boot|::SAVE_HW_TAG_SRAM_32K -> SaveHardwareKind::Sram32K,
+        _ -> SaveHardwareKind::Eeprom4K
+    }
+}
+
+public data N64FrameRunResult [copy] {
+    frame_completed: bool8;
+    steps_executed: u64;
+    completed_frames: u64;
+    disposition: |fault|::StepDisposition;
+}
+
+public machine init_n64(
+    c: @mutable N64Console,
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+)
+    reaches none
+{
+    c.cpu = |vr4300|::create_vr4300(console_index, fault_policy);
+    c.rsp = |rsp|::create_rsp_state();
+    c.rdp = |rdp|::create_rdp_state();
+    c.io = |rcp_io|::create_rcp_io();
+    c.pif = |pif|::create_pif_state(|pif|::CicChip::Cic6102, false);
+    // RCP runs at 62.5 MHz vs VR4300 93.75 MHz = exact 2:3 ratio.
+    c.rcp_clock = |clock|::create_clock_domain(2u64, 3u64);
+    c.code_pages = |code_generation|::create_code_page_tracker::<2048u64>();
+    |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable c.vr4300_cache);
+    c.tier2_table = |tier2_host|::create_vr4300_tier2_table();
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable c.l1_cache, true);
+    c.events = |event_wheel|::create_event_wheel::<32u64>();
+    c.console_index = console_index;
+    c.master_cycle = 0u64;
+    c.powered_on = true;
+    c.reset_count = 0u64;
+    c.last_fault = |fault|::no_fault();
+    c.has_fatal_fault = false;
+    c.tier1_disabled = false;
+    // Authentic N64 VR4300 effective CPI = 2 (CountPerOp = 2, 781,250 ops/frame @ 60 Hz).
+    |vr4300|::set_cycles_per_op(@mutable c.cpu, 2u32);
+}
+
+public machine create_n64(
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+) -> N64Console
+    reaches none
+{
+    mutable c: N64Console = N64Console {
+        cpu: |vr4300|::create_vr4300(console_index, fault_policy),
+        rsp: |rsp|::create_rsp_state(),
+        rdp: |rdp|::create_rdp_state(),
+        io: |rcp_io|::create_rcp_io(),
+        pif: |pif|::create_pif_state(|pif|::CicChip::Cic6102, false),
+        rcp_clock: |clock|::create_clock_domain(2u64, 3u64),
+        code_pages: |code_generation|::create_code_page_tracker::<2048u64>(),
+        vr4300_cache: |vr4300_lifter|::create_vr4300_block_cache::<4096u64>(),
+        tier2_table: |tier2_host|::create_vr4300_tier2_table(),
+        l1_cache: |vr4300_cache|::Vr4300L1Cache { enabled: true, .. },
+        events: |event_wheel|::create_event_wheel::<32u64>(),
+        console_index: console_index,
+        master_cycle: 0u64,
+        powered_on: true,
+        reset_count: 0u64,
+        last_fault: |fault|::no_fault(),
+        has_fatal_fault: false,
+        tier1_disabled: false
+    };
+    |vr4300|::set_cycles_per_op(@mutable c.cpu, 2u32);
+    c
+}
+
+// Re-exported CIC-6105 boot geometry constants & boot helpers (implemented in `boot.omg`).
+public const CIC6105_RSP_DMA_BASE: u64 = |boot|::CIC6105_RSP_DMA_BASE;
+public const CIC6105_RSP_DMA_STRIDE: u64 = |boot|::CIC6105_RSP_DMA_STRIDE;
+public const CIC6105_RSP_DMA_SRC_OFF: u64 = |boot|::CIC6105_RSP_DMA_SRC_OFF;
+public const CIC6105_RSP_DMA_ROWS: u64 = |boot|::CIC6105_RSP_DMA_ROWS;
+
+public machine apply_cic6105_rsp_boot_dma(
+    rdram: @mutable [u8],
+    rom: @[u8],
+    base_addr: u64
+)
+    reaches none
+{
+    |boot|::apply_cic6105_rsp_boot_dma(rdram, rom, base_addr);
+}
+
+public machine boot_n64_from_rom(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rom: @[u8]
+) -> |pif|::CicChip
+    reaches none
+{
+    console.rcp_clock = |clock|::create_clock_domain(2u64, 3u64);
+    |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable console.code_pages);
+    |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable console.vr4300_cache);
+    console.tier2_table = |tier2_host|::create_vr4300_tier2_table();
+    console.events = |event_wheel|::create_event_wheel::<32u64>();
+    console.master_cycle = 0u64;
+    console.powered_on = true;
+    console.last_fault = |fault|::no_fault();
+    console.has_fatal_fault = false;
+    |boot|::boot_n64_subsystems(
+        @mutable console.cpu,
+        @mutable console.rsp,
+        @mutable console.rdp,
+        @mutable console.io,
+        @mutable console.pif,
+        @mutable console.l1_cache,
+        rdram,
+        rom
+    )
+}
+
+// Physical controller input injection (decoupled from any GUI/host input system).
+public machine set_controller_input(
+    console: @mutable N64Console,
+    port_index: u64,
+    input: |pif|::N64ControllerState
+) -> bool8
+    reaches none
+{
+    transition port_index < 4u64 {
+        false -> false,
+        true -> apply_ctrl(console, port_index, input)
+    }
+
+    machine apply_ctrl(
+        console: @mutable N64Console,
+        port_index: u64,
+        input: |pif|::N64ControllerState
+    ) -> bool8
+        requires port_index in |domains|::ControllerPort
+        reaches none
+    {
+        console.pif.controllers[port_index] = input;
+        true
+    }
+}
+
+// Dynamic hardware device manipulations (hot-unplugging controllers, paks, EEPROM, cartridge, power/reset).
+public machine set_controller_connected(
+    console: @mutable N64Console,
+    port_index: u64,
+    connected: bool8
+) -> bool8
+    reaches none
+{
+    |pif|::pif_set_controller_connected(@mutable console.pif, port_index, connected)
+}
+
+public machine set_controller_pak(
+    console: @mutable N64Console,
+    port_index: u64,
+    kind: |pif|::ControllerPakKind
+) -> bool8
+    reaches none
+{
+    |pif|::pif_set_controller_pak(@mutable console.pif, port_index, kind)
+}
+
+public machine set_transfer_pak_cart_present(
+    console: @mutable N64Console,
+    port_index: u64,
+    present: bool8
+) -> bool8
+    reaches none
+{
+    |pif|::pif_set_transfer_pak_cart_present(@mutable console.pif, port_index, present)
+}
+
+public machine set_controller_contact_bounce(
+    console: @mutable N64Console,
+    port_index: u64,
+    enabled: bool8
+) -> bool8
+    reaches none
+{
+    |pif|::pif_set_contact_bounce(@mutable console.pif, port_index, enabled)
+}
+
+public machine set_eeprom_kind(
+    console: @mutable N64Console,
+    kind: |pif|::EepromKind
+)
+    reaches none
+{
+    |pif|::pif_set_eeprom_kind(@mutable console.pif, kind);
+}
+
+public machine set_vru_port(
+    console: @mutable N64Console,
+    port: u8
+)
+    reaches none
+{
+    |pif|::pif_set_vru_port(@mutable console.pif, port);
+}
+
+public machine inject_vru_word(
+    console: @mutable N64Console,
+    word_index: u16
+)
+    reaches none
+{
+    |pif|::pif_inject_vru_word(@mutable console.pif, word_index);
+}
+
+public machine set_cartridge_connected(
+    console: @mutable N64Console,
+    connected: bool8
+)
+    reaches none
+{
+    console.io.cart_disconnected = !connected;
+}
+
+public machine set_console_power(
+    console: @mutable N64Console,
+    powered_on: bool8
+)
+    reaches none
+{
+    console.powered_on = powered_on;
+}
+
+// Soft Reset (front-panel Reset button / NMI): preserves RDRAM, EEPROM, MemPak,
+// and controller attachments, sets reset type $s5 = 1, and re-enters IPL3.
+public machine trigger_soft_reset(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rom: @[u8]
+) -> |pif|::CicChip
+    reaches none
+{
+    let saved_ctrls: [|pif|::N64ControllerState; 4] = console.pif.controllers;
+    let saved_paks: [|pif|::ControllerPakKind; 4] = console.pif.pak_kind;
+    let saved_bounce: [bool8; 4] = console.pif.contact_bounce;
+    let saved_mempak: [u8; 32768] = console.pif.mempak;
+    let saved_eeprom: [u8; 2048] = console.pif.eeprom;
+    let saved_ekind: |pif|::EepromKind = console.pif.eeprom_kind;
+    let saved_cart_disc: bool8 = console.io.cart_disconnected;
+    let prev_resets: u64 = console.reset_count;
+
+    let cic: |pif|::CicChip = boot_n64_from_rom(console, rdram, rom);
+    // Warm reset indicator ($s5 = 1) per N64 PIF boot contract.
+    |registers|::write_gpr(@mutable console.cpu, 21u32, 1u64);
+    console.pif.controllers = saved_ctrls;
+    console.pif.pak_kind = saved_paks;
+    console.pif.contact_bounce = saved_bounce;
+    console.pif.mempak = saved_mempak;
+    console.pif.eeprom = saved_eeprom;
+    |pif|::pif_set_eeprom_kind(@mutable console.pif, saved_ekind);
+    console.io.cart_disconnected = saved_cart_disc;
+    console.reset_count = prev_resets +% 1u64;
+    cic
+}
+
+// Hard Reset (power cycle): zeroes RDRAM and cold-boots from cartridge while preserving
+// physical peripheral attachments (controllers, paks, EEPROM, MemPak).
+public machine trigger_hard_reset(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rom: @[u8]
+) -> |pif|::CicChip
+    reaches none
+{
+    let saved_ctrls: [|pif|::N64ControllerState; 4] = console.pif.controllers;
+    let saved_paks: [|pif|::ControllerPakKind; 4] = console.pif.pak_kind;
+    let saved_bounce: [bool8; 4] = console.pif.contact_bounce;
+    let saved_mempak: [u8; 32768] = console.pif.mempak;
+    let saved_eeprom: [u8; 2048] = console.pif.eeprom;
+    let saved_ekind: |pif|::EepromKind = console.pif.eeprom_kind;
+    let saved_cart_disc: bool8 = console.io.cart_disconnected;
+    let prev_resets: u64 = console.reset_count;
+
+    |boot|::zero_rdram_slice(rdram);
+    let cic: |pif|::CicChip = boot_n64_from_rom(console, rdram, rom);
+    console.pif.controllers = saved_ctrls;
+    console.pif.pak_kind = saved_paks;
+    console.pif.contact_bounce = saved_bounce;
+    console.pif.mempak = saved_mempak;
+    console.pif.eeprom = saved_eeprom;
+    |pif|::pif_set_eeprom_kind(@mutable console.pif, saved_ekind);
+    console.io.cart_disconnected = saved_cart_disc;
+    console.reset_count = prev_resets +% 1u64;
+    cic
+}
+
+public machine drain_n64_audio(
+    console: @mutable N64Console,
+    out_samples: @mutable [i16]
+) -> u64
+    reaches none
+{
+    |rcp_io|::drain_ai_pcm(@mutable console.io, out_samples)
+}
+
+// Execute one VR4300 instruction step, synchronize MI -> IP2, VI, AI, and run LLE RSP
+
+public machine run_rsp_preserve_ticks(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    ticks: u64
+)
+    reaches none
+{
+    let halted: bool8 = |rsp|::rsp_is_halted(@console.rsp);
+    match halted || (ticks == 0u64) {
+        true -> { console.rsp.pending_gpu_ticks = 0u64; },
+        false -> match console.rdp.pending_gpu_flush {
+            true -> { console.rsp.pending_gpu_ticks = console.rsp.pending_gpu_ticks +% ticks; },
+            false -> {
+                mutable rsp_bus: |rsp|::RspBusInterface = |rcp_io|::rsp_bus_from_io(@console.io);
+                let ran: u64 = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable rsp_bus, rdram, rdram_hidden, ticks);
+                |rcp_io|::apply_rsp_bus_to_io(@mutable console.io, @rsp_bus);
+                let still_running: bool8 = !|rsp|::rsp_is_halted(@console.rsp);
+                match console.rdp.pending_gpu_flush && still_running && (ran < ticks) {
+                    true -> { console.rsp.pending_gpu_ticks = ticks - ran; },
+                    false -> { console.rsp.pending_gpu_ticks = 0u64; }
+                };
+            }
+        }
+    };
+}
+
+public machine resume_pending_rsp_ticks(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let rem: u64 = console.rsp.pending_gpu_ticks;
+    transition rem > 0u64 {
+        false -> false,
+        true -> do_resume(console, rdram, rdram_hidden, rem)
+    }
+
+    machine do_resume(
+        console: @mutable N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rem: u64
+    ) -> bool8
+        reaches none
+    {
+        console.rsp.pending_gpu_ticks = 0u64;
+        run_rsp_preserve_ticks(console, rdram, rdram_hidden, rem);
+        invalidate_sp_dma_pages_if_dirty(console);
+        let mi_post: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+        |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_post);
+        console.rdp.pending_gpu_flush
+    }
+}
+
+public machine scanout_n64_frame(
+    console: @N64Console,
+    rdram: @[u8],
+    rdram_hidden: @[u8],
+    out_rgba: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    reaches none
+{
+    |rcp_io|::scanout_vi_rgba8(@console.io, rdram, rdram_hidden, out_rgba, width, height)
+}
+
+public machine console_cpu_pc(console: @N64Console) -> u64 reaches none {
+    console.cpu.pc
+}
+
+public machine console_cpu_hi(console: @N64Console) -> u64 reaches none {
+    console.cpu.hi
+}
+
+public machine console_cpu_lo(console: @N64Console) -> u64 reaches none {
+    console.cpu.lo
+}
+
+public machine console_cpu_total_cycles(console: @N64Console) -> u64 reaches none {
+    console.cpu.total_cycles
+}
+
+public machine console_cpu_instructions(console: @N64Console) -> u64 reaches none {
+    console.cpu.instructions_executed
+}
+
+public machine console_tier1_hits(console: @N64Console) -> u64 reaches none {
+    console.vr4300_cache.hits
+}
+
+public machine console_tier1_lifts(console: @N64Console) -> u64 reaches none {
+    console.vr4300_cache.lifts
+}
+
+public machine console_tier1_smc_exits(console: @N64Console) -> u64 reaches none {
+    console.vr4300_cache.smc_exits
+}
+
+public machine console_cpu_gpr(console: @N64Console, idx: u64) -> u64
+    requires idx < 32u64
+    reaches none
+{
+    console.cpu.gpr[idx]
+}
+
+public machine console_cpu_cop0_status(console: @N64Console) -> u32 reaches none {
+    (console.cpu.cop0[|registers|::COP0_STATUS as u64] & 0xFFFF_FFFFu64) as u32
+}
+
+public machine console_cpu_cop0_cause(console: @N64Console) -> u32 reaches none {
+    (console.cpu.cop0[|registers|::COP0_CAUSE as u64] & 0xFFFF_FFFFu64) as u32
+}
+
+public machine console_cpu_cop0_count(console: @N64Console) -> u32 reaches none {
+    (console.cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64) as u32
+}
+
+public machine console_cpu_cop0_compare(console: @N64Console) -> u32 reaches none {
+    (console.cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64) as u32
+}
+
+public machine console_cpu_cop0_epc(console: @N64Console) -> u64 reaches none {
+    console.cpu.cop0[|registers|::COP0_EPC as u64]
+}
+
+public machine console_cpu_cop0_badvaddr(console: @N64Console) -> u64 reaches none {
+    console.cpu.cop0[|registers|::COP0_BADVADDR as u64]
+}
+
+public data N64ConsoleSnapshot [copy] {
+    cpu: |registers|::MipsCoreState;
+    rsp: |rsp|::RspState;
+    rdp: |rdp|::RdpState;
+    io: |rcp_io|::RcpIoState;
+    pif: |pif|::PifState;
+    rcp_clock: |clock|::ClockDomain;
+    console_index: u32;
+    master_cycle: u64;
+    powered_on: bool8;
+    reset_count: u64;
+    last_fault: |fault|::GuestHardwareFault;
+    has_fatal_fault: bool8;
+}
+
+
+public machine snapshot_n64_console(
+    console: @N64Console
+) -> N64ConsoleSnapshot
+    reaches none
+{
+    N64ConsoleSnapshot {
+        cpu: console.cpu,
+        rsp: console.rsp,
+        rdp: console.rdp,
+        io: console.io,
+        pif: console.pif,
+        rcp_clock: console.rcp_clock,
+        console_index: console.console_index,
+        master_cycle: console.master_cycle,
+        powered_on: console.powered_on,
+        reset_count: console.reset_count,
+        last_fault: console.last_fault,
+        has_fatal_fault: console.has_fatal_fault
+    }
+}
+
+public machine restore_n64_console(
+    console: @mutable N64Console,
+    snap: @N64ConsoleSnapshot
+)
+    reaches none
+{
+    console.cpu = snap.cpu;
+    console.rsp = snap.rsp;
+    console.rdp = snap.rdp;
+    console.io = snap.io;
+    console.pif = snap.pif;
+    console.rcp_clock = snap.rcp_clock;
+    console.console_index = snap.console_index;
+    console.master_cycle = snap.master_cycle;
+    console.powered_on = snap.powered_on;
+    console.reset_count = snap.reset_count;
+    console.last_fault = snap.last_fault;
+    console.has_fatal_fault = snap.has_fatal_fault;
+    |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable console.code_pages);
+    |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable console.vr4300_cache);
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable console.l1_cache, true);
+    |rcp_io|::mark_rdram_all_dirty(@mutable console.io);
+    console.tier2_table.active = false;
+}
+
+// Overlay every valid+dirty NEC VR4300 L1 D-cache line onto a snapshot RDRAM buffer
+// without disturbing live cache residency (hardware-faithful savestate & quick-save capture).
+public machine overlay_n64_l1_dcache_onto_rdram(
+    console: @N64Console,
+    dst_rdram: @mutable [u8]
+)
+    reaches none
+{
+    walk_lines(@console.l1_cache, dst_rdram, 0u64);
+
+    machine walk_lines(l1: @|vr4300_cache|::Vr4300L1Cache, dst: @mutable [u8], idx: u64)
+        requires idx <= 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        transition idx < 512u64 {
+            false -> {},
+            true -> check_line(l1, dst, idx)
+        }
+    }
+
+    machine check_line(l1: @|vr4300_cache|::Vr4300L1Cache, dst: @mutable [u8], idx: u64)
+        requires idx < 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        let tag: u32 = l1.d_tag[idx];
+        let is_dirty: bool8 = (tag & (|vr4300_cache|::DCACHE_VALID_BIT | |vr4300_cache|::DCACHE_DIRTY_BIT))
+            == (|vr4300_cache|::DCACHE_VALID_BIT | |vr4300_cache|::DCACHE_DIRTY_BIT);
+        match is_dirty {
+            true -> {
+                let pa: u64 = ((((tag & |vr4300_cache|::DCACHE_TAG_MASK) <<% 12u32) | (((idx as u32) & 0xFFu32) <<% 4u32)) as u64);
+                match (dst.length >= 16u64) && (pa <= (dst.length - 16u64)) {
+                    true -> write_line16(l1, dst, idx, pa),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        walk_lines(l1, dst, idx + 1u64);
+    }
+
+    machine write_line16(l1: @|vr4300_cache|::Vr4300L1Cache, dst: @mutable [u8], idx: u64, pa: u64)
+        requires idx < 512u64 && dst.length >= 16u64 && pa <= (dst.length - 16u64)
+        reaches none
+    {
+        let wb: u64 = idx * 4u64;
+        let w0: u32 = l1.d_words[wb];
+        let w1: u32 = l1.d_words[wb + 1u64];
+        let w2: u32 = l1.d_words[wb + 2u64];
+        let w3: u32 = l1.d_words[wb + 3u64];
+        dst[pa] = ((w0 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 1u64] = ((w0 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 2u64] = ((w0 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 3u64] = (w0 & 0xFFu32) as u8;
+        dst[pa + 4u64] = ((w1 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 5u64] = ((w1 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 6u64] = ((w1 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 7u64] = (w1 & 0xFFu32) as u8;
+        dst[pa + 8u64] = ((w2 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 9u64] = ((w2 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 10u64] = ((w2 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 11u64] = (w2 & 0xFFu32) as u8;
+        dst[pa + 12u64] = ((w3 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 13u64] = ((w3 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 14u64] = ((w3 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 15u64] = (w3 & 0xFFu32) as u8;
+    }
+}
+
+public machine console_invalidate_code_pages(console: @mutable N64Console) reaches none {
+    |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable console.code_pages);
+    |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable console.vr4300_cache);
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable console.l1_cache, true);
+    |rcp_io|::mark_rdram_all_dirty(@mutable console.io);
+    console.tier2_table.active = false;
+}
+
+public machine set_n64_tier1_disabled(console: @mutable N64Console, disabled: bool8) reaches none {
+    console.tier1_disabled = disabled;
+}
+
+
+public machine invalidate_code_page_range(
+    tracker: @mutable |code_generation|::CodePageTracker<2048>,
+    first_page: u64,
+    last_page: u64
+)
+    reaches none
+{
+    let lo: u64 = match first_page < 2048u64 { true -> first_page, false -> 2047u64 };
+    let hi: u64 = match last_page < 2048u64 { true -> last_page, false -> 2047u64 };
+    transition lo <= hi {
+        false -> {},
+        true -> sweep(tracker, lo, hi)
+    }
+
+    machine sweep(tracker: @mutable |code_generation|::CodePageTracker<2048>, cur: u64, hi: u64)
+        requires cur <= hi && hi < 2048u64
+        terminates by hi - cur
+        reaches none
+    {
+        match tracker.pages[cur].has_compiled_code {
+            true -> { _ = |code_generation|::record_code_write::<2048u64>(tracker, cur); },
+            false -> {}
+        };
+        transition cur < hi {
+            false -> {},
+            true -> sweep(tracker, cur + 1u64, hi)
+        }
+    }
+}
+
+public machine invalidate_si_dma_pages_if_ready(console: @mutable N64Console) reaches none {
+    let rd_ready: bool8 = (console.io.si_dma_pending == 1u8) && (console.master_cycle >= console.io.si_dma_complete_cycle);
+    transition rd_ready {
+        false -> {},
+        true -> do_inv_si(console)
+    }
+
+    machine do_inv_si(console: @mutable N64Console) reaches none {
+        let base: u64 = (console.io.si_dma_dram_addr & 0x007F_FFF8u32) as u64;
+        invalidate_code_page_range(@mutable console.code_pages, base >> 12u64, (base +% 63u64) >> 12u64);
+        let b32: u32 = console.io.si_dma_dram_addr & 0x007F_FFF8u32;
+        |rdp|::invalidate_fb_hist_overlap(@mutable console.rdp, b32, b32 +| 64u32);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine invalidate_sp_dma_pages_if_dirty(console: @mutable N64Console) reaches none {
+    transition console.rsp.rdram_dma_dirty {
+        false -> {},
+        true -> do_inv_sp(console)
+    }
+
+    machine do_inv_sp(console: @mutable N64Console) reaches none {
+        console.rsp.rdram_dma_dirty = false;
+        let s0: u32 = console.rsp.rdram_dma_start;
+        let e0: u32 = console.rsp.rdram_dma_end;
+        let p0: u64 = (s0 as u64) >> 12u64;
+        let p1: u64 = (e0 as u64) >> 12u64;
+        let lo: u64 = match p0 <= p1 { true -> p0, false -> p1 };
+        let hi: u64 = match p0 <= p1 { true -> p1, false -> p0 };
+        invalidate_code_page_range(@mutable console.code_pages, lo, hi);
+        let lo_b: u32 = match s0 <= e0 { true -> s0, false -> e0 };
+        let hi_b: u32 = match s0 <= e0 { true -> e0, false -> s0 };
+        |rdp|::invalidate_fb_hist_overlap(@mutable console.rdp, lo_b, hi_b +| 8u32);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine console_set_cycles_per_op(console: @mutable N64Console, cycles_per_op: u32) reaches none {
+    |vr4300|::set_cycles_per_op(@mutable console.cpu, cycles_per_op);
+}
+
+
+public data N64QuickSave [copy] {
+    cpu: |registers|::MipsCoreState;
+    rsp: |rsp|::RspState;
+    rdp: |rdp|::RdpState;
+    io: |rcp_io|::RcpIoState;
+    pif: |pif|::PifState;
+    rcp_clock: |clock|::ClockDomain;
+    master_cycle: u64;
+    powered_on: bool8;
+    reset_count: u64;
+    last_fault: |fault|::GuestHardwareFault;
+    has_fatal_fault: bool8;
+}
+
+public machine capture_n64_quick_save(
+    c: @N64Console
+) -> N64QuickSave
+    reaches none
+{
+    N64QuickSave {
+        cpu: c.cpu,
+        rsp: c.rsp,
+        rdp: c.rdp,
+        io: c.io,
+        pif: c.pif,
+        rcp_clock: c.rcp_clock,
+        master_cycle: c.master_cycle,
+        powered_on: c.powered_on,
+        reset_count: c.reset_count,
+        last_fault: c.last_fault,
+        has_fatal_fault: c.has_fatal_fault
+    }
+}
+
+public machine restore_n64_quick_save(
+    snap: @N64QuickSave,
+    c: @mutable N64Console
+)
+    reaches none
+{
+    c.cpu = snap.cpu;
+    c.rsp = snap.rsp;
+    c.rdp = snap.rdp;
+    c.io = snap.io;
+    c.pif = snap.pif;
+    c.rcp_clock = snap.rcp_clock;
+    c.events = |event_wheel|::create_event_wheel::<32u64>();
+    c.master_cycle = snap.master_cycle;
+    c.powered_on = snap.powered_on;
+    c.reset_count = snap.reset_count;
+    c.last_fault = snap.last_fault;
+    c.has_fatal_fault = snap.has_fatal_fault;
+    |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable c.vr4300_cache);
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable c.l1_cache, true);
+    |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable c.code_pages);
+    |rcp_io|::mark_rdram_all_dirty(@mutable c.io);
+    c.tier2_table.active = false;
+}
