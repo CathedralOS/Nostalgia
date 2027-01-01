@@ -4,7 +4,7 @@ The [workbench](workbench.omg) connects the [N64 hardware model](../../../consol
 
 ## Mechanical review
 
-Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [compiled FCAD v2 assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
+Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [compiled FCAD assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
 
 ```sh
 omega build --offline --build-dir build/nus001/export apps/workbench/nus001/export_build.omg
@@ -12,6 +12,10 @@ build/nus001/export/nus001_export build/nus001/prototypes
 ```
 
 The [export CLI](export_cli.omg) writes individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, the controller D-pad, L/R shoulders, stick, pivot, upper and lower bearing parts, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
+
+The underside carries a 70 × 23 mm prototype tag and a 41 × 14.4 mm model tag. [Identification stock](../../../consoles/n64/hardware/manufacturing/identification.omg) supplies both the printable `nus001_prototype.svg` and `nus001_model.svg` and the assembled faces. Print at actual size. The model identifier is basic Code 39 with X = 0.24 mm, 3∶1 bars and 3.34 mm clear margins. It is shared by every unit. No serial or electrical rating is assigned.
+
+The proposed laminate with adhesive totals 0.20 mm. It sits on the Y = 1.60 mm floor. The coded piece is centred on (X, Z) = (−39.5, 64.5) mm. The rear piece is centred on (5, −65.5) mm. Positive Z points to the top of the artwork. Verify adhesion, placement tolerances, overprint contrast and scanner readback on the chosen material.
 
 **Simulation Gerbers** contain reduced circuits for workbench checks. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
 
