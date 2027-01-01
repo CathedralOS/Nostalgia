@@ -36,16 +36,16 @@ Run `n64_cad_compile console` and inspect both `ramp` records. The 15 and 19 mm 
 
 A second check measures **where the side steepens**. At a fixed 19 mm behind each guide centre, measure height above the bottom of the pocket after subtracting the surrounding camber. On each side the first 4 mm must rise by more than 0.25 mm. From 7 to 9 mm the rise must exceed 0.62 mm and beat the rise from 5 to 7 mm by more than 0.04 mm. These bounds distinguish the intended form. They are design checks pending measurement.
 
-The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.403–0.415 mm near the centre, 0.624–0.629 mm from 5 to 7 mm and 0.763–0.825 mm from 7 to 9 mm.
+The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.401–0.410 mm near the centre, 0.626–0.642 mm from 5 to 7 mm and 0.778–0.829 mm from 7 to 9 mm.
 
 The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 3.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The assembled blank retains at least 1.86 mm of stock in the separation check.
 
-Refinement uses midpoint errors on the blank. The independent checks use finished Y sections at 41 lateral positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.15 mm departure from the continuous field at each of the 656 samples per control. The following values are measured on the generated shape.
+Refinement uses midpoint errors on the blank. After checking the paired offset, run two additional 0.012 mm midpoint passes on the exposed approach. This preserves the inside profile. Then check separation before cutting the cavities and opening the guides. The independent checks use finished Y sections at 41 lateral positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.075 mm departure from the continuous field at each of the 656 samples per control. The following values are measured on the generated shape.
 
 | Control | Max departure, mm | Min Y span, mm | Max cross slope | Max turn per 0.50 mm |
 | --- | --- | --- | --- | --- |
-| POWER | 0.102 | 2.207 | 24.99° | 19.40° |
-| RESET | 0.084 | 2.188 | 23.95° | 20.87° |
+| POWER | 0.041 | 2.197 | 25.26° | 17.36° |
+| RESET | 0.047 | 2.198 | 25.09° | 18.73° |
 
 Slope and change of slope describe the recess after subtracting the camber of the deck. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
 
