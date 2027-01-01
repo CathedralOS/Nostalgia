@@ -24,16 +24,18 @@ build/n64-compiler/n64_cad_compile verify
 | Reproduce a candidate | [run.omg](run.omg) | Exported files, hashes, exit conditions and outstanding requirements |
 | Check tool survival | [features.omg](features.omg) | Expected roles on finished faces after every operation |
 | Check the substrate | [board.omg](board.omg) | Reviewed KiCad and STEP bytes, stock and all ten NPTH positions |
-| Inspect seats and travel | [assembly.omg](assembly.omg) | All seven screws, pilot, radial paths, H1/H6, rocker to contact plane |
-| Inspect the screw wall | [web.omg](web.omg) | Three bearing sections and the exposed mouth on axes 6 and 7 |
+| Reconcile fit and strength | [Joint map](joints/README.md), [locator.omg](joints/locator.omg) | Feasible diameter range under process variation |
+| Bound moving surface clearance | [rocking.omg](joints/rocking.omg) | D-pad sweep with free and coupled plunge |
+| Inspect seats and travel | [assembly.omg](joints/assembly.omg) | All seven screws, pilot, radial paths, H1/H6, rocker to contact plane |
+| Inspect the screw wall | [web.omg](joints/web.omg) | Three bearing sections and the exposed mouth on axes 6 and 7 |
 | Compare processes | [process.omg](process.omg) | PA12 printing, ABS tooling, locator pitch and load assumptions |
 | Compare the exterior | [metrology.omg](metrology.omg) | Archived stations, signed sections, projected tips, turning angle and distances both ways |
-| Inspect locator spacing | [fixture.omg](fixture.omg) | Analytic bored STEP gauge based on the reference drill coordinates |
+| Inspect locator spacing | [fixture.omg](joints/fixture.omg) | Analytic bored STEP gauge based on the reference drill coordinates |
 | Conduct a physical trial | [trial.omg](trial.omg) | 36 required observations and the bench protocol |
 
 ## Interpret the files
 
-`build/features.json` maps triangle ranges to persistent features and includes SHA-256 of three binary STLs, three faceted STEP solids, two [board reference files](../../../consoles/n64/hardware/board/reference/) and the analytic locator plate. The PCB source files remain in that reference directory. The compiled FCAD and STL share triangle order and coordinates. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices.
+`build/features.json` maps triangle ranges to persistent features and includes SHA-256 of three binary STLs, three faceted STEP solids, two [board reference files](../../../consoles/n64/hardware/board/reference/) and the analytic locator plate. The PCB source files remain in that reference directory. The compiler re-encodes the three solids and compares every STL triangle byte and the complete STEP files before hashing them. The compiled FCAD and STL share triangle order and coordinates. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices. For rocker sweeps the first face belongs to part 3 and its neighbor belongs to part 1.
 
 `build/qualification.json` binds every check to the exact manifest. The same digest appears on `build/trial.blank`. Preserve all bytes and line endings. Change the plan revision in [run.omg](run.omg) when acceptance semantics change. The datum and tolerance choices are engineering proposals. The counts overlap when multiple statistics describe one feature. A sampled success leaves the corresponding obligation unresolved.
 
@@ -45,7 +47,7 @@ build/n64-compiler/n64_cad_compile verify
 | 16–21 | C up, down, left, right, A and B |
 | 22–24 | Left, right and centre grip sections, including terraces and spine on the upper |
 | 25–28 | C groove, left and right shoulder, cable |
-| Checks 4100–4199, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
+| Checks 4100–4201, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
 | 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8135 | Feature survival, gauge, screw wall, open scope, trial |
 
 ### Limits on interpretation
@@ -57,7 +59,7 @@ build/n64-compiler/n64_cad_compile verify
 
 ## Physical trial
 
-1. Calibrate the [analytic locator gauge](fixture.omg) if used. The 82.950 × 18.000 × 1.600 plate has a pair of Ø4.40 GO bores on a 69.950 pitch. Verify stock, pitch, roundness and diameters before use. With the board and controls removed, seat the GO pair without force. The Ø4.00 NO-GO must stop on each individual pin. Use the Ø6.40 relief on the opposite pin and flip left to right. These proposed limits check relative pitch and diameter. The plate floats and cannot establish absolute pin position.
+1. Calibrate the [analytic locator gauge](joints/fixture.omg) if used. The 82.950 × 18.000 × 1.600 plate has a pair of Ø4.40 GO bores on a 69.950 pitch. Verify stock, pitch, roundness and diameters before use. With the board and controls removed, seat the GO pair without force. The Ø4.00 NO-GO must stop on each individual pin. Use the Ø6.40 relief on the opposite pin and flip left to right. These proposed limits check relative pitch and diameter. The plate floats and cannot establish absolute pin position.
 2. Identify a single donor, board revision and article. Keep individual observations, instruments, calibration, conditions, screw type and torque in the bench log. Copy `trial.blank` to a separate file. Replace `DONOR ?` with the donor token and replace each pair of question marks with unsigned integer micrometres and positive absolute uncertainty, or a 0/1 flag and zero uncertainty. Keep the ASCII format and the exact rows. The [protocol](trial.omg) defines contact points and extrema.
 3. Record all seven head-seat gaps, support and bow, full button and stick travel, return and input events over ten cycles. Check five insertions, retention and removal of the donor Pak with the case closed. Measure seam openings and steps. Log any cracking, filing, shimming or rescaling as a failure.
 4. Run `build/n64-compiler/n64_cad_compile qualify path/to/completed.trial`. A stale, blank, partial or edited contract is rejected. An interval crossing a limit is unknown. Missing observations cannot be replaced by simulator values. A completed trial does not authorize a production order.
