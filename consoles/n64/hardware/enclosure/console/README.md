@@ -75,7 +75,7 @@ Each of the four package stacks starts with a 1.00 mm thermal pad. The aluminium
 
 ### Board scale and evidence
 
-The authored board is a 218 × 145 mm design. The independent [OpeN64 revision 03 layout](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.kicad_pcb) has Edge.Cuts extrema X = 58.68 to 217.61, Y = 31.14 to 157.47 mm. Its 158.93 × 126.33 mm envelope is 59.07 mm narrower and 18.67 mm shorter. Treat this as a comparison between two designs. Neither file establishes factory CPU-04 dimensions. Verify a single board revision, including its connector axes, shield tabs and fastener stack, before attempting a donor fit or manufacturing release.
+The authored board is a 218 × 145 mm design. The independent [OpeN64 revision 03 layout](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.kicad_pcb) has Edge.Cuts extrema X = 58.68 to 217.61, Y = 31.14 to 157.47 mm. Its 158.93 × 126.33 mm envelope is 59.07 mm narrower and 18.67 mm shorter. The [drill and interface comparison](../../board/motherboard_reference.md) checks these units against cartridge pitch, Joybus spacing and the hole pattern. Neither file establishes factory CPU-04 dimensions. Verify a single board revision, including its connector axes, shield tabs and fastener stack, before attempting a donor fit or manufacturing release.
 
 ### Game Pak assumptions
 

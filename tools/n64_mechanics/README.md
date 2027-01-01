@@ -64,6 +64,8 @@ Use `detail` for the forehead, rear trigger and cable seat. Use `all` for the co
 
 Run `build/inspect/n64_inspect copper` after building the inspector. This mode needs no scene, capture directory or emulator. It constructs the controller, motherboard and cartridge boards, checks the model DRC and nominal connectivity, then emits and reopens Gerber copper and Excellon drill data in memory.
 
+NUS-005 uses the [registered profile](../../consoles/n64/hardware/board/controller_profile.omg) for both the physical model and the electrical writers. Expect 106 chord edges. `edge_violations` counts features outside the footprint or too close to an edge. `first_kind` identifies pads (1), tracks (2), holes (3), vias (4), zones (5) or package boxes (6). `first_index` is zero-based in that collection.
+
 The [diagnostic](copper.omg) samples connectivity at 25 and 10 µm. Each contact is one pad or one via on one copper layer. The command fails on a failed check or a change in contact or connected-component count between pitches. For a split net it reports the first open net ID. For unconnected copper it reports the first island's layer and grid coordinates. Layer indices follow Fabrica's board model with top, bottom, In1 and In2 numbered 0 through 3.
 
 The model assumes plated via barrels. Sampling can miss defects smaller than the grid. A pass says nothing about supplier process limits, component sourcing, signal integrity or correct circuit function. The controller's electrical board remains a simplified design with rectangular cuts. The separate fit gauge uses the reviewed mechanical contour.
