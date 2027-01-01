@@ -7,6 +7,7 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 | [guides.omg](guides.omg) | Plan curves of the raised crown and its rolled edge. The intermediate guide distributes sections across the control face. |
 | [survey.omg](survey.omg) | Nominal smooth crown heights, board frame, and changing shoulder cross-section along the raised central spine. |
 | [section.omg](section.omg) | Profile joins, grip knuckles, landing and cavity section constraints. |
+| [Registration and ledge sections](registration.md) | Separate archival pose from physical terrace shape and reproduce the finished `WING_LEDGE` tests. |
 | [Paired upper](../upper_cage.omg) and [lower](../lower_cage.omg) cages | Grip widths, wing cutbacks, center stem, rear shoulders and common plan sections at the parting rim. |
 | [form.omg](form.omg) | Stock for the three recessed controls and [grip core taper](#grip-tooling-and-stock). |
 | [tips.omg](tips.omg) | Select the local edge strips on the three rounded ends before the joint and cavity operations. |
