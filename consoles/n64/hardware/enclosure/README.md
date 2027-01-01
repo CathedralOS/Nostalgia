@@ -8,6 +8,7 @@ Start with the [console assembly notes](console/README.md) and the [controller n
 | [mesh_capacity.omg](mesh_capacity.omg) | Decoded FCAD, controller clamshell, console print plate and binary STL storage |
 | `n64_mesh.omg` | Top-level N64 studio assembly (console + internals + controller + cart + PVM CRT + cables) |
 | [visibility.omg](visibility.omg) | Workbench unit filters by joint ancestry, after resolving the assembly pose |
+| [print_panel.omg](print_panel.omg) | Registration and meshing of the Game Pak artwork and console underside labels. [PrintStockTests](../manufacturing/print_test.omg) checks each source run, its colour and the total area in square micrometres. |
 | [turned_mount.omg](turned_mount.omg) | Socket-head screws and turned stock for the Game Pak and Controller Pak |
 | [`assets/`](assets/) | Generated FCAD meshes for the console and controller shells |
 | [`console/`](console/) | `NUS-001` console shell emitter, top-deck surface helpers, buttons, front badge & Expansion Pak bay |
