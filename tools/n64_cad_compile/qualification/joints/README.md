@@ -4,6 +4,7 @@
 
 | Question | Inspection |
 | --- | --- |
+| Can the shoulders travel on their own bearings? | [shoulder.omg](shoulder.omg) records the shell and board bounds and [socket tests](../../controller/shoulder/README.md#bearing-and-wear-allowances). |
 | Do all seven nominal screws engage without bottoming? | [assembly.omg](assembly.omg) measures seats and material along the full axial bands. |
 | Is there enough supporting material? | [web.omg](web.omg) measures the bearing web and checks the two exposed lower mouths separately. |
 | Do the dry locating pins fit? | [locator.omg](locator.omg) inspects the blank, finish, cutter access and H1/H6 annular support. |
