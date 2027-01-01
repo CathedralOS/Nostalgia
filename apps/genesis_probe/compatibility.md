@@ -6156,6 +6156,67 @@ This still includes menus and demos. The eight picture series and
 four logs for Sonic, Ristar, Shinobi III and Gunstar Heroes matched
 the previous runs byte for byte.
 
+## Basketball tipoffs and controller assignment
+
+Use [paired recordings](README.md#generate-the-regression-tapes) on
+export NTSC. Append `-left-FIELDS.pad` and `-right-FIELDS.pad` to each
+stem. Within a pair the two runs have identical setup, P2 inputs and
+action buttons. Only P1 direction changes. The table gives the first
+different input and sampled picture in fields.
+
+| Image | Stem | Fields | Interval | Input | Picture | Different pictures |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| NBA Jam, original and Rev 1, each | `jam-te` | 9000 | 60 | 7701 | None | 0 of 150 |
+| NBA Jam, original and Rev 1, each | `jump` | 9000 | 60 | 7701 | 7740 | 22 of 150 |
+| NBA Jam, original | `whistle` | 9000 | 60 | 7701 | 7740 | 22 of 150 |
+| NBA Jam, original and Rev 1, each | `timeout` | 12000 | 60 | 9431 | 9480 | 43 of 200 |
+| NBA Hang Time | `jam-te` | 9000 | 60 | 7701 | 7740 | 22 of 150 |
+| NBA Hang Time | `rebound` | 12000 | 60 | 9431 | 9480 | 43 of 200 |
+| David Robinson's Supreme Court | `court-short` | 6600 | 60 | 3701 | 3720 | 49 of 110 |
+| NBA Action '95, December 15 beta | `assign-dec` | 3600 | 30 | 1701 | 1710 | 64 of 120 |
+| College Slam | `college-slam` | 7800 | 60 | 5461 | 5520 | 39 of 130 |
+| NBA All-Star Challenge | `rival` | 5400 | 30 | 3721 | 3750 | 50 of 180 |
+| Barkley Shut Up and Jam 2, beta | `phoenix` | 5400 | 30 | 2640 | 2730 | 90 of 180 |
+
+In both NBA Jam revisions the [Tournament Edition](#acclaim-tournament-boards)
+recording pauses the game at tipoff. PCM stops varying at 6161 and
+the pause message appears at 6180 with 2:59 on the clock. The `jump`
+pair removes only the six-field Start press at 6120. The `whistle`
+pair keeps it and presses Start again at 6700 to resume.
+
+The two longer recordings test another possession. In `timeout` both
+branches replay `whistle-right` through 9000. Phoenix trails Dallas
+2–4 at 9420 in both revisions. At 9480 Left stays under the basket
+while Right takes the ball up the court. In NBA Hang Time, `rebound`
+continues `jam-te-right`. At 11100 Chicago trails Vancouver 2–10 on
+Left and 0–12 on Right.
+
+* Supreme Court ends the Start sequence at 2230 to avoid pausing.
+  At 6540 only Left shows a five-second violation.
+* For the [December NBA Action build](#nba-action-95-controller-assignment),
+  assign P1 to Detroit at 550 and finish the Start sequence at 570.
+  At 3000 Right shows a five-second violation against West. The
+  earlier `assign-mid` comparison moved the instant replay camera.
+* In College Slam, move P1 to Team One at 1960 and confirm with A.
+  At 5640 one run shows the paint and the other shows center court.
+* In All-Star Challenge, Down at 2030 selects a different opponent.
+  Bird moves to opposite sides of the key at 3750.
+* In the Barkley beta, press Down twice to reach Exhibition. Both runs
+  choose Tino before the split. At 3150 Left shows a pass while Right
+  shows a player carrying the ball across half court.
+
+Every responding pair has varying PCM in both runs after the split.
+The Barkley pair last varies at 5395 and 5351. The other responding
+pairs vary through their final field. The eight anchor picture series
+and four execution logs matched the previous runs byte for byte.
+
+Counting each image once brings the [rolling comparison](#selected-results-after-detune)
+to 1572 differing paths (1533 distinct payloads), 109 matches (104
+payloads), six early stops and 16 inputs outside the candidate set.
+Earlier comparisons include menus and demos. These checks cover
+opening play and sound activity. Full games, saves and audio fidelity
+remain unverified.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

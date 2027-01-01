@@ -644,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 503 with `--gameplay`.
+output directory. It writes ten input files by default or 521 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -677,6 +677,17 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [basketball tipoffs and controller assignment](compatibility.md#basketball-tipoffs-and-controller-assignment),
+compare the original NBA Jam with `jam-te`, `jump` and `whistle`.
+These recordings isolate the Start presses that pause and resume play.
+Use `timeout` for a second direction change after resuming.
+
+~~~sh
+build/replays/omega-program --gameplay build/tipoff
+build/genesis/omega-program --pairs 60 build/tipoff/timeout-left-12000.pad build/tipoff/timeout-right-12000.pad build/second-possession jam.zip
+build/replays/omega-program --review 60 build/tipoff/timeout-left-12000.pad build/tipoff/timeout-right-12000.pad build/second-possession 1
+~~~
 
 For [NBA Live 95–98](compatibility.md#nba-live-95-through-98), generate the
 gameplay set. The example checks the 1998 release. Use the same
