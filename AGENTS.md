@@ -2,7 +2,8 @@
 
 Read [the dependency rules](docs/dependency-rules.md) and the closest console guide. For a new board follow [adding a console](docs/adding-a-console.md).
 
-- Start at `consoles/<system>/console.omg`. Keep board orchestration there. Register masks, packet decoding and device validation belong to the device. Silicon owns reusable processors and buses, Fabrica owns CAD primitives.
+- Start at `consoles/<system>/console.omg`. Keep board orchestration there. Register masks, packet decoding and device validation belong to the device.
+- **Silicon vs. Board Boundary**: Put discrete ICs with a clean, datasheet-defined boundary in `Silicon` — every programmable processor/coprocessor/DSP (`Silicon/processors/`), standard memory chip (`Silicon/memory/` — Flash, FlashRAM, EEPROM, RAM/RDRAM), serial/wire protocol (`Silicon/interconnects/` — SPI, Joybus, link), and self-contained graphics/sound IC (`Silicon/video/`, `Silicon/audio/` — e.g. RDP, VDP, PowerVR2, YM2612, SN76489, AICA). Keep motherboard wiring, address maps, console bus/DMA/IRQ glue, boot/security/CIC handoffs, savestates, and emulator host/GPU offload bridges in `Nostalgia/consoles/<system>/`. Fabrica owns CAD primitives.
 - Keep the runtime dependency order from sessions through timeline, execution, topology and machines. Runtime and media stay independent of boards, host and apps. Keep OS services in host or apps. Preserve deterministic clocks, snapshot bytes, fault ordering and crash-free simulation.
 - Use [execution.omg](runtime/execution/execution.omg) as a small entry point example. For a console-specific bound, check the console package's domains first. Keep console types out of Silicon.
 

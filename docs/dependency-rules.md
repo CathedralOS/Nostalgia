@@ -35,6 +35,13 @@ apps/{desktop, cli, bench, workbench}
    No reverse or lateral cycles are permitted inside `runtime/`.
 6. **Zero `crashes?` and zero `Unsafe` in core emulation runtimes.**
    Only `host/threading/` (OS `CreateThread`/`pthread_create` + `WaitWake` pool), `host/` OS bindings, and `apps/` may request `ForeignCodeExecution` / raw OS bindings. All `runtime/` and `consoles/*/core/` packages remain pure, crash-free Omega (`reaches none`).
+7. **Silicon vs. Nostalgia IC Boundary (Never Keep Standalone Silicon in `consoles/*/core/`).**
+   - **`Silicon` owns discrete hardware ICs** with narrow, datasheet-defined boundaries that can be tested, lifted, or reused independently of a console motherboard:
+     - All programmable processors, coprocessors, and DSPs (`Silicon/processors/` — e.g. VR4300, RSP, SH-4, AICA DSP, MC68000, Z80, SSP1601, GSU, SPC700, HG51B).
+     - Standard memory chips (`Silicon/memory/` — NOR/NAND Flash, FlashRAM, EEPROM, SRAM/DRAM/RDRAM banks).
+     - Wire/bus protocols (`Silicon/interconnects/` — SPI, I2C, Joybus, link cables).
+     - Self-contained graphics & sound ICs with clean command/register-port boundaries (`Silicon/video/`, `Silicon/audio/` — e.g. RDP, VDP, PowerVR2, YM2612, SN76489, AICA).
+   - **`Nostalgia/consoles/<system>/` owns the console board**: physical address decoding/memory maps, console-specific bus/DMA/IRQ arbitration glue, boot/security/CIC handoffs, savestate codecs, physical CAD specs (`hardware/`), and emulator host/GPU offload bridges.
 
 ## 2. Diablo-Like Discoverability Rules
 
