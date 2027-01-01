@@ -7,7 +7,7 @@ Run the [CAD compiler](../main.omg) with argument `controller` from the Nostalgi
 | [Upper cage](upper_cage.omg) and [lower cage](lower_cage.omg) | Editable coordinates and topology recovered from Nostalgia revision `d047fe99`. Each fit has 145 control points and 124 quads. The source scans, metrology and license for external manufacture require independent confirmation. |
 | [Switch centers](../../../consoles/n64/hardware/board/controller_buttons.omg) | CFS8120-200010-00 button placement. Controller Z is the negative of face Y. |
 | [Fastener datums](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) and [fastener stack](fastener_stack.omg) with [axial probes](../axial.omg) | Seven coaxial receivers, driver recesses, bearing faces, and shank paths. H1 and H6 clamp the board. H2 and H7 locate it. |
-| [Pak datums](../../../consoles/n64/hardware/enclosure/controller/pak_datums.omg) | J1 tongue and socket positions, cartridge opening and cap. |
+| [Socket wall and collar](pak_bay.omg), [Pak datums](../../../consoles/n64/hardware/enclosure/controller/pak_datums.omg) | J1 tongue and socket positions, cartridge opening and cap. |
 | [Stick and trigger](../../../consoles/n64/hardware/enclosure/controller/stick_mount.omg) | Upper gate counterbore, gate support, rear aperture and switch axis. |
 | [D-pad](dpad.omg) | Directional rocker, thumb well and arrow tooling, swept travel bound, twelve edge checks and eight diagonal checks. |
 | [L/R motion and stock](shoulder/README.md) | Moving solids, pin sockets, pocket relief and motion checks. |
