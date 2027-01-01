@@ -16,6 +16,14 @@ Run the [CAD compiler](../main.omg) with argument `controller` from the Nostalgi
 | [Face wells](face_wells.omg) | Surface-following D-pad dish, START recess and interrupted C-key groove. |
 | [Feature checks](feature_checks.omg) | Require each cut or addition to change volume in the expected direction by more than 1 mm³. Check each batch against its expected Euler characteristic. |
 
+## Closing the shells
+
+Both halves use the same curved 16 × 16 cell parting surface. [Fabrica's split](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/parting.omg) builds the step from the unsplit stock. The nominal wall is 1.80 mm, rising to 2.68 mm within 1.40 mm of the seam and tapering back over the next 2.80 mm. The two side offsets are 1.20 and 1.42 mm. A 0.70 mm step with a 0.18 mm axial gap gives a nominal engagement of 0.52 mm. These are design values. Check the local wall and running clearances on the finished meshes.
+
+Feature 53 must survive on both sides. The compiler tests axial closure over the last 3 mm to 0.001 mm before post contact, checking seats separately. The old butt joint exposed the main controller board from a low rear angle in the isolated `visibility` run. Verify the assembled housing, the corner behind each lever and both board reports after changing any rim station. This does not prove dust or moisture sealing.
+
+The joint needs larger bend radii at the outer grip tips. The cage keeps the upper and lower tangent rows near the common rim in plan. The rear station leaves clearance for the two extreme corners of the controller PCB. Keep the archived sections and the board frame fixed during review.
+
 ## Inspect the continuous deck
 
 The upper uses a [shared boundary loft](deck/README.md) in place of the subdivided crown and bevel. The center panel runs continuously across the stick and rolls into the side grips. Crown, lip, wings and sidewalls meet by sharing vertices. The corresponding cavity joins the inside tangent loop. The nominal 2.16 mm plan inset and 2.02 mm crown allowance are forming inputs. Local wall thickness varies with surface slope and the remaining cuts.
