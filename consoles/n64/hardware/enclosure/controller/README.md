@@ -12,6 +12,12 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 | Controls | [Control geometry](n64_controller_controls.omg), [solid to scene bridge](n64_controller_solid.omg) |
 | Stick seat and rear Z switch | [Common dimensions](stick_mount.omg) |
 
+## Bench placement
+
+[compute_nus005_rest_pose_from_lower](n64_controller_loft.omg) sends all lower shell vertices and the four cap corners to [Fabrica’s pitch solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md). The control joints expect zero roll. The nominal centre of mass (0, 14, −12) mm is an assumption. A physical assembly needs a mass and balance test.
+
+On r5 the bench touches the socket at X = −23.589 and +24.227, Y = −24.500, Z = −37.843 mm, and the middle grip near (0, 11.507, 69.640) mm. Pitch is 18.521° and vertical translation is 11.210 mm. The [hardware regression](../../tests_audit.omg) tests all three witnesses and reverses the decoded vertex order. Earlier builds sampled by vertex index and could return supports several millimetres above the desk. The fourth corner of the socket sketch also missed its final tangent point, leaving only two contacts at zero roll.
+
 ## Physical review
 
 Fit this prototype to the CFS8120-200010-00 board revision. The housing is an adaptation. No physical inspection of a specimen establishes a tolerance relative to Nintendo production tooling.
