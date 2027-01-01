@@ -2,7 +2,7 @@
 
 [GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear, Sega banked, [Super Fighter](core/SRAM.md#super-fighter-cartridges) or [T-5740 cartridge](core/SRAM.md#t-5740-cartridges). The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
 
-[Cartridge identification](core/linear.omg) selects a [Silicon cartridge](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) at insertion. The 68000, DMA and Z80 use its shared mapping. The board owns open-bus behavior and the interpretation of encoded instruction fetches.
+[Cartridge identification](core/linear.omg) selects [Silicon devices](https://github.com/CathedralOS/Silicon/blob/main/cartridge/README.md) at insertion and connects them through the [Genesis slot](core/slot.omg). The 68000, DMA and Z80 use its shared mapping. The board owns open-bus behavior and the interpretation of encoded instruction fetches.
 
 Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
 
@@ -86,7 +86,7 @@ interrupt was accepted. The idle clocks count toward master time only.
 * `run` stops on the first unimplemented instruction, privilege violation, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
 * A zero divisor dispatches vector 5 through the cartridge vector table. The 68000 pushes the return PC and status to the supervisor stack. An `RTE` resumes after the complete divide instruction.
 * `ILLEGAL` and invalid operands of NEGX, CLR, NEG, NOT, TST and TAS dispatch vector 4. The frame points to the faulting opcode. Stack writes to an empty expansion window are counted and discarded. The cartridge handler can install a new stack before using RAM.
-* The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. [Lock-on boards](core/SRAM.md#lock-on-cartridges) use a separate cartridge select for the upper 2 MiB.
+* The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](core/slot.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. [Lock-on boards](core/SRAM.md#lock-on-cartridges) use a separate cartridge select for the upper 2 MiB.
 * A complete [extended ROM](core/SRAM.md#extended-linear-rom) can drive the expansion window up to 8 MiB without page switching.
 * A linear cartridge can add [16-bit volatile RAM](core/SRAM.md#volatile-cartridge-ram) in the upper 2 MiB. The probe can explicitly select a 128 KiB window for development images with no memory descriptor.
 * The [Sega mapper](core/SRAM.md#rom-pages) switches seven 512 KiB banks in that window on cartridges up to 8 MiB. Each board keeps its own page selections.
@@ -186,7 +186,7 @@ first latched register and value. Separate I/O ports read $FF and
 discard writes.
 
 The [bank decoder](core/audio/sound.omg) gives the cartridge the
-first chance to respond. If the [expansion window](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg)
+first chance to respond. If the [expansion window](core/slot.omg)
 at `$400000–$7FFFFF` is empty, Z80 reads return `$FF` and writes
 have no effect. The wait cost is unchanged. This follows the
 [default cartridge map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L361-L371)
