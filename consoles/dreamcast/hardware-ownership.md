@@ -10,14 +10,18 @@ The board chooses the installed devices, memory sizes, connections and physical 
 
 - The [polygon port](core/bus/ta_port.omg) and [YUV port](core/bus/yuv_port.omg) route requests after CPU translation. A list or image can complete independently of channel 2. A rejected transfer must leave the DMA channel retryable.
 - Silicon owns [display timing](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/display/display.omg) and [scanout](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/display/scanout.omg). The [display bus](core/graphics/display/display_bus.omg) selects the physical register bank, sets the launch profile and connects comparator outputs to Holly. Keep cable wiring and host presentation outside the chip.
-- Silicon owns [ISP registers](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/raster/isp.omg), [fog](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/raster/fog.omg), depth comparison, flat rasterization and scaled writeback. [Display list traversal](core/graphics/render.omg), mesh shading, palette state and DMA programming remain to be separated.
+- Silicon owns [ISP registers](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/raster/isp.omg), [fog](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/raster/fog.omg), depth comparison, flat rasterization and scaled writeback. [Display list traversal](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/render.omg), [mesh shading](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/mesh/mesh_render.omg) and [palette state](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/pvr.omg) now run in Silicon. The board supplies VRAM and signals render completion to Holly after a successful start.
 - Keep the Dreamcast polygon and converter apertures and [video memory windows](core/graphics/vram.omg) here. Once the board selects the texture window, Silicon determines the bank and lane. CPU address translation belongs to the SH-4.
+
+## Holly
+
+[Holly](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/holly.omg) owns interrupt arbitration, status and mask words, channel 2 completion and sort DMA programming. Save [PVR DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/pvr_dma.omg) with `system.pvr_dma` independently of the PowerVR2 registers. Enabled PVR DMA starts still fault. The [board](core/bus/video_ports.omg) selects the three register windows and supplies the launch profile's revision read overrides.
 
 ## Other devices still on the board
 
 | Area | Hardware to isolate or reuse | Board responsibility |
 | --- | --- | --- |
-| [Holly](core/bus/holly.omg) and [sort DMA](core/bus/sort_dma.omg) | Register masks, pending bits, priority, interrupt lines, link decoding and transfer progress | Select physical ranges and connect the SH-4 DMAC, RAM and device ports in bus order |
+| [Sort DMA](core/bus/sort_dma.omg) and [channel 2](core/bus/direct_dma.omg) | Link decoding, transfer progress and striped memory writes | Connect the SH-4 DMAC, RAM and device ports in bus order |
 | [G2](core/devices/g2.omg) and [AICA](core/devices/aica.omg) | Bus protection, wave DMA, channel and sample state, ARM reset, timer edges and interrupt lines around the Silicon ARM7DI and DSP | Schedule clocks, supply wave RAM and select launch assumptions |
 | [G1 and drive](core/gdrom/gdrom.omg) | Controller registers, packet phases, drive status, transfer handshakes and DMA completion | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
 | [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
