@@ -20,6 +20,26 @@ These are proposed reduced packages. No stocked part, CPU transplant or replacem
 
 Measure from the substrate. The epoxy starts at 0.15 mm and retains the existing top height so the thermal interfaces keep their design seats. A 0.12 mm strip, 0.40 mm wide, leaves at 0.75 mm and bends around 0.12 mm inside radii. Its contact runs from 0.86 to 1.55 mm beyond the body, on 0.035 mm of copper. The [package tests](layout/packages_test.omg) require 0.26 mm heel, 0.25 mm toe and at least 0.20 mm side margin on all 72 contacts. Moving any land out by 0.261 mm must break that fit. These are CAD margins before tolerances and solder. Run `MotherboardPackageTests::run` through the [hardware build](../build.omg). The workbench view check also measures component separation from the substrate.
 
+### Via-bearing surfaces
+
+The flat from the heel tangent to each IC toe spans 0.690 × 0.400 mm. Of 72 flats, 36 cover a same-net Ø0.300 mm via. The remaining area drops from 0.276000 to 0.205314 mm² before process tolerances. [The pin-by-pin audit](layout/packages_test.omg) compares the actual lower flat to the copper and subtracts the independent drill schedule. Check these sites for solder loss along with the sixteen CE sites before release. Reroute the vias or specify and qualify fill and cap plating.
+
+| Device | Pins over vias |
+| --- | --- |
+| U1 | 5, 6 |
+| U2 | 8, 9, 14–16 |
+| U3, U4 | 4, 5 each |
+| U5 | 1–3, 5, 6 |
+| U6 | 2–6 |
+| U7 | 1, 4 |
+| U8 | 1, 4, 5 |
+| U9 | 2–4 |
+| U10 | 1–3 |
+| U11 | 1, 2 |
+| U12 | 1, 3 |
+
+The runtime [motherboard](../enclosure/console/motherboard.omg) cuts the 112 plated drills and the mounting holes from the substrate. The IC and CE land stock follows those bores up to the underside of the terminals. At a drilled seat a ray from the reverse face crosses 1.600 mm of board depth plus 0.035 mm of copper before first reaching tin. The [CAM export](../manufacturing/exports.omg) keeps copper flashes and the plated Excellon program separate. Read both files together. These holes do not require additional Gerber cutouts. The terminal footprint test does not qualify passive package envelopes or artwork clearances elsewhere on the board.
+
 ## What the available data establishes
 
 [OpeN64](https://github.com/cy-888/OpeN64/tree/4c40512f563ce95b60cce6f2ad0be6859ca31008) is a complete two-layer reproduction intended for transfer of components from a revision 03 board. Its author reports support only for that revision. The CPU, RCP, two RDRAMs, PIF, cartridge, expansion, Joybus, power and video footprints are present. The [comparison photo](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/images/FullyAssembledComparison.jpg) shows populated boards.
