@@ -643,8 +643,17 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 
 ### Generate the regression tapes
 
-Run the [generator](replays/routes.omg) from the repository root with a new
+Run the [generator](replays/main.omg) from the repository root with a new
 output directory. It writes ten input files by default or 665 with `--gameplay`.
+
+To change a recording, find its index in [the replay tests](replays/tests.omg)
+and follow [the route index](replays/routes.omg) to the family that owns it.
+The [input helpers](replays/routes/input.omg) combine overlapping buttons and
+apply any delay before writing to one of the two controller ports.
+Keep existing indices and filenames stable. When appending a pair, update
+the final family's `LAST_GAMEPLAY`, add both hashes and check the catalog
+bounds in the tests. The CLI reads its limits from the route index.
+
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
