@@ -5998,6 +5998,60 @@ set. The [audio totals](#three-button-pad-release) are unchanged.
 This comparison includes menu and demo differences from earlier runs.
 It cannot establish how many games are fully functional.
 
+## Mission entry and steering
+
+In 67 paired runs across 23 images, fifteen previously matching
+images responded to a change in direction. Zero Tolerance also
+showed forward movement after the earlier turn in place. These
+runs used the same emulator and changed only the controller inputs.
+
+**Exo Squad** provides a pause check on both the US release and
+beta. Compare `patrol-plane` and `skyline` over 5400 fields, sampling
+every 60. Both change direction at 3830. The only change between the
+two pairs is a 14-field Start press at 3140 in `patrol-plane`.
+
+| Pair | First different field | Different pictures (US, beta) | Last varying PCM field | Observation |
+| --- | ---: | ---: | ---: | --- |
+| `patrol-plane` | None | 0, 0 | 3142 | The view stays gray and the suit stays centered. |
+| `skyline` | 3840 | 25, 27 | 5400 | The suit moves to opposite sides of the screen and the horizon tilts. |
+
+For a second check use `squad` over 7200 fields, sampling every 80.
+The last Start press at 5345 restores flight. Steering at 5630 changes
+all 20 pictures from 5680 onward on each release. Both sides still
+have varying PCM at 7200. This is the pair used in the totals below.
+
+### Other controls
+
+Generate the [gameplay tapes](README.md#generate-the-regression-tapes)
+and compare Left and Right on export NTSC. Sample every 60 fields
+except for `docking` (30) and `counter` (50). P1 is the first field
+with different input. First is the first different sampled picture.
+
+| Game | Pair | Fields | P1 | First | Different | Observation |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| F-15 Strike Eagle II (US and sample) | `bank` | 4200 | 2040 | 2100 | 36 each | The cockpit rolls in opposite directions. A later turn with `briefing` changed a view selector after PCM stopped varying at 2663. |
+| Red Zone | `coast` | 6000 | 4480 | 4500 | 26 | Start at 2650 and 3040 gets through the briefing. The helicopter takes different paths over land and water. |
+| Super Battletank | `turret` | 6000 | 4810 | 4860 | 20 | The target moves across the sights and the heading changes. |
+| M-1 Abrams Battle Tank | `turret` | 6000 | 4810 | 5400 | 11 | After the briefing, the road and hills move in opposite directions. |
+| Zero Tolerance (Rev A) | `docking` | 4200 | 2330 | 2340 | 63 | The map scrolls through the corridors. Right gets a shotgun and dies. Left is still moving at 4200. |
+| Coffee Crisis | `counter` | 3000 | 925 | 950 | 42 | The fighters move and fall in different parts of the café. |
+| Coffee Crisis | `cafe` | 4200 | 2120 | 2160 | 35 | A later turn during the fight also changes the outcome. Count the image once, using `counter`. |
+| Rise of the Robots | `briefing` | 4200 | 3170 | 3240 | 17 | The fighters close the gap on one side and kick from farther apart on the other. |
+| Flash Point (prototype) | `briefing` | 4200 | 3170 | 3180 | 14 | Pieces land in different columns. Both return to the Sega logo after 3960. |
+| James Pond 3 | `ravens` | 4200 | 1870 | 1920 | 39 | The jumps take different paths across the slopes. |
+| Pocahontas | `ravens` | 4200 | 1870 | 1920 | 39 | Right reaches the companion prompt earlier. Both stop there. Switching characters remains open. |
+| Thomas the Tank Engine & Friends | `canvas` | 4200 | 3220 | 3240 | 17 | Yellow fills different areas of the picture. Driving a train remains untested here. |
+| Cave Story | `window` | 4200 | 2870 | 2880 | 23 | Left enters water and starts the air countdown. Right stays on a ledge. |
+| Fix-It Felix, Jr. | `coast` | 6000 | 4480 | 5460 | 10 | The later turn at 5440 moves Felix to opposite ends of the upper row of windows. |
+
+All 16 selected pairs had varying PCM on both sides after the input
+changed. This checks for sound activity only. The [audio totals](#three-button-pad-release)
+are unchanged. In the [rolling comparison](#selected-results-after-detune),
+1558 paths differ (1520 distinct payloads), 123 match (117 payloads)
+and six stop early. Another 16 inputs remain outside the candidate set.
+Earlier comparisons include menus and demos. These counts measure
+responses to the selected inputs and cannot establish full playability.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
