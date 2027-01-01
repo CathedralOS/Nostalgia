@@ -4,7 +4,7 @@ Start at [console.omg](console.omg) for load, run and retry. The [board bus](cor
 
 See [hardware ownership](hardware-ownership.md) before changing a chip, its bus interface or its clock.
 
-- For sector requests follow [G1 registers and DMA](core/gdrom/gdrom.omg) or the [installed service](core/gdrom/gd_service.omg). The former uses [packet state](core/gdrom/gd_spi.omg). The latter uses [stream windows](core/gdrom/gd_stream.omg).
+- For sector requests follow [G1 wiring](core/gdrom/gdrom.omg) or the [installed service](core/gdrom/gd_service.omg). The former uses [packet state](core/gdrom/gd_spi.omg). The latter uses [stream windows](core/gdrom/gd_stream.omg).
 - Follow [PowerVR setup](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/pvr.omg) into [tile input](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/ta/ta.omg), [rendering](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/render.omg) and [scanout](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/display/scanout.omg).
 - [Maple](core/maple/maple.omg) owns controllers. [G2](core/devices/g2.omg) connects sound memory. [Boot services](core/services/) use checked guest memory.
 
@@ -174,7 +174,7 @@ Before each instruction the board drives the SH-4 active-low IRL inputs from `pr
 
 ## GD-ROM and G1 transfers
 
-[GD DMA](core/gdrom/gdrom.omg) accepts aligned 32-bit register accesses through the physical, P1 and P2 mappings. `GDSTAR`, `GDLEN`, `GDDIR`, `GDEN` and `GDST` are at offsets 0x04, 0x08, 0x0C, 0x14 and 0x18 from `0x005F7400`. The idle start/status port at `0xA05F7418` accepts byte polling and starts as well. Setting start while disabled has no effect. A write to `0x005F74B8` with upper half 0x8843 programs the allowed system memory range. The initial range excludes all RAM. An illegal Area 3 start address clears enable and sets Holly error bit 12. The [write-only G1 timing ports](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=38) retain the programmed words for system ROM (0x80 and 0x84), flash (0x88 and 0x8C), GD PIO (0x90 and 0x94) and GD DMA (0xA0 and 0xA4). The first register in each pair sets read timing and the second sets write timing. Bus wait cycles are unmodeled.
+[G1 DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/g1/g1.omg) accepts aligned 32-bit register accesses through the physical, P1 and P2 mappings. `GDSTAR`, `GDLEN`, `GDDIR`, `GDEN` and `GDST` are at offsets 0x04, 0x08, 0x0C, 0x14 and 0x18 from `0x005F7400`. The idle start/status port at `0xA05F7418` accepts byte polling and starts as well. Setting start while disabled has no effect. A write to `0x005F74B8` with upper half 0x8843 programs the allowed system memory range. The initial range excludes all RAM. An illegal Area 3 start address clears enable and sets Holly error bit 12. The [write-only G1 timing ports](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=38) retain the programmed words for system ROM (0x80 and 0x84), flash (0x88 and 0x8C), GD PIO (0x90 and 0x94) and GD DMA (0xA0 and 0xA4). The first register in each pair sets read timing and the second sets write timing. Bus wait cycles are unmodeled.
 
 The [packet interface](core/gdrom/gd_spi.omg) uses byte task registers and a 16-bit data port. Write PACKET (0xA0) at `0x005F709C` followed by six little-endian words at `0x005F7080`. CD_READ (0x30, 0x20) addresses whole 2048-byte user sectors by frame address (FAD). The start and sector count are 24-bit big-endian fields inside the packet. Set Features bit zero for DMA or clear it for single-sector PIO. TEST_UNIT_READY accepts a supplied sector window. SET FEATURES can record multiword DMA mode 2. No backing data is inferred from a successful executable load.
 
@@ -434,7 +434,7 @@ A user clip between primitives sets an inclusive tile rectangle without changing
 
 ### Channel 2 direct DMA
 
-[Direct uploads](core/bus/direct_dma.omg) use the SH-4 channel 2 source and the Holly start register. Set SB_C2DSTAT to a 32-byte boundary in `0x11000000–0x117FFFFF` or `0x13000000–0x137FFFFF`. SB_LMMODE0 or SB_LMMODE1 selects the texture or framebuffer view as for [store queues](#sh-4-store-queues). The source must fit in the first 16 MiB of Area 3. The entire transfer must fit one 8 MiB destination window and all referenced RAM and VRAM spans must be backed.
+[Direct uploads](core/bus/channel2.omg) use the SH-4 channel 2 source and the Holly start register. Set SB_C2DSTAT to a 32-byte boundary in `0x11000000–0x117FFFFF` or `0x13000000–0x137FFFFF`. SB_LMMODE0 or SB_LMMODE1 selects the texture or framebuffer view as for [store queues](#sh-4-store-queues). The source must fit in the first 16 MiB of Area 3. The entire transfer must fit one 8 MiB destination window and all referenced RAM and VRAM spans must be backed.
 
 On success SAR2 and SB_C2DSTAT advance by the byte count, DMATCR2 and SB_C2DLEN become zero, CHCR2.TE is set and Holly normal bit 19 latches. This path needs no polygon list. It leaves TA state and list interrupts unchanged. An unsupported span or mismatched transfer count leaves the start instruction available for retry.
 

@@ -15,9 +15,13 @@ The board chooses the installed devices, memory sizes, connections and physical 
 
 ## Holly
 
-[Holly](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/holly.omg) owns interrupt arbitration, status and mask words, channel 2 completion and sort DMA programming. Save [PVR DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/pvr_dma.omg) with `system.pvr_dma` independently of the PowerVR2 registers. Enabled PVR DMA starts still fault. The [board](core/bus/video_ports.omg) selects the three register windows and supplies the launch profile's revision read overrides.
+[Holly](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/holly.omg) owns interrupt arbitration, status and mask words and sort DMA programming. It validates channel 2 starts and burst counts and signals completion. Save [PVR DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/pvr_dma.omg) with `system.pvr_dma` independently of the PowerVR2 registers. Enabled PVR DMA starts still fault. The [board](core/bus/video_ports.omg) selects the three register windows and supplies the launch profile's revision read overrides.
 
-The [sort engine](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/sort_dma.omg) prepares a link or packet edge. The [board](core/bus/sort_dma.omg) resolves one contiguous RAM window and commits that edge only on acceptance. The [SH-4](https://github.com/CathedralOS/Silicon/blob/main/processors/sh4/store_queue.omg) encodes little-endian queue bursts. [PowerVR2](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/vram.omg) writes alternating banks for queues, [direct DMA](core/bus/direct_dma.omg) and [sector transfers](core/gdrom/gd_read.omg).
+The [sort engine](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/sort_dma.omg) prepares a link or packet edge. The [board](core/bus/sort_dma.omg) resolves one contiguous RAM window and commits that edge only on acceptance. The [SH-4](https://github.com/CathedralOS/Silicon/blob/main/processors/sh4/store_queue.omg) encodes little-endian queue bursts. [PowerVR2](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/vram.omg) writes alternating banks for queues, [direct DMA](core/bus/channel2.omg) and [sector transfers](core/gdrom/gd_read.omg).
+
+[Channel 2](core/bus/channel2.omg) selects the RAM mirror and routes the SH-4 source to direct VRAM, YUV or polygon input. The board acknowledges the SH-4 only after the selected port accepts the complete transfer.
+
+[G1](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/g1/g1.omg) owns register state, address protection, input DMA and completion. Save `gd.controller` alongside the drive. The [board](core/gdrom/gdrom.omg) supplies the current sector window and RAM mapping and acknowledges the packet only on completion.
 
 [G2](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/g2/g2.omg) owns channel state, address protection, suspend, timeout signaling and [wave DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/g2/wave_dma.omg). Save `g2.controller` including the pending edge. The [board](core/devices/g2.omg) selects RAM and wave memory mirrors, provides the 128-tick burst interval and keeps expansion policy, diagnostic counters and the optional zero read of SB_G2APRO.
 
@@ -33,8 +37,7 @@ The main bus and sound bus use the same [little-endian RAM accesses](https://git
 
 | Area | Hardware to isolate or reuse | Board responsibility |
 | --- | --- | --- |
-| [Channel 2](core/bus/direct_dma.omg) | Check length and count agreement at the Holly and SH-4 handshake | Select the RAM mirror, route the selected endpoint and acknowledge the SH-4 after success |
-| [G1 and drive](core/gdrom/gdrom.omg) | Controller registers, packet phases, drive status, transfer handshakes and DMA completion | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
+| [Drive](core/gdrom/gd_spi.omg) | Packet phases, status, transfer handshakes and interrupt output | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
 | [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
 | [RTC](core/devices/rtc.omg) and [modem](core/devices/modem.omg) | Identify actual clock, register and pin behavior separately from unimplemented probes | Select initial time and installed peripherals |
 | [System memory](core/bus/memory_map.omg) and [flash service](core/services/flash.omg) | Check physical flash behavior against Silicon memory devices. Audit CPU exceptions and queue effects against the existing SH-4 core. | Own address aliases, physical placement, boot entry, firmware buffers and service policy |
