@@ -8,7 +8,8 @@ The discrete N64 RCP silicon blocks live in `CathedralOS/Silicon/` and are wired
 
 - **CPU (`Silicon/processors/mips/`)**: NEC VR4300 MIPS III core, L1 I/D-cache, 32-entry TLB, COP1 FPU, and Tier 1/2 execution.
 - **RSP (`Silicon/processors/rsp/`)**: Reality Signal Processor (`rsp.omg`, scalar decoder `scalar.omg`, 128-bit Vector Unit `vu.omg`, vector memory `vmem.omg`, and 2D SP DMA `dma.omg`), linked to the board via `RspBusInterface`.
-- **RDP (`Silicon/video/rdp/`)**: Reality Display Processor (`rdp.omg`, 4 KiB TMEM `tmem.omg`, 2-cycle combiner `combiner.omg`, blender `blender.omg`, rectangles `rects.omg`, subpixel triangle walker `triangle.omg`, and `commands/`), linked to the board via `RdpBusInterface`.
+- **RDP (`Silicon/video/rdp/`)**: Reality Display Processor (`rdp.omg`, 4 KiB TMEM `tmem.omg` & `tmem/`, 2-cycle combiner `combiner.omg`, blender `blender.omg`, rectangles `rects.omg`, subpixel triangle walker `triangle.omg`, and `commands/`), linked to the board via `RdpBusInterface`.
+- **VI (`Silicon/video/vi/`)**: Reality Video Interface scanout & DAC filter pipeline (`vi_scanout.omg`: blanking, 16/32 bpp decode, 5×3 silhouette AA, 3-px divot, gamma/dither, resampler), fed via `ViScanoutRegisters`.
 - **Memory & Joybus (`Silicon/memory/`, `Silicon/interconnects/`)**: Macronix `MX29L1100` FlashRAM (`mx29l1100.omg`), 4K/16K 8-byte Block EEPROM (`block_eeprom.omg`), 9-bit RDRAM hidden-bit plane (`rdram9.omg`), and Joybus 1-wire CRC-8/CRC-5 protocol (`n64_joybus.omg`).
 
 ## Portable savestates
