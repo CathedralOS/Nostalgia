@@ -44,6 +44,19 @@ For a rough translation, centre on the two Ø9.25 holes at X = 137.85 and Y = 46
 
 The reference's long rear edge changes Y by 0.568 mm. Its SW2 footprint has two coincident Ø1.70 plated hits at (197.12, 133.59). KiCad's project rules set hole clearance to ignore and co-located holes to warning. KiCad 10.0.9 with project rules reported zero errors and no opens. Rechecking the identical PCB without its project produced 499 clearance and nine hole clearance errors. These totals depend on the rules, fabrication process and omitted warnings. Inspect drill output independently.
 
+## Rigid package fit on the reproduction
+
+Use the CPU board IPC file produced by the [KiCad 10 reference procedure](../../../../tools/n64_mechanics/edge/README.md). From the inspection directory run `../inspect/n64_inspect packages p6.d356`. The [reader](../../../../tools/n64_mechanics/edge/sources.omg) pulls the pad records for CPU-03 U10 and U9 from the complete file and asks [Fabrica](https://github.com/CathedralOS/Fabrica/blob/a2761925/source/pcb/footprints/placement.omg) to cover every rectangular test foot with one translation per package. Numbering starts at the bottom of the right row. Positions are in IPC coordinates.
+
+For this experiment choose 0.300 × 0.900 mm rectangular feet centred 15.650 mm out from the body axis. Try 0.800 mm pitch for the 120-pin CPU and 0.650 mm for the 160-pin RCP. The dimensions are proposed gauges. Neither a manufacturer's lead drawing nor a permitted solder overhang has been established.
+
+| Reference | Terminals | Best centre X, Y in mm | X, Y edge reserve in µm | Limiting Y pins |
+| --- | --- | --- | --- | --- |
+| U10 CPU | 120 | 94.577, −93.410 | −2.5, −59.5 | 1 and 61 |
+| U9 RCP | 160 | 137.230, −84.690 | +10.5, −79.5 | 1 and 81 |
+
+The command exits with failure for this proposal. The X shortfall for U10 is close to IPC quantization. Both Y shortfalls are much larger. Even at the best centre a foot extends beyond its copper rectangle. The test says nothing about the reliability of existing soldered consoles. Check actual lead tolerances, toe and side fillets, board revisions, mask and rotation before adopting a layout. Do not move individual leads to satisfy the check.
+
 ## Next fit experiment
 
 1. Choose one console revision and capture its board marking. Measure both cartridge mounting holes, P1 guides, all four Joybus centres, the SW1 and SW2 operating axes, connector setbacks and shield contacts on that unit. Include hole diameters, plating, board thickness and standoff heights.
