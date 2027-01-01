@@ -63,6 +63,12 @@ omega build --offline --build-dir build/studio_bundler apps/workbench/common/stu
 build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_workbench.wasm site/nus001.html
 ```
 
+## Browser PCB uploads
+
+The [Wasm export](wasm/wasm_main.omg) accepts the last uploaded texture generation. Adjacent generations can update only changed copper. [Input activity](workbench/activity.omg) keeps two changed-net masks. Fabrica indexes their hits into 18 horizontal bands, then packs the enclosing RGBA8 rectangles in the final 256 KiB of the Wasm session. Neither idle frames nor unchanged activity trigger packing.
+
+To check the browser upload path, compare the changed rectangles with `mesh_pcb_tex_ptr` after A, held A, B and release. A pressed after idle transferred 163,052 pixel bytes in seven rectangles in the test build. Holding A transferred none. Startup, a missed generation or insufficient packet space requires the full 4,718,592-byte image. WebGPU and WebGL 2 use the same optional [Fabrica packet](https://github.com/CathedralOS/Fabrica/blob/main/source/rendering/artwork/README.md#send-an-incremental-atlas-update).
+
 ## Verification and performance
 
 The #932 source bundle was checked by parsing all three WGSL blocks and running the embedded WASM. Across 70 idle ticks the mesh remained at generation 1 with 225,621 vertices and 243,760 triangles. No game was running during this measurement. The CPU, Game Pak and controller simulation downloads contain 11, 9 and 9 bare-board files. The controller archive must match the [headless route tool](../../../tools/n64_routing/README.md) byte for byte.
