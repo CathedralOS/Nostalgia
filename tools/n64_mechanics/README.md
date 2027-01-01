@@ -55,3 +55,11 @@ tests and physical measurements alongside the screenshots.
 Run `../inspect/n64_inspect visibility` from the same review directory. Use an empty directory to avoid old PNGs. It builds each populated device independently and prints the rest transform, count, first 16 hits in scene millimetres and unit ray directions. If a board is exposed it saves the first view in `controller-exposure.png` or `console-exposure.png`. The sampled line passes through the image centre. A subpixel gap may appear only at high magnification. No aperture exemptions apply. This command reports observations and returns a process error for missing geometry, failed scans or failed file writes. Check the exposure count itself for the design decision.
 
 Use `detail` for the forehead, rear trigger and cable seat. Use `all` for the complete rotation and detail set. Keep the visibility scan independent as its image count depends on the current geometry.
+
+## Inspect the plotted copper
+
+Run `build/inspect/n64_inspect copper` after building the inspector. This mode needs no scene, capture directory or emulator. It constructs the controller, motherboard and cartridge boards, checks the model DRC and nominal connectivity, then emits and reopens Gerber copper and Excellon drill data in memory.
+
+The [diagnostic](copper.omg) samples connectivity at 25 and 10 µm. Each contact is one pad or one via on one copper layer. The command fails on a failed check or a change in contact or connected-component count between pitches. For a split net it reports the first open net ID. For unconnected copper it reports the first island's layer and grid coordinates. Layer indices follow Fabrica's board model with top, bottom, In1 and In2 numbered 0 through 3.
+
+The model assumes plated via barrels. Sampling can miss defects smaller than the grid. A pass says nothing about supplier process limits, component sourcing, signal integrity or correct circuit function. The controller's electrical board remains a simplified design with rectangular cuts. The separate fit gauge uses the reviewed mechanical contour.
