@@ -92,7 +92,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus001_power, nus001_reset | n64_power, n64_reset | n64_power, n64_reset |
 | nus001_power_link, nus001_reset_link | n64_power_link, n64_reset_link | n64_power_link, n64_reset_link |
 
-The CLI also writes two copper-free KiCad gauges using the modeled board outlines and mechanical drills. The motherboard uses the same 12 perimeter stations as the rendered board. The cartridge variant assumes a rectangular perimeter. Specify unclad FR-4 at the finished thickness. The separate [controller gauge](../../consoles/n64/hardware/board/reference/) preserves the reference arcs and carries its own license. A passing gauge DRC establishes neither a working circuit nor a tolerance relative to a physical donor.
+The CLI also writes two copper-free KiCad gauges using the modeled board outlines and mechanical drills. The motherboard uses the same 12 perimeter stations as the rendered board. The cartridge follows the [18-edge board profile](../../consoles/n64/hardware/board/layout/cartridge.omg) with its 64.50 mm tongue and 1.00 mm tip chamfers. Specify unclad FR-4 at the finished thickness. The separate [controller gauge](../../consoles/n64/hardware/board/reference/) preserves the reference arcs and carries its own license. A passing gauge DRC establishes neither a working circuit nor a tolerance relative to a physical donor.
 
 ### KiCad 9.0.2 verification
 
