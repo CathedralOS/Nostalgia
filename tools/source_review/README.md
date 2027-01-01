@@ -6,13 +6,13 @@ The scan also sees untracked source and Markdown files.
 
 ```sh
 omega build --offline --compare-tests --build-dir build/review tools/source_review/build.omg
-build/review/omega-program > ../nostalgia.tsv
+build/review/omega_source_review > ../nostalgia.tsv
 cd ../Silicon
-../Nostalgia/build/review/omega-program > ../silicon.tsv
+../Nostalgia/build/review/omega_source_review > ../silicon.tsv
 ```
 
-On Windows use the executable with the `.exe` suffix. Use the native output
-path printed by Omega if the SDK names it differently.
+On Windows use the executable with the `.exe` suffix. Older SDKs may name
+it `omega-program`. Use the native output path printed by Omega.
 
 ## Reading the report
 
