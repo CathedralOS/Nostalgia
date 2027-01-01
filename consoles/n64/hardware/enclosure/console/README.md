@@ -37,6 +37,17 @@ The compiler probes guide openings and floor thickness at 32 radial locations pe
 
 Joybus sockets use a common 48-point section and a 0.50 mm nominal cutter expansion. The aperture audit compares six connector envelopes against cutout dimensions. The Game Pak edge seats at Z = −35.5. Its 1.2 mm card fits a 1.6 mm slot. The separate expansion slot follows the access opening at Z = 57. The card has eight representative contact nets. Full connector pinouts, connector springs, RF-shield retention, LED light routing and component sourcing remain unverified. A passing DRC checks the authored subset only.
 
+### Rear connectors
+
+The [rear pocket cutters](../../../../../tools/n64_cad_compile/console/rear.omg) reserve a wall on both sides of the split before hollowing. A 2.20 mm web at each pocket floor has a smaller window for the plug nose. The jack face ends 0.60 mm inside the web so the PCB can drop into the open base vertically. The [board-mounted jacks and mating bodies](rear_io.omg) are fit envelopes. They do not yet include terminals, keys, latches or the power supply internals.
+
+| Connection | Pocket width × height | Floor Z | Window | Nose |
+|---|---|---|---|---|
+| Power brick | 94.40 × 27.40 | −76.80 | 14.00 × 8.00 | 12.50 × 6.50 |
+| A/V | 27.00 × 16.60 | −83.80 | 18.80 × 8.80 | 17.50 × 7.50 |
+
+All dimensions are proposed millimetres. The plug enters the jack by 3 mm with 0.25 mm side clearance and 0.35 mm at the end. The compiler checks 28 sections through the finished shells, including the window edges, backing web and case rim. The insertion checks also account for the rounded cutter corners and the transverse board offset. A passing fit does not establish electrical compatibility or mains safety.
+
 ### Game Pak assumptions
 
 The routed nine-footprint variant models nonvolatile storage without a coin cell. The simulator still supports separate battery-backed SRAM cartridges. A battery variant would require a different PCB and an isolated backup supply.
