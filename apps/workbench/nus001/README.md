@@ -4,14 +4,14 @@ The [workbench](workbench.omg) connects the [N64 hardware model](../../../consol
 
 ## Mechanical review
 
-Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [nine FCAD v2 assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
+Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [compiled FCAD v2 assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
 
 ```sh
 omega build --offline --build-dir build/nus001/export apps/workbench/nus001/export_build.omg
 build/nus001/export/nus001_export build/nus001/prototypes
 ```
 
-The [export CLI](export_cli.omg) writes nine individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, the controller D-pad, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
+The [export CLI](export_cli.omg) writes individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, the controller D-pad, stick, pivot, upper and lower bearing parts, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
 
 **Simulation Gerbers** contain reduced circuits for workbench checks. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
 
