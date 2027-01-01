@@ -136,6 +136,8 @@ Use `n64_inspect z-board` for the [unpowered rear PCB, Gerbers, cut sheet and wi
 
 Run [`../inspect/n64_inspect pins`](edge/README.md#check-the-four-donor-exports) with the CPU-03 schematic and three board exports. Use `GamePakPinTests::run` for the corresponding synthetic regressions.
 
+Run `../inspect/n64_inspect packages p6.d356` to [check a rigid lead pattern](../../consoles/n64/hardware/board/motherboard_reference.md#rigid-package-fit-on-the-reproduction) against the 280 CPU and RCP lands on the revision 03 reproduction. The proposed full-coverage gauge fails on both packages.
+
 Run [`../inspect/n64_inspect fingers`](edge/gauge/README.md) from a separate directory to generate the passive, two-sided 50-channel continuity coupon and its bench sheet. Pass a KiCad IPC-D-356A export to check the finished terminal geometry. Use [`../inspect/n64_inspect pressure`](edge/socket/README.md) for a separate proposed opposing spring pair, force estimates and limiting gauge dimensions.
 
 Run `../inspect/n64_inspect mating` from the review directory. It projects the fixture blades onto the dual-row card and checks measured drill strokes against the trial CPU routing. Read the [position map, voltage conflicts and survey limits](edge/README.md) before any fit trial. Keep both designs unpowered.
