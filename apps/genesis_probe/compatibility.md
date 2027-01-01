@@ -5734,8 +5734,9 @@ meet the two-sided check only earlier and 27 have no variation.
 
 These are rolling results across builds. There are now 1512 differing
 paths (1474 distinct payloads), 169 matches (163 payloads) and six
-stops. The results include earlier menu responses. PGA Tour Golf
-(PGA07 and PGA09) still needs a route out of the pro shop. In Syndicate
+stops. The results include earlier menu responses. For a later check
+that leaves the pro shop on both PGA Tour Golf revisions, see
+[golf shots and putting](#golf-shots-and-putting). In Syndicate
 `salvo` restored audio during the intro without demonstrating control.
 
 ## Team selection and live play
@@ -6368,6 +6369,62 @@ Only the two Worms images add to the [rolling comparison](#selected-results-afte
 There are now 1582 differing paths (1542 distinct payloads), 99
 matches (95 payloads), six early stops and 16 inputs outside the
 candidate set. The differences include menus and demos.
+
+## Golf shots and putting
+
+Use [the gameplay recordings](README.md#generate-the-regression-tapes)
+in export NTSC at interval 60. P1 change and first different picture
+are field numbers. Each comparison changes direction while keeping
+the button timings fixed. Both continuations start from power.
+
+| Game | Pair | Fields | P1 change | First different picture | Different pictures | Last varying PCM, Left and Right |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Arnold Palmer Tournament Golf, retail and Sega Channel Rev A beta | `stance` | 6000 | 2111 | 2160 | 65 of 100 each | 6000, 6000 |
+| Chi Chi's Pro Challenge Golf | `shore` | 5400 | 2221 | 2280 | 48 of 90 | 5400, 5400 |
+| Same, later approach | `shore-late` | 9000 | 6721 | 6780 | 34 of 150 | 9000, 9000 |
+| Jack Nicklaus' Power Challenge Golf | `english-turn` | 5400 | 2541 | 2580 | 48 of 90 | 4909, 5171 |
+| PGA Tour Golf, PGA07 | `sawgrass` | 9000 | 3731 | 3780 | 85 of 150 | 8962, 8928 |
+| PGA Tour Golf, PGA09 | `sawgrass` | 9000 | 3731 | 3780 | 84 of 150 | 8910, 8910 |
+| PGA Tour Golf III | `fairway` | 7200 | 3910 | 3960 | 54 of 120 | 6487, 6535 |
+| Same, fringe putt | `fringe` | 10200 | 7501 | 7560 | 39 of 170 | 9212, 9212 |
+
+* **Arnold Palmer** reaches the caddie with Start. Use A to advance
+  to the tee. The 24-field spacing of A presses from 2250 allows
+  repeated swings. At 6000 both revisions show shot eight with
+  68 yards remaining on Left and 93 on Right.
+* **Chi Chi's** shows water on Left while Right lands on grass.
+  At 3360 Left has 390 yards left and Right has 295. Both later
+  runs repeat `shore-right` through 5400. After the new direction
+  change, the landing messages at 7260 show water on Left and a
+  bunker on Right.
+* **Jack Nicklaus** starts with no club members. Down at 1300 selects
+  member creation. Advance with A and aim before the first swing at
+  English Turn. At 4920 both players have reached the fourth stroke
+  on the green, three feet from the pin on Left and 24 on Right.
+* **PGA Tour Golf** opens Play with C at 1210, confirms with A
+  and uses B for the swing, following the [Genesis manual](https://segaretro.org/images/e/e1/PGA_Tour_Golf_MD_US_Manual.pdf#page=3).
+  At 4920 the second stroke shows 140 versus 156 yards remaining
+  in PGA07 and 140 versus 170 in PGA09. Both PGA09 pictures are
+  black at 6000. At 6060 Left shows the putter and Right shows the
+  green grid. Both directions on both revisions play into hole two.
+* **PGA Tour Golf III** reaches the fifth stroke at 7200. Left
+  offers a fringe putt 34 feet from the cup. Right shows a ball in
+  the rough 41 yards away. Both `fringe` runs continue `fairway-left`
+  through 7200. C at 7320 closes shot selection. The later putts
+  differ and both runs reach the second tee by 10200.
+
+All 18 runs show varying PCM after the direction change and zero
+unmapped Z80 transfers. FM is active in every run. Arnold Palmer also
+uses PSG, Jack Nicklaus and both original PGA revisions use DAC,
+and PGA III uses both. Full rounds, persistence and audio accuracy
+remain open.
+
+Four images move out of the matching group. The three PGA images
+already had differences in the [rolling comparison](#selected-results-after-detune).
+Counting each image once gives 1586 differing paths (1546 distinct
+payloads), 95 matches (91 payloads), six early stops and 16 inputs
+outside the candidate set. Earlier results still include menus and
+demos.
 
 ## Remaining groups
 
