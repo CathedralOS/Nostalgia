@@ -426,6 +426,121 @@ alongside these sections. The near-frontal camera is particularly
 sensitive to lens depth. Keep the grip lengths tied to the physical
 survey. Neither grip tips nor photographs determine the web heights.
 
+### Transverse camber between the knuckles
+
+[The wing survey](#transverse-rise-through-the-outer-wings) and two flank
+heights do not rule out a trough across the crown. On
+[K5](https://github.com/CathedralOS/Nostalgia/tree/a67e9f2f), neighbouring
+meridians reach the correct heights to within 0.26 mm at both flanks,
+yet their slopes turn upward through 12.35° across a 2 mm span.
+The fit must constrain the crown between the two flanks.
+
+A family of circular sections uses seven scalar coefficients.
+At each even Z = 2, 4, …, 32 mm, section the archived upper in
+its stored frame. Isolate each wing at |X| > 36 mm and average
+the left and right limits. At |X| = 54 to 76 mm in 0.25 mm steps,
+retain only stations strictly more than 2.5 mm inside those
+limits. Average both upper Y hits and fit a circle by minimizing
+the squared vertical residuals at each Z. Fit the center X and radius
+as linear functions of Z and the highest Y as a quadratic. Round
+the coefficients and subtract 0.30 mm in Y to keep the existing
+landings. The mean departure of K5 from the unshifted arc at
+those 1,307 points is −0.324 mm.
+
+```text
+X₀ = 62.16 + 0.095 Z
+Y₀ = 30.15 − 0.16 Z − 0.0052 Z²
+R  = 44.2 − 0.605 Z
+Y  = Y₀ − R + √(R² − (|X| − X₀)²)
+```
+
+Before the Y shift, RMS error is 0.0354 mm over the even sections
+and 0.0345 mm over 1,232 additional sites on odd Z = 3, 5, …, 31.
+These compare the ideal arc with the mean of the two archived
+wings. At |X| = 65 the archived left and right heights differ by
+3.42–3.65 mm across odd Z = 3…23. Even after subtracting that
+local datum the two flank rises on each side differ from their
+mean by 0.201 mm RMS. The stored triangles cannot establish
+physical accuracy at the scale of the arc residuals.
+
+[The meridian builder](section.omg) evaluates the arc only within
+the free wing, blending in the original guide with cubic ramps at
+the lip, the end of the grip and the tangency with the bevel.
+The calculated surface does not change the key centers, split seam
+or underbody.
+
+[The camber test](../feature_checks.omg) holds out the odd Z
+rows 3…23 from the rise tests. At integer |X| = 55…75 mm on
+each side separately, take the top hit on the finished upper.
+Use each interior point to test a 2 mm transverse chord. A
+convex circular crown has no sag below this chord. Allow 0.05 mm
+for faceting, corresponding to a symmetric reversal of about
+5.7°. Missing rays fail. On 418 chords the worst sag in the archive
+is 0.010 mm. The old shell fails at X = −60 and Z = 23 with
+0.068 mm. The new shell has 0.010 mm maximum sag.
+
+The surface still turns too sharply on the inside edge of each
+grip. Keep the tangent directions at both ends of that return and
+shorten the cubic control arms where the return crosses the
+knuckle obliquely. [The loft](loft.omg) samples the new curve at
+one and two thirds on meridians 29 through 55, keeping the
+midpoint elsewhere. A trial with extra samples but unchanged
+control arms retained a 39° turn. Moving the knuckle guide in plan changed
+stock and did little to reduce the peak. Retain the guide.
+
+Use the [previous rise, slope and width probes](#transverse-rise-through-the-outer-wings)
+again and add longitudinal slopes and turns at the same coordinates.
+Take the latter on chords along Z. A positive transverse turn is a
+dip on the crown. Report the most negative turn too.
+
+| Upper grip measurement | K5 | Circular sweep |
+| --- | ---: | ---: |
+| RMS flank rise, even / odd Z, mm | 0.142 / 0.142 | 0.034 / 0.031 |
+| RMS width, 1.50 mm below crest, mm | 0.369 | 0.283 |
+| RMS transverse slope, inner / outer, degrees | 3.87 / 2.24 | 1.40 / 1.47 |
+| RMS longitudinal slope, degrees | 1.41 | 0.82 |
+| Peak positive transverse turn, degrees | 12.35 | 3.23 |
+| Peak negative transverse turn, degrees | −31.21 | −31.69 |
+| Peak absolute longitudinal turn, degrees | 14.54 | 8.91 |
+
+Repeat the 1 mm chord turns on an independently shifted grid.
+Step by 0.25 mm at Z = 3.125…30.875 and |X| = 50.125…75.875 with
+the same 2 mm margin from the archived sides. On these 9,940
+sites the number of positive transverse turns over 3° falls from
+643 to 0. Peak negative turn changes from −31.92° to −32.75°.
+The archive peaks at −19.75°. Inspect the inner edge and section
+radii before tooling. These are measurements of faceted geometry.
+
+The installed upper grows by 110 triangles and 44 welded vertices,
+to 30,598 triangles and 24,743 welded vertices. Volume increases
+by 16.40 mm³, about 0.017 g at 1.04 g/cm³. Repeat the 798
+normal exit probes above. The minimum is 2.166 mm and a path
+through the screw support measures 12.55 mm. For a wider check,
+start at |X| = 49.375, Z = 0.375 and advance by 1 mm up to
+78.375 and 37.375 respectively, keeping sites strictly more than
+1.50 mm inside the archived mean limits. The shortest of those
+1,728 exits falls from 2.127 to 2.108 mm near |X| = 54.375
+and Z = 10.375.
+
+The lower STEP and STL are unchanged. Rebake both assets because
+each half blocks light reaching the other. Projected blocked area
+on the upper remains 309.74 mm². One extra submicron-altitude
+triangle at the right screw support raises the count in the
+faceted STEP from 272 to 273. Its extra vertex lies within 3 nm
+of the former edge. The minimum altitude remains about 8 nm.
+Check import tolerances and inspect the cut faces before any CAM
+use.
+
+Retain the [raw registration checks](../../qualification/shape/metrology.omg).
+In the X = ±56 mm sections the two archived targets at Z = 2 mm
+are Y = 31.135 and 28.128 mm. A mirrored profile cannot satisfy
+both 0.45 mm budgets. The fitted Y rises from 29.095 to 29.274.
+Across Z = −14…2 mm the left RMS improves from 2.245 to 2.210 mm,
+while the right goes from 0.752 to 0.797 mm. Both still fail.
+RMS against their mean drops from 0.835 to 0.810 mm. The
+area-sampled blocked-pull count on the upper also rises from
+6 to 7 out of 85 even with the same blocked area across all faces.
+
 ### Longitudinal roll at the wing tips
 
 A plan view can conceal a flat spot in the last 16 mm. At |X| = 62 the
