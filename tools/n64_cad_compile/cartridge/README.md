@@ -5,6 +5,7 @@ Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 
 | Task | Start here |
 |---|---|
 | Change the capsule, roof, grooves or label pockets | [Body and tools](body.omg) |
+| Check insertion through the roof and guide | [Chute and withdrawal](chute.omg), [guide and hinge travel](../console/cartridge_guide.omg) |
 | Inspect the CPU J1 spring, toe and insertion sweep | [Terminal checks](terminals.omg), [mating dimensions and evidence](../../../consoles/n64/hardware/enclosure/console/edge/README.md) |
 | Move the screw seats or change the probes | [Assembly and release checks](assembly.omg) |
 | Change the mounting pattern | [Board drills](../../../consoles/n64/hardware/board/layout/cartridge.omg), [shared datums](../../../consoles/n64/hardware/enclosure/console/nus001_datums.omg) |

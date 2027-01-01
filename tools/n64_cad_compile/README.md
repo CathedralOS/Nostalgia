@@ -9,6 +9,7 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | Build a seated identification plate or a print transfer | [Front identification plate](console/apron/README.md) |
 | Change the power and reset mechanism | [caps, guides and lettering](console/controls/README.md), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
 | Change the RF shields and heat spreader | [shields.omg](console/shields.omg), [assembly](../../consoles/n64/hardware/enclosure/console/thermal.omg) |
+| Check side intake spacing and bent air passages | [louvers.omg](console/louvers.omg), [reference sections and limits](../../consoles/n64/hardware/enclosure/console/README.md#side-intake-pattern) |
 | Change the intake banks or EXT pocket | [underbody.omg](console/underbody.omg), [ext_bay.omg](console/ext_bay.omg), [base parts](../../consoles/n64/hardware/enclosure/console/base.omg) |
 | Change controller sockets or solder terminals | [Joybus compiler](joybus/README.md), [assembly and provenance](../../consoles/n64/hardware/enclosure/peripherals/joybus.md) |
 | Change the Controller Pak or J1 interface | [Carrier, card gauge, service cap and fit](pak/README.md) |
