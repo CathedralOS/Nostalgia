@@ -43,11 +43,18 @@ The [Maple controller](https://github.com/CathedralOS/Silicon/blob/main/buses/ho
 
 The [board](core/maple/maple.omg) selects the register window, neutral port A pad and synthetic identification text. The [bus](core/bus/memory_map.omg) supplies the RAM mirror and the vertical-out edge and retries failed lists at the same tick.
 
-## Other devices still on the board
+## Clock and modem
 
-| Area | Hardware to isolate or reuse | Board responsibility |
-| --- | --- | --- |
-| [RTC](core/devices/rtc.omg) and [modem](core/devices/modem.omg) | Identify actual clock, register and pin behavior separately from unimplemented probes | Select initial time and installed peripherals |
-| [System memory](core/bus/memory_map.omg) and [flash service](core/services/flash.omg) | Check physical flash behavior against Silicon memory devices. Audit CPU exceptions and queue effects against the existing SH-4 core. | Own address aliases, physical placement, boot entry, firmware buffers and service policy |
+The [AICA RTC](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/rtc/rtc.omg) counts seconds, carries fractional ticks across wrap and controls the write latch. The [board](core/devices/rtc.omg) supplies the initial date, 200 MHz guest rate and physical mirrors. A new timeline resets the tick origin and write latch while retaining seconds and phase.
+
+The [Rockwell startup model](https://github.com/CathedralOS/Silicon/blob/main/communications/rockwell/startup.omg) implements reset transitions, diagnostic result pairs and soft restart. The [slot](core/devices/modem.omg) owns regional identification, byte lanes, reset port mapping and the 50 ms stage interval in guest ticks. There is no line or data transfer model.
+
+## Board and service audit
+
+The [SH-4 core](https://github.com/CathedralOS/Silicon/tree/main/processors/sh4) owns instruction retirement, translation, exceptions, store queue contents and DMAC state. The [console](console.omg) orders grants, passes external interrupt levels, commits accepted channel 2 output and chooses when an unhandled service marker raises an illegal instruction. Zero-filled queues are an optional direct-entry assumption. The [memory map](core/bus/memory_map.omg) selects aliases, backing slices, device reset gates and launch-specific reads.
+
+The [flash service](core/services/flash.omg) intercepts a firmware call. It checks guest pages and partition permissions and updates a private image with one-way programming and whole-partition erase. There is no guest flash command port, busy state or physical erase timing in this path. The [existing flash devices](https://github.com/CathedralOS/Silicon/blob/main/memory/flash_nand.omg) have other command sets and geometry. A future physical flash model belongs in Silicon. Keep firmware partition policy and synthetic image contents here.
+
+Boot entry, [system initialization](core/services/system_init.omg), font and identity services, sector selection and capture options remain board or application policy. The physical enclosure and connector layout use the hardware workbench. These do not provide additional processor or device implementations.
 
 For each move, test device state and backing bytes independently, then test the board's mapping, timing, interrupt order and retry path. Compare native and Psi execution and replay the full previously verified disc set through normal composed scanout. Keep disc identities, captures and replay rows local.

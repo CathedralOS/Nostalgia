@@ -311,7 +311,7 @@ Setting `dc.padding.extended` **in addition** captures one more slot at `0x45C8`
 
 ### AICA real-time clock
 
-The [RTC](core/devices/rtc.omg) counts whole seconds in a wrapping 32-bit register. Each console starts at 2000-01-01 00:00 local time. To choose a different value, assign `dc.rtc = |rtc|::create(seconds)` before loading, using seconds since 1950-01-01 00:00 local time. Loading preserves the seconds and fractional phase and restores write protection. The console snapshot also preserves the enable bit and last sample tick.
+The [AICA RTC](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/rtc/rtc.omg) counts whole seconds in a wrapping 32-bit register. Each console starts at 2000-01-01 00:00 local time. To choose a different value, assign `dc.rtc = |rtc|::create(seconds)` before loading, using seconds since 1950-01-01 00:00 local time. Loading preserves the seconds and fractional phase and restores write protection. The console snapshot also preserves the enable bit and last sample tick.
 
 The clock advances once per 200 million guest ticks. It samples the retirement counter at each access and at the end of a run. Host time, pauses and time spent running another console have no effect. The two halves can straddle a second boundary. The model omits electrical uncertainty during rollover and battery discharge.
 
@@ -325,7 +325,7 @@ The functional model reports a timeout at the access instruction boundary. A sto
 
 ### Modem identification and reset
 
-The [modem slot](core/devices/modem.omg) exposes an identification window at physical `0x00600000–0x006003FF` and its image at `0x02600000` through the SH-4 address aliases. Byte reads select one of two fields by address bit 2. At offset 0 the region is 2 for the default `Rockwell336Us` profile and 1 for `Rockwell336Japan`. At offset 4 the high nibble identifies Rockwell and the low nibble selects 33.6 kbps, giving `0x10`. This pair repeats every eight bytes. The board never selects a profile based on the disc.
+The [modem slot](core/devices/modem.omg) connects the [Rockwell startup model](https://github.com/CathedralOS/Silicon/blob/main/communications/rockwell/startup.omg) and exposes an identification window at physical `0x00600000–0x006003FF` and its image at `0x02600000` through the SH-4 address aliases. Byte reads select one of two fields by address bit 2. At offset 0 the region is 2 for the default `Rockwell336Us` profile and 1 for `Rockwell336Japan`. At offset 4 the high nibble identifies Rockwell and the low nibble selects 33.6 kbps, giving `0x10`. This pair repeats every eight bytes. The board never selects a profile based on the disc.
 
 Set `board.modem` using `Profile` from `core/devices/modem.omg`. The selection survives loading a new executable. A successful load clears the reset latch and pending diagnostics. Snapshots retain both the profile and the diagnostic state.
 
