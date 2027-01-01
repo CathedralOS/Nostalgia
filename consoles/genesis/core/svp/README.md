@@ -2,7 +2,7 @@
 
 [Cartridge selection](../linear.omg) recognizes a 2 MiB image with the
 eight-byte `53 56 00 00 20 00 04 00` descriptor at byte `$1C8`. The
-[board](svp.omg) drives a [Silicon SSP1601](https://github.com/CathedralOS/Silicon/pull/167)
+[board](https://github.com/CathedralOS/Silicon/blob/main/cartridge/svp/svp.omg) drives a [Silicon SSP1601](https://github.com/CathedralOS/Silicon/pull/167)
 with a word-addressed program bus. Words below `$400` come from 2 KiB
 of instruction RAM. Execution starts at word `$400` in cartridge ROM.
 Power clears RAM. Reset restarts the DSP and clears the command
@@ -41,7 +41,7 @@ unverified.
 
 ## DSP ports
 
-The [controller](controller.omg) latches a word address followed by
+The [controller](https://github.com/CathedralOS/Silicon/blob/main/cartridge/svp/controller.omg) latches a word address followed by
 a mode. A blind transfer to a programmable port installs that pair
 for either reads or writes. A normal access uses the corresponding
 stream and updates the latch. ROM occupies words `$000000–$0FFFFF`,
@@ -53,5 +53,5 @@ Credit to Grazvydas Ignotas (notaz) for the
 [SVP documentation](https://notaz.gp2x.de/docs/svpdoc.txt) and to Tasco
 Deluxe for the original research. Port enables and backward steps
 also draw on [external register tests](https://github.com/jdesiloniz/svpdev/wiki/External-registers-behaviour).
-See the [synthetic checks](../../tests/svp.omg) and
+See the [board checks](../../tests/svp.omg), [device tests](https://github.com/CathedralOS/Silicon/blob/main/cartridge/tests.omg) and
 [local race results](../../../../apps/genesis_probe/compatibility.md#virtua-racing).

@@ -1,6 +1,6 @@
 # Cartridge backup memory and expansion registers
 
-[The device](sram.omg) models a low byte lane on a linear or banked
+[The device](https://github.com/CathedralOS/Silicon/blob/main/cartridge/storage/sram.omg) models a low byte lane on a linear or banked
 cartridge. The [Sega Genesis Software Development Manual, v2.0, p. 26](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=26)
 describes 8 KiB and 32 KiB of backup RAM on odd addresses in the
 $200000–$203FFF and $200000–$20FFFF windows, respectively.
@@ -12,7 +12,7 @@ also enables separate SRAM at power-on.
 
 The [RAM descriptor](https://www.plutiedev.com/rom-header) with
 `RA A0 20` specifies 16-bit RAM without a battery. The
-[linear decoder](linear.omg) accepts an even first address and an
+[linear decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) accepts an even first address and an
 inclusive odd last address in `$200000–$3FFFFF`. The window must fit
 128 KiB and start above both the declared ROM end and the image.
 Rejecting overlaps keeps the program visible even when an old header
@@ -33,7 +33,7 @@ save import nor export includes volatile memory.
 
 ## Lock-on cartridges
 
-The [MK-1563 board](lock_on.omg) places a 2 MiB ROM at zero.
+The [MK-1563 board](https://github.com/CathedralOS/Silicon/blob/main/cartridge/mappers/stacked.omg) places a 2 MiB ROM at zero.
 The connector receives the upper half of the cartridge select.
 At `$200000–$3FFFFF` an attached cartridge sees the original address
 and mirrors its ROM according to its own chip size. With no attachment,
@@ -71,7 +71,7 @@ sizes, arbitrary add-on boards and hot swapping are unverified.
 
 Some cartridges also supply contiguous ROM above `$3FFFFF`. Compare
 the [extended map in Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L870-L880).
-After checking the paged boards, the [decoder](linear.omg) accepts
+After checking the paged boards, the [decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) accepts
 an even-sized image over 4 MiB through 8 MiB if its Genesis header
 declares the entire image starting at zero. We exclude EP and RA
 save declarations because the extended save wiring is unknown.
@@ -83,7 +83,7 @@ board whose physical mirrors have not been measured.
 
 ## Fixed ROM chip selects
 
-The [split ROM decoder](split_rom.omg) selects a layout once at power.
+The [insertion check](split_rom.omg) selects a [split ROM layout](https://github.com/CathedralOS/Silicon/blob/main/cartridge/mappers/split_rom.omg) once at power.
 It keeps the source bytes intact. The CPU, undriven bus preview, VDP
 memory DMA and Z80 bank reads all consult the same mapping. A direct
 read from a file offset would be incorrect even inside the file.
@@ -230,7 +230,7 @@ August 17 Alt 1 tries to execute in the save window and stays on
 normal header detection. Both September 11 builds and the
 retail image already declare the 32 KiB chip.
 
-The [linear decoder](linear.omg) selects `$200000–$20FFFF` for the
+The [linear decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) selects `$200000–$20FFFF` for the
 32 KiB chip. The 64 KiB chip additionally decodes A16 and extends
 through `$21FFFF`. Neither needs a bank register. A word store updates
 one low byte. A read outside the window returns to the ROM mapping.
@@ -244,7 +244,7 @@ See the [controller and save checks](../../../apps/genesis_probe/compatibility.m
 
 CPU traces show five development images using writable space inside
 the padding of a 2 MiB dump. Both processors must go through the
-[cartridge decoder](linear.omg) there, including prefetch and DMA.
+[cartridge decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) there, including prefetch and DMA.
 An even first address in the parallel board table selects consecutive
 bytes on both lanes. The exclusive limit bounds this window, while
 the nonzero save length distinguishes it from volatile work RAM.
@@ -299,7 +299,7 @@ descriptor and remains an inference for the two earlier boards.
 
 ## Expansion registers
 
-[The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)
+[The cartridge mapping](linear.omg) selects an [expansion decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/expansion.omg)
 once at power. The 68000, external DMA and the Z80 bank see the same
 registers. A copy of the board retains the latch values. These volatile
 bytes stay separate from the persistent save buffer.
@@ -387,7 +387,7 @@ are enabled on those boards.
 
 ## Realtec cartridges
 
-The [Realtec decoder](realtec.omg) selects the final 8 KiB of a
+The [Realtec decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/mappers/realtec.omg) selects the final 8 KiB of a
 512 KiB ROM at power and board reset. This block repeats throughout
 the 4 MiB window, including the 68000 vectors. The game programs the
 two address lines below before enabling the rest of the ROM. The
@@ -412,7 +412,7 @@ TMSS boot ROM.
 
 ## SMW64 cartridge
 
-The [SMW64 board](smw64.omg) has a 1 MiB ROM. The lower 512 KiB
+The [SMW64 board](https://github.com/CathedralOS/Silicon/blob/main/cartridge/mappers/smw64.omg) has a 1 MiB ROM. The lower 512 KiB
 repeats once. The 68000 sees floating data at `$100000–$3FFFFF`.
 The upper 512 KiB supplies four 64 KiB windows at `$600000–$63FFFF`,
 all initially on the last page. A19 is ignored across `$6xxxxx`.
@@ -439,7 +439,7 @@ values still need confirmation on a physical cartridge.
 
 ## 64 KiB page selector
 
-The [Bank64 decoder](expansion.omg) uses four byte latches and a
+The [Bank64 decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/expansion.omg) uses four byte latches and a
 separate page selector. The Tenchi o Kurau III image has CRC-32
 `E833BC6E` and the stored and computed checksums `9490` and `8180`
 from the [Genesis Plus GX board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L137-L138).
@@ -491,7 +491,7 @@ on word writes still need hardware confirmation.
 ## Cartridge /TIME select
 
 The cartridge receives /TIME for accesses in $A13000–$A130FF.
-The [register model](expansion.omg) handles the following boards separately
+The [register model](https://github.com/CathedralOS/Silicon/blob/main/cartridge/expansion.omg) handles the following boards separately
 from save control and the Sega page mapper.
 
 * [Radica](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2126-L2187)
@@ -571,17 +571,17 @@ order. Copy the entire board to preserve an in-flight transaction.
 
 ### Codemasters and J-Cart
 
-The [port decoder](eeprom.omg) distinguishes the serial clock and data
+The [port decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/storage/eeprom.omg) distinguishes the serial clock and data
 writes at `$300000–$37FFFF` from the pad select at `$380000–$3FFFFF`.
 The former drives SCL from D1 and SDA from D0. Reads in that range
 still select ROM. In the upper window D7 returns SDA and a write to
-D0 changes TH for both [cartridge pads](jcart.omg). On a pad-only
+D0 changes TH for both [cartridge pads](https://github.com/CathedralOS/Silicon/blob/main/cartridge/storage/jcart.omg). On a pad-only
 board SDA stays high. Cricket boards have only the serial device.
 
 The caller supplies pressed-button masks with
 [`set_cartridge_pads`](../console.omg). The register at `$38FFFE`
 returns pad three on D0–D5, TH on D6 and pad four on D8–D13.
-The pads use the same [three-button lines](ports.omg) as P1 and P2.
+The pads use the same [three-button lines](https://github.com/CathedralOS/Silicon/blob/main/cartridge/storage/jcart.omg) as P1 and P2.
 They leave the expansion port alone.
 
 | Product | Initial stack | Header checksum | Pads | Serial device |
@@ -606,7 +606,7 @@ pad select, serial acknowledgments and a save round trip.
 
 ## ROM pages
 
-The [cartridge decoder](linear.omg) follows the
+The [cartridge decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) follows the
 [Sega mapper register layout](https://plutiedev.com/beyond-4mb).
 Power maps pages 0–7 in order across the 4 MiB window. The first
 512 KiB stays fixed. Odd byte writes at `$A130F3` through `$A130FF`
@@ -626,7 +626,7 @@ remain outside this model.
 
 ## Super Fighter cartridges
 
-[The SF decoder](super_fighter.omg) uses the six bytes from header
+[The SF decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/mappers/super_fighter.omg) uses the six bytes from header
 offset `$180`, image length and, for SF-001, the stored checksum.
 Power resets the bank, enable and lock latches. CPU reset keeps
 them. Bank writes use the supplied byte or low byte of a word in
@@ -668,8 +668,8 @@ measurements. The common save API transfers only the physical bytes.
 
 ## T-5740 cartridges
 
-The [board](t5740.omg) requires an 8 MiB Genesis image with product
-prefix `T-5740` at offset `$183` and `EP` at `$1B0`. The [ROM decoder](linear.omg)
+The [board](https://github.com/CathedralOS/Silicon/blob/main/cartridge/mappers/t5740.omg) requires an 8 MiB Genesis image with product
+prefix `T-5740` at offset `$183` and `EP` at `$1B0`. The [ROM decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg)
 shares its page table between 68000 reads, external DMA and the Z80.
 During startup it mirrors the low 32 KiB throughout the cartridge
 window until the third byte read in `$010000–$01FFFF` inclusive.
@@ -731,7 +731,7 @@ and [write](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/
 model. We have no hardware trace for the undriven upper lane. Standalone
 even-byte reads repeat the low byte and even-byte writes have no effect. Instruction fetches from SRAM stop.
 
-The [linear decoder](linear.omg) assumes a power-of-two device of at least 512 bytes at $200001 repeats across the selected 64 KiB bank, or across the upper 2 MiB when switched in. This approximates missing upper address lines. Other sizes and placements retain exact device bounds within the selected window.
+The [linear decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) assumes a power-of-two device of at least 512 bytes at $200001 repeats across the selected 64 KiB bank, or across the upper 2 MiB when switched in. This approximates missing upper address lines. Other sizes and placements retain exact device bounds within the selected window.
 
 The [console](../console.omg) owns 128 KiB of cartridge storage per
 instance. A persistent device uses up to 64 KiB of that buffer.

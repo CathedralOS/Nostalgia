@@ -2,6 +2,8 @@
 
 [GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear, Sega banked, [Super Fighter](core/SRAM.md#super-fighter-cartridges) or [T-5740 cartridge](core/SRAM.md#t-5740-cartridges). The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
 
+[Cartridge identification](core/linear.omg) selects a [Silicon cartridge](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) at insertion. The 68000, DMA and Z80 use its shared mapping. The board owns open-bus behavior and the interpretation of encoded instruction fetches.
+
 Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
 
 The [SVP cartridge](core/svp/README.md) adds an SSP1601 and
@@ -19,6 +21,8 @@ can latch the beam and request level 2 independently.
 
 For the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks)
 use a sibling Silicon checkout with the following support.
+
+* [Sound chips](https://github.com/CathedralOS/Silicon/blob/main/audio/README.md) and [cartridge wiring](https://github.com/CathedralOS/Silicon/blob/main/cartridge/README.md)
 
 * `memory/two_wire_eeprom.omg` and [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152)
 * [`processors/ssp1601`](https://github.com/CathedralOS/Silicon/pull/167)
@@ -82,7 +86,7 @@ interrupt was accepted. The idle clocks count toward master time only.
 * `run` stops on the first unimplemented instruction, privilege violation, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
 * A zero divisor dispatches vector 5 through the cartridge vector table. The 68000 pushes the return PC and status to the supervisor stack. An `RTE` resumes after the complete divide instruction.
 * `ILLEGAL` and invalid operands of NEGX, CLR, NEG, NOT, TST and TAS dispatch vector 4. The frame points to the faulting opcode. Stack writes to an empty expansion window are counted and discarded. The cartridge handler can install a new stack before using RAM.
-* The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](core/linear.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. [Lock-on boards](core/SRAM.md#lock-on-cartridges) use a separate cartridge select for the upper 2 MiB.
+* The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. [Lock-on boards](core/SRAM.md#lock-on-cartridges) use a separate cartridge select for the upper 2 MiB.
 * A complete [extended ROM](core/SRAM.md#extended-linear-rom) can drive the expansion window up to 8 MiB without page switching.
 * A linear cartridge can add [16-bit volatile RAM](core/SRAM.md#volatile-cartridge-ram) in the upper 2 MiB. The probe can explicitly select a 128 KiB window for development images with no memory descriptor.
 * The [Sega mapper](core/SRAM.md#rom-pages) switches seven 512 KiB banks in that window on cartridges up to 8 MiB. Each board keeps its own page selections.
@@ -103,8 +107,8 @@ The [video ports](core/video/VDP.md) support initialization before Mode 5, regis
 The scalar `step` and `run` paths advance every device after each instruction, interrupt entry and DMA stall. Three common cases use the same clocks with less arithmetic.
 
 * [VDP](core/video/vdp.omg) runs any active internal DMA first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
-* [YM2612](core/audio/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](tests/ym2612.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
-* [PSG](core/audio/psg.omg) counts tone toggles between writes. Each channel finishes its current interval before using a new reload. The noise register shifts on fixed divider boundaries or rising tone 2 edges, including when muted. [Sound tests](tests/psg.omg) compare all PSG fields against short advances that cross at most one divider edge.
+* [YM2612](https://github.com/CathedralOS/Silicon/blob/main/audio/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](https://github.com/CathedralOS/Silicon/blob/main/audio/ym2612_tests.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
+* [PSG](https://github.com/CathedralOS/Silicon/blob/main/audio/psg.omg) counts tone toggles between writes. Each channel finishes its current interval before using a new reload. The noise register shifts on fixed divider boundaries or rising tone 2 edges, including when muted. [Sound tests](https://github.com/CathedralOS/Silicon/blob/main/audio/psg_tests.omg) compare all PSG fields against short advances that cross at most one divider edge.
 
 ### Fixed-work measurements
 
@@ -144,9 +148,9 @@ build/genesis_raster/omega-program
 
 The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. The same [mirrors](core/video/VDP.md) apply to banked Z80 writes. Even-byte writes complete without changing the PSG. Reads still stop on the MC68000. The port works independently of the Z80 bus grant. See Genesis Plus GX for [MC68000 lanes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1449-L1459) and [Z80 lanes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/membnk.c#L276-L302).
 
-[The PSG](core/audio/psg.omg) advances with the board. Call `psg_sample(@g)` for the instantaneous unsigned sum of three tone channels and one noise channel, from 0 through 32,764. The stereo mixer uses a bipolar signal for each channel after its first volume write. The half-wave polarity, register latch, counters, noise state and fractional clocks survive checkpoint copies. A CPU-only reset advances the PSG through the reset cycles and preserves the registers.
+[The PSG](https://github.com/CathedralOS/Silicon/blob/main/audio/psg.omg) advances with the board. Call `psg_sample(@g)` for the instantaneous unsigned sum of three tone channels and one noise channel, from 0 through 32,764. The stereo mixer uses a bipolar signal for each channel after its first volume write. The half-wave polarity, register latch, counters, noise state and fractional clocks survive checkpoint copies. A CPU-only reset advances the PSG through the reset cycles and preserves the registers.
 
-[Tests](tests/psg.omg) cover lane selection, the `$175D` guest upload, fractional clock boundaries, stable reloads, attenuation, periodic and white noise and checkpoint replay. See [implementation sources](PROVENANCE.md) for timing and reset assumptions.
+[Board tests](tests/psg.omg) cover lane selection, the `$175D` guest upload and checkpoint replay. [Chip tests](https://github.com/CathedralOS/Silicon/blob/main/audio/psg_tests.omg) cover fractional clock boundaries, stable reloads, attenuation and both noise modes. See [implementation sources](PROVENANCE.md) for timing and reset assumptions.
 
 ## Z80 bus from the MC68000
 
@@ -182,7 +186,7 @@ first latched register and value. Separate I/O ports read $FF and
 discard writes.
 
 The [bank decoder](core/audio/sound.omg) gives the cartridge the
-first chance to respond. If the [expansion window](core/linear.omg)
+first chance to respond. If the [expansion window](https://github.com/CathedralOS/Silicon/blob/main/cartridge/slot.omg)
 at `$400000–$7FFFFF` is empty, Z80 reads return `$FF` and writes
 have no effect. The wait cost is unchanged. This follows the
 [default cartridge map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L361-L371)
