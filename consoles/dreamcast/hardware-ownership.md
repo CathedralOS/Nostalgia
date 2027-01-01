@@ -17,11 +17,13 @@ The board chooses the installed devices, memory sizes, connections and physical 
 
 [Holly](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/holly.omg) owns interrupt arbitration, status and mask words, channel 2 completion and sort DMA programming. Save [PVR DMA](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/pvr_dma.omg) with `system.pvr_dma` independently of the PowerVR2 registers. Enabled PVR DMA starts still fault. The [board](core/bus/video_ports.omg) selects the three register windows and supplies the launch profile's revision read overrides.
 
+The [sort engine](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/sort_dma.omg) prepares a link or packet edge. The [board](core/bus/sort_dma.omg) resolves one contiguous RAM window and commits that edge only on acceptance. The [SH-4](https://github.com/CathedralOS/Silicon/blob/main/processors/sh4/store_queue.omg) encodes little-endian queue bursts. [PowerVR2](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/vram.omg) writes alternating banks for queues, [direct DMA](core/bus/direct_dma.omg) and [sector transfers](core/gdrom/gd_read.omg).
+
 ## Other devices still on the board
 
 | Area | Hardware to isolate or reuse | Board responsibility |
 | --- | --- | --- |
-| [Sort DMA](core/bus/sort_dma.omg) and [channel 2](core/bus/direct_dma.omg) | Link decoding, transfer progress and striped memory writes | Connect the SH-4 DMAC, RAM and device ports in bus order |
+| [Channel 2](core/bus/direct_dma.omg) | Check length and count agreement at the Holly and SH-4 handshake | Select the RAM mirror, route the selected endpoint and acknowledge the SH-4 after success |
 | [G2](core/devices/g2.omg) and [AICA](core/devices/aica.omg) | Bus protection, wave DMA, channel and sample state, ARM reset, timer edges and interrupt lines around the Silicon ARM7DI and DSP | Schedule clocks, supply wave RAM and select launch assumptions |
 | [G1 and drive](core/gdrom/gdrom.omg) | Controller registers, packet phases, drive status, transfer handshakes and DMA completion | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
 | [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
