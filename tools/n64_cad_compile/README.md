@@ -44,7 +44,7 @@ do
 done
 ```
 
-`console` rebuilds both halves plus both caps and links. `controller` rebuilds the handset shells and fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. Each master produces one FCAD v2 Omega module, a binary STL and a faceted solid STEP. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+`console` rebuilds both halves plus both caps and links. `controller` rebuilds the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. Each master produces one FCAD v2 Omega module, a binary STL and a faceted solid STEP. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
 
 Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
@@ -64,6 +64,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus005_dpad | n64_ctrl_dpad | n64_ctrl_dpad |
 | nus005_stick, nus005_pivot | n64_stick, n64_pivot | n64_stick, n64_pivot |
 | nus005_gate, nus005_socket | n64_gate, n64_socket | n64_gate, n64_socket |
+| nus005_left_shoulder, nus005_right_shoulder | n64_ctrl_left_shoulder, n64_ctrl_right_shoulder | n64_ctrl_left_shoulder, n64_ctrl_right_shoulder |
 | nus001_power, nus001_reset | n64_power, n64_reset | n64_power, n64_reset |
 | nus001_power_link, nus001_reset_link | n64_power_link, n64_reset_link | n64_power_link, n64_reset_link |
 
