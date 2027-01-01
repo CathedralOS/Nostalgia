@@ -644,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 545 with `--gameplay`.
+output directory. It writes ten input files by default or 555 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -677,6 +677,11 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [Mega Games and Worms selections](compatibility.md#mega-games-and-worms-selections),
+use `storm-pack` for Alien Storm and `grid` for the main race in
+Super Monaco GP. In Worms compare `league` with `league-start` to
+check whether the teams have entered play.
 
 For [racing controls](compatibility.md#racing-controls), compare `gear-b`
 and `gear-c` in Top Gear 2 at interval 60. Check speed and lap count
