@@ -23,6 +23,14 @@ The finished [surface checks](../qualification/shape/deck.omg) trace a connected
 
 The [shape report](../qualification/shape/README.md) checks for non-neighbor crossings after every Boolean is complete. It also bounds the distance between selected opposing surfaces. A 1.90 mm shoulder depression introduced 18 inner wall crossings despite passing the deck and manifold checks. The current 0.82 mm depression retains the two returns and resolves all 18. Reducing the 78.8 mm outer station to 78.2 or 77.6 mm instead left the outer panel unsupported. Width discrepancies remain in the report.
 
+### Limits of the r5 construction
+
+[Panel sections](terraces.omg) combine product dimensions with the method that generates the surface. The last two rails are 0.36 mm apart and differ by 4.75 mm in commanded drop. A height clamp and the union with the depressed grip determine the exposed result. At X = ±52 mm the exported shell drops 5.55 mm across 4 mm. Its steepest 0.5 mm accounts for 4.35 mm of that drop. See [the section review](../review/README.md) for how to measure it. A continuous ledge can still have the wrong profile.
+
+A disposable run changed only the crown's outer coefficient from 1.82 to 3.00. The minimum return drop went from 1.006 to 2.106 mm on both sides. All 17 reach, bend and connectivity checks still passed and both archive rim errors remained unchanged. These checks detect missing geometry and interruptions. They cannot select a transition radius or a grip contour.
+
+Keep the revision, registered sections, intended edges and allowed error in the product. The missing Fabrica operation must construct adjoining surfaces from these inputs, preserving the chosen crease or tangent at each join. Derive the inside wall from the finished exterior and check it for folds. Reserve other sections for independent inspection. Do not infer a production tolerance from the historic FCAD.
+
 ## Shape constraints
 
 The two original fits disagree near the grip tips. After aligning the mean rim height, one corresponding pair of rows was reversed across the parting plane. At the right grip the upper tangent point sat at 10.257 mm and its lower neighbor at 10.4895 mm. The exterior appeared closed while an inward offset folded over itself. The compiler now orders those rows around the shared rim before subdivision. The 2.30 mm minimum constrains the control rows. Measure the resulting wall thickness independently.
@@ -30,6 +38,14 @@ The two original fits disagree near the grip tips. After aligning the mean rim h
 The independently fitted shoulder surface also intersected the side edges of the 140 × 60 mm PCB. [The shoulder alignment](shoulders.omg) constrains both halves at the shoulder stations. A 66.1 mm rear half-span replaces 65.5 mm to accommodate the wing at X = 68.5, Z = −44.5. At the ends of the rear 50 mm board edge it sets the top cage row to the board depth and the tangent row 7.50 mm farther back. The nominal 1.80 mm cavity offset follows this profile. Check the [finished clearances](../qualification/joints/README.md#pcb-perimeter) after all cuts. These changes deliberately modify the archived fit. Recheck shape against the actual target revision before cutting tooling.
 
 The shoulder buttons have a 24.5 mm inner radius. An earlier 25.4 mm pocket radius cut through the parting surface and left two detached slivers at X ≈ ±53 mm, Z ≈ −56 mm. The current 24 mm radius pocket extends beyond the rounded ends of the buttons. Check that every finished half has a single connected surface. A closed mesh with correctly paired edges alone can still contain several detached parts.
+
+### Rear openings
+
+In [1add206d](https://github.com/CathedralOS/Nostalgia/commit/1add206dbbfe6019289bb824074010ae467f0275) the uniform cap top dropped from 24.4 to 21.9 mm to clear the bottom of the PCB at 22.4 mm. The independent [pocket cutter](../controller_compile.omg) moved its ceiling from 24.4 to 24.8 mm. The nominal 2.9 mm difference is between tool and cap. The roof varies across the actual shell and is absent above part of the crescent. At X = +50 mm and Y = 23.2 mm a ray from the rear first hits the board at Z = −53.47 mm.
+
+Only 9.26 of 179.57 mm² of the [static cap](../../../consoles/n64/hardware/enclosure/controller/n64_controller_controls.omg) top projects under the nominal PCB on each side. That overlap needs clearance. Raising the whole cap would drive it into the board. The [rear sightline test](../../../apps/workbench/nus001/README.md#investigate-a-failed-scene-check) targets the two sloping PCB edges at rest.
+
+For a replacement, register the actual switch, pivot or guide, press direction, stroke and hard stops. Derive the cut and covering return together from the moving part and its tolerance envelope. Check retention, board clearance, shell clearance and sightlines through the full travel. Repeat on the individual exported parts. A raised outboard face with a recessed inboard tongue is one candidate for that trial.
 
 ## Face and grip reference
 

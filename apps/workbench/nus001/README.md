@@ -48,10 +48,25 @@ The [native view check](view_check.omg) emits review PNGs before reporting the f
 
 - Gate 13 prints a breakdown of every near and far overlap candidate. Check storage overflow and truncated queries before comparing counts. The old 64-entry search limit missed candidates in dense buckets. Part pair 4 and 8 includes motherboard and screw contacts. Pair 38 and 38 includes layers within the controller assembly. Opposed faces can indicate contact or interference. No overlap class passes automatically.
 - Gate 14 keeps the raw faceted-edge count. Read `COVERAGE` to verify that all five clearance and four closed-state rules ran. `SHELL_FACETS` separates the four shell parts for inspection. The [board review](view_review.omg) compares each flagged edge with the [KiCad-derived profile](../../../consoles/n64/hardware/board/controller_profile.omg) in its assembled pose. Each declared shoulder junction must appear exactly once with the correct part number, endpoints and turn. Missing, ambiguous or unexpected edges fail. The eight source corners on the original controller are deliberate changes in direction, including line-to-arc joints.
-- Gate 15 samples 1,144 rays. Zero board hits cannot guarantee occlusion from every angle. Inspect the shoulder-slot gap in `/tmp/n64_profile_ctrl_left.png`. An amber strip remains visible above the trigger in r5. Verify the exposed board edge and the trigger travel together before changing the relief.
+- Gate 15 aims 1,144 exterior rays at each protected part in the closed scene. Check `targets` and `missing` as well as hits. `GATE_15_CONTROLLER` repeats the scan on the isolated controller. The desk can block views from below.
+- `GATE_15_REAR` aims directly at the two sloping edges of the [registered board](../../../consoles/n64/hardware/board/controller_profile.omg) in the isolated controller. The [view adapter](view_review.omg) supplies two 28 × 4 grids from the board outline and thickness. [Fabrica](https://github.com/CathedralOS/Fabrica/blob/main/source/design/metrology/README.md#sightlines-to-a-protected-face) checks the first surface along +Z at each cell centre. A shell or cap has to intercept the ray before the target. Check validity, both PCB counts, misses and total coverage.
 
 On the NUS-005.r2 assets, the earlier partial scene scan counted 1,844 near and 4,366 far candidates. After correcting the bucket search and hash collisions, that same partial stream produced 2,017 near and 5,187 far candidates. The first 16 hits alone cannot characterize the scene. These results still require inspection of visibility, board artwork, component stacks and mating geometry.
 
 On r5, Gate 13 examined 168,653 eligible triangles in the assembled scene and found 9,948 near and 16,304 far candidate pairs. Neither scan reported lost storage, truncated queries, duplicate triangles or aligned coplanar pairs. The candidates include opposing contacts, close nonzero gaps and, in the far profile, depth-biased artwork. Keep the scene verdict blocked pending review. Pair counts alone cannot establish a count of physical intersections.
 
-All five clearance and four closed-state rules ran. Gate 14 recorded 7,456 raw edge warnings. Eight matched explicit board corners. Of the 7,448 outstanding, 2,456 belong to the controller upper and 1,157 to the lower. The smoothness screen includes designed edges and requires review of the actual face roles. Gate 15 found no board hits in 1,144 rays.
+All five clearance and four closed-state rules ran. Gate 14 recorded 7,456 raw edge warnings. Eight matched explicit board corners. Of the 7,448 outstanding, 2,456 belong to the controller upper and 1,157 to the lower. The smoothness screen includes designed edges and requires review of the actual face roles. The original Gate 15 found no hits in 1,144 rays aimed at the combined bounds of the motherboard and controller board.
+
+### Visibility on r5
+
+Run from the Nostalgia root with the [compiler setup](../../../tools/n64_cad_compile/README.md#toolchain). The program writes into `site` in its current working directory and saves additional views under `/tmp`. Use a separate output directory when preserving an earlier overview.
+
+```sh
+omega build --offline --build-dir build/view-check apps/workbench/nus001/view_check_build.omg
+mkdir -p build/view-review/site
+(cd build/view-review && ../view-check/nus001_view_check)
+```
+
+Expect exit 1 and `scene_checks=0` on the r5 assets. The revised bench scan returns six hits in 2,288 rays. Four hit part 38 on the controller. The two part 4 hits pass through the second cooling slot from the rear on each side. They land on the AV and power connector housings at Y = 21.95 mm, Z = −65.65 mm. Those housings share the motherboard ID. Keep the raw observations until the scene distinguishes those components.
+
+On its own the controller gives six part 38 hits in 1,144 rays, including two views hidden by the desk on the bench. The dedicated rear check reaches the PCB directly at 106 of 112 left samples and 104 of 112 right samples. Fourteen samples hit cover and none missed. Compare `/tmp/n64_profile_ctrl_left.png` with [the shoulder dimensions](../../../tools/n64_cad_compile/controller/README.md#rear-openings). The fixed caps share the upper shell ID. This test cannot distinguish their motion or prove clearance during a press.
