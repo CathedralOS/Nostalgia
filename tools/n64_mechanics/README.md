@@ -11,3 +11,37 @@ omega build --offline --build-dir build/n64-mechanics --compare-tests \
 This plan isolates the [console model](../../consoles/n64/hardware/enclosure/console/README.md) from emulator execution. The tests compare crown and shoulder slopes across transitions, triangulate the drilled substrate, check its dimensions, texture and four socket axes, and check six connector envelopes. The [Joybus tests](../../consoles/n64/hardware/enclosure/peripherals/joybus.md) also check the bored carrier, shroud, pin and split sleeve at their seated positions. Moving all four Joybus footprints by 0.20 mm must trip four clearance violations. The interpreter can take several minutes to triangulate the board.
 
 The hardware audit in `consoles/n64/hardware/tests_audit.omg` covers DRC, connectivity, assembly exports and decoded mesh bounds. The CAD compiler checks the post and screw cross-sections on the generated solids.
+
+## Inspect the assemblies
+
+Build the native [inspector](inspect.omg) from the same checkout and assets as
+the workbench. Use a clean output directory for each revision. The command
+overwrites the named PNG files in the current directory.
+
+```sh
+omega build --offline --build-dir build/inspect tools/n64_mechanics/inspect_build.omg
+mkdir -p build/review
+(cd build/review && ../inspect/n64_inspect all)
+```
+
+Use `reference` for the two matched controller views, `stick` and `face`
+for close views, `shell` for seven controller angles including the underside
+and rear shoulder, and `console` for six chassis views. The isolated assemblies
+omit the desk and connecting cable. The image names gray and blue identify
+the reference camera. The material stays the same in both.
+
+[Landmarks](landmarks.omg) pairs eight manually observed control centres
+with switch datums and estimated cap heights. The two 800 × 800 frames are
+[manette-n64.webp](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/manette-n64.webp)
+and [manette-n64-bleue.webp](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/manette-n64-bleue.webp).
+The [catalogue credits](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/src/data/photoCredits.json)
+identify the grey view as derived from Evan-Amos and the blue view as
+unattributed. The photographs are external review material. Neither assets
+nor design dimensions are generated from them.
+
+Compare the shell boundary, arches, ridge transitions and stick independently
+of the fitted controls. The original fits had 1.84 and 0.55 px RMS respectively.
+The grey camera hit the 1800 mm search limit, so treat it as close to an
+orthographic view with uncertain perspective. Pixel residuals cannot certify
+dimensional accuracy or mechanical fit. Keep measured sections, interference
+tests and physical measurements alongside the screenshots.
