@@ -1,4 +1,4 @@
-# Compile the two Joybus socket pairs
+# Compile the Joybus sockets and lead
 
 [CAD compiler](../README.md) · [Assembly, evidence and limits](../../../consoles/n64/hardware/enclosure/peripherals/joybus.md) · [Mechanics tests](../../n64_mechanics/README.md)
 
@@ -35,3 +35,18 @@ Require exit code zero and `N64_CAD_COMPILE_OK`. Keep the case halves with the m
 Each `build/n64_ports_{12,34}` master produces one faceted STEP, one STL and one FCAD asset. The grouped `build/n64_pins_{12,34}` files contain six terminal solids each in STL and FCAD. Individual STEP files follow `build/n64_p<port>_<pin>.step`, with port 1–4 and pin 1–3. All coordinates are assembled millimetres. The housing FCAD assets include local hemispherical visibility from the solid. This affects rendering only.
 
 Use `n64_inspect ports` from the [inspection utility](../../n64_mechanics/README.md) and inspect `socket.png` before and after installing reviewed FCAD modules. The [workbench check](../../../apps/workbench/nus001/view_check.omg) also probes the rendered insertion channel, bevel, carrier plane and centre pin separately. The [export CLI](../../../apps/workbench/nus001/export_cli.omg) writes the same four STL payloads under the `nus001_` prefix from the installed assets.
+
+## Export the controller lead
+
+Use the same build as above. Rebuild the compiler after installing new FCAD assets. Even in `all`, this test measures the installed parts that the workbench loads.
+
+```sh
+build/n64-compiler/n64_cad_compile harness
+```
+
+[Harness export](harness.omg) writes a binary STL and a faceted STEP for each of `build/n64_jacket`, `n64_plug_boot`, `n64_plug_grip`, `n64_plug_shroud` and `n64_plug_contact_{1,2,3}`. They share one assembled P1 coordinate system in millimetres. The controller end sleeve is a separate `controller` output, `build/n64_grommet`, in the local pad frame.
+
+- `NUS005_CORD` reports the 1,800 ± 0.20 mm free length interval, its polygonal length, 26.50 mm of extra seated length and the minimum bend bound. Inspect the [routing assumptions](../../../consoles/n64/hardware/enclosure/peripherals/joybus.md#laid-out-controller-lead) before altering these. The lower shell sets the bench pose. The solid sweep and workbench use the same 195 frames and 32-sided jacket profile. The jacket must have Euler characteristic 2, the plug boot 0. Each exported solid undergoes a non-neighbor triangle screen.
+- `P1_BOOT` measures surface separation across the nominal 0.040 mm radial bond line, requiring at least 0.015 mm. The controller sleeve has a nominal line fit on the jacket, with the same polygon clocking. Check the sleeve against both shell halves via the controller compiler.
+- [Installed clearance](installed.omg) decodes and welds the shading seams of each FCAD surface. `JACKET_CLEARANCE` checks the complete jacket against both pairs of socket housings, both case halves of each device, both shoulder keys and the Pak body. The minimum is 0.50 mm. Search stops at 1.50 mm. A failure prints a witness or `invalid_asset`. Surface separation cannot rule out complete containment.
+- These are stationary fit models. The grip is a solid overmould envelope and each split spring represents the seated shape. No internal conductors, solder terminations, contact load, gravity solution or electrical continuity are implied.

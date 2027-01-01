@@ -10,6 +10,8 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | Change the RF shields and heat spreader | [shields.omg](console/shields.omg), [assembly](../../consoles/n64/hardware/enclosure/console/thermal.omg) |
 | Change the intake banks or EXT pocket | [underbody.omg](console/underbody.omg), [ext_bay.omg](console/ext_bay.omg), [base parts](../../consoles/n64/hardware/enclosure/console/base.omg) |
 | Change controller sockets or solder terminals | [Joybus compiler](joybus/README.md), [assembly and provenance](../../consoles/n64/hardware/enclosure/peripherals/joybus.md) |
+| Change the Controller Pak or J1 interface | [Carrier, card gauge, service cap and fit](pak/README.md) |
+| Export the stationary controller lead and P1 plug | [Jacket, boot and plug](joybus/README.md#export-the-controller-lead) |
 | Change the Game Pak housing | [Cartridge compiler, fit and evidence](cartridge/README.md) |
 | Change the Game Pak guide or dust doors | [cartridge_guide.omg](console/cartridge_guide.omg), [door extrusion](../../consoles/n64/hardware/enclosure/peripherals/nus01_door.omg) |
 | Change the trident housing | [controller_compile.omg](controller_compile.omg), [shape, mating and gauges](controller/README.md) |
@@ -53,7 +55,7 @@ do
 done
 ```
 
-`console` rebuilds both RF shields, the spreader, the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. Each master produces one FCAD Omega module, a binary STL and a faceted solid STEP. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+`console` rebuilds both RF shields, the spreader, the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, the [expansion cover](console/expansion/cover.omg), both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. `harness` exports the laid-out cable and plug. Run it after installing the new FCAD assets so the seating checks use the delivered parts. Each master produces one FCAD Omega module, a binary STL and a faceted solid STEP. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
 
 Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
@@ -76,6 +78,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus001_pins_{12,34} | n64_p{1…4}_{1…3} | n64_pins_{12,34} |
 | nus001_guide, nus001_dust_leaf | n64_guide, n64_dust_leaf | n64_guide, n64_dust_leaf |
 | nus01_front, nus01_rear | n64_cart_front, n64_cart_rear | n64_cart_front, n64_cart_rear |
+| nus001_expansion | n64_expansion | n64_expansion |
 | nus004_body, nus004_cap, nus004_card | n64_pak_body, n64_pak_cap, n64_pak_card | n64_pak_body, n64_pak_cap, n64_pak_card |
 | nus005_grommet | n64_grommet | n64_grommet |
 | nus005_paddle | n64_paddle | n64_paddle |

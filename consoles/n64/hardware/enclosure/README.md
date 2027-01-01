@@ -6,6 +6,7 @@ Start with the [console assembly notes](console/README.md) and the [controller n
 |---|---|
 | `n64_primitives.omg` | Shared `N64MeshPool` buffers & zero-alloc primitive helpers |
 | `n64_mesh.omg` | Top-level N64 studio assembly (console + internals + controller + cart + PVM CRT + cables) |
+| [turned_mount.omg](turned_mount.omg) | Socket-head screws and turned stock for the Game Pak and Controller Pak |
 | [`assets/`](assets/) | Generated FCAD meshes for the console and controller shells |
 | [`console/`](console/) | `NUS-001` console shell emitter, top-deck surface helpers, buttons, front badge & Expansion Pak bay |
 | [`controller/`](controller/) | `NUS-005` trident controller assembly, 3-point bench grounding, face buttons, D-pad, analog stick & L/R/Z triggers |
