@@ -33,11 +33,14 @@ Silicon owns [voice registers](https://github.com/CathedralOS/Silicon/blob/main/
 
 The main bus and sound bus use the same [little-endian RAM accesses](https://github.com/CathedralOS/Silicon/blob/main/memory/little_endian.omg). Keep the decoded offsets, mirrors and physical windows in the board. The board checks quadword permissions and guest alignment before requesting a two-word transfer.
 
+## GD-ROM
+
+The [Sega Packet Interface](https://github.com/CathedralOS/Silicon/blob/main/storage/gdrom/gd_spi.omg) owns task registers, PIO and DMA phases, the six packet words and the interrupt latch and mask. Save the pending packet and PIO cursor in `gd.drive`. The [port](core/gdrom/drive_port.omg) maps Holly external bit zero and supplies the existing ready-medium status for a complete window. [Sector windows](core/gdrom/gd_stream.omg) and [firmware calls](core/gdrom/gd_service.omg) remain board services.
+
 ## Other devices still on the board
 
 | Area | Hardware to isolate or reuse | Board responsibility |
 | --- | --- | --- |
-| [Drive](core/gdrom/gd_spi.omg) | Packet phases, status, transfer handshakes and interrupt output | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
 | [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
 | [RTC](core/devices/rtc.omg) and [modem](core/devices/modem.omg) | Identify actual clock, register and pin behavior separately from unimplemented probes | Select initial time and installed peripherals |
 | [System memory](core/bus/memory_map.omg) and [flash service](core/services/flash.omg) | Check physical flash behavior against Silicon memory devices. Audit CPU exceptions and queue effects against the existing SH-4 core. | Own address aliases, physical placement, boot entry, firmware buffers and service policy |
