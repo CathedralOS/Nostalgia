@@ -24,14 +24,15 @@ Measure from the substrate. The epoxy starts at 0.15 mm and retains the existing
 
 The [authored trunks](nus_fabrica_pcb.omg) originally placed 97 plated drills in solderable lands. One more annulus reached U3.6. Net checks and ordinary DRC passed because the copper shared a net. Solder could still drain down a barrel. The [pin audit](layout/packages_test.omg) retains this intermediate geometry as a negative control.
 
-| Nominal copper under a terminal | Originally over a drill | Original minimum | After fan-out |
+| Nominal copper under a terminal | Over a drill before fan-out | Before fan-out minimum | After fan-out |
 | --- | ---: | ---: | ---: |
 | IC heel tangent to toe, 0.690 × 0.400 mm | 36 of 72 | 0.205314 mm² | 0.276000 mm² |
-| Electrolytic contact on the existing land | 16 of 20 | 0.709314 mm² | 0.780000 mm² |
+| 5 mm electrolytic, flat contact | 6 of 10 | 1.343064 mm² | 1.413750 mm² |
+| 6.3 mm electrolytic, flat contact | 10 of 10 | 1.668064 mm² | 1.738750 mm² |
 
-[Fabrica's local escape](https://github.com/CathedralOS/Fabrica/blob/main/source/pcb/README.md#move-routing-vias-off-surface-lands) shifts those 98 routing vias. It retains 112 Ø0.300 mm drills, their 0.200 mm annular rings, all 165 pads, 131 trunk traces and three zones. The 119 extensions are 1.00–1.30 mm long. A new feeder uses 0.400 mm width by default. An arriving track supplies its own width. The minimum gap from the edge of any plated land to any rectangular pad is 0.250 mm over 18,480 checked pairs. Allow for mask expansion and registration errors in a fabrication review.
+[Fabrica's local escape](https://github.com/CathedralOS/Fabrica/blob/main/source/pcb/README.md#move-routing-vias-off-surface-lands) shifts those 98 routing vias. It retains 112 Ø0.300 mm drills, their 0.200 mm annular rings, all 165 pads, 131 trunk traces and three zones. The 119 extensions are 1.00–1.40 mm long. A new feeder uses 0.400 mm width by default. An arriving track supplies its own width. The minimum gap from the edge of any plated land to any rectangular pad is 0.250 mm over 18,480 checked pairs. Allow for mask expansion and registration errors in a fabrication review.
 
-The original pin schedule follows. The assembled board has zero via hits on those feet. The electrolytic lands still fall short of the proposed heel and toe extents. Nominal support alone does not qualify those packages or the solder process.
+The original pin schedule follows. The assembled board has zero via hits on those feet. The [electrolytic lands](#ce1ce10-seated-aluminium-cans) cover the proposed heel and toe extents. Nominal support alone does not qualify those packages or the solder process.
 
 | Device | Pins over vias in the negative control |
 | --- | --- |
@@ -153,19 +154,23 @@ kicad-cli pcb drc --refill-zones --all-track-errors --severity-error -o default.
 
 ## CE1–CE10 seated aluminium cans
 
-**The current CE land pattern blocks manufacturing release.** [Layout](layout/passives.omg) retains all twenty rectangular 1.20 × 1.20 mm pads at ±2.00 mm and the existing netlist. Pin 1 faces positive board Y. CE1–8 serve V12_AV and CE9–10 serve VDD33. The marked cathode faces ground. Each 0.65 × 0.15 mm terminal bears across 1.20 mm of copper, giving 0.780 mm² of gross overlap and 0.275 mm side margin. The proposed case drawings leave metal unsupported at both ends.
+The [simulation layout](layout/passives.omg) keeps the existing case centres and electrical nets. Pin 1 faces positive board Y. CE1–8 serve V12_AV and CE9–10 serve VDD33. The marked cathode faces ground. The earlier 1.20 × 1.20 mm lands at ±2.00 mm left only 0.780 mm² under a 0.65 mm wide tab, even after moving the vias. The old placement remains a negative control. Both continuity and ordinary DRC passed with that shortfall.
 
-| Design group | Case Ø × H | Carrier | Heel–toe radii | Unsupported heel / toe | Reference pad length × width and pitch |
+| Design group | Case Ø × H | Carrier | Heel–toe radii | Land length × width on pitch | Nominal heel / toe margin |
 | --- | --- | --- | --- | --- | --- |
-| CE3–6, CE8, 33 µF | 5 × 5.4 | 5.30 square | 0.75–3.25 | 0.65 / 0.65 | 3.0 × 1.6 on 4.4 |
-| CE1–2, CE7, CE9–10, 100 µF | 6.3 × 7.7 | 6.60 square | 0.90–3.90 | 0.50 / 1.30 | 3.5 × 1.6 on 5.4 |
+| CE3–6, CE8, 33 µF | 5 × 5.4 | 5.30 square | 0.75–3.25 | 3.0 × 1.6 on 4.4 | 0.05 / 0.45 |
+| CE1–2, CE7, CE9–10, 100 µF | 6.3 × 7.7 | 6.60 square | 0.90–3.90 | 3.6 × 1.6 on 5.3 | 0.05 / 0.55 |
 
-[Via escape](#via-bearing-surfaces) restored the full 0.780 mm² of nominal bearing on all twenty terminals. Sixteen Ø0.30 mm drills previously reduced bearing to 0.709314 mm² on those terminals. The unsupported heel and toe extents in the table still apply. Confirm a revised footprint, solder fillet and process on real packages before release.
+The large reference pattern at 3.5 mm on 5.4 mm pitch starts 0.95 mm from centre and misses 0.05 mm of the proposed heel. Extend its inner edge by 0.10 mm while keeping the 4.45 mm outer reach. The small drawing already covers its heel. Both rectangular patterns leave 0.475 mm per side of the terminal. The KiCad courtyard uses the bounding box of each reference polygon, 5.8 × 7.9 and 7.1 × 9.4 mm respectively. Each allows 0.25 mm beyond the carrier and the copper toes. The [assembly](../enclosure/console/motherboard.omg) keeps the original case dimensions and emits the actual board lands beneath the tabs.
+
+The [package tests](layout/packages_test.omg) reopen top copper, mask and paste Gerbers and require the twenty land rectangles at their actual board positions. Paste uses the copper dimensions and the mask opening expands by 0.075 mm per edge. The [via escape](#via-bearing-surfaces) moves the plated barrels independently of the terminal centres. CE2 through CE4 share two front-side traces, tapped 2.00 mm either side of the common case row. Individual taps start on the actual pad centres. KiCad 10.0.9 DRC with refilled zones, all track errors and default settings reports zero errors and zero unconnected pads on this simulation layout.
+
+The 0.05 mm heel reserve is nominal. Relative placement, terminal forming and etch variation can exhaust it. Qualify these dimensions, corner form, polarity, paste volume, mask registration and solder fillets with the chosen supplier and assembler. This is an unpowered geometry and interconnect study.
 
 All dimensions are millimetres. The two Nichicon case families come from KiCad's [5 × 5.4](https://github.com/KiCad/kicad-footprints/blob/7ebfa6b23cc292a56f751b7b5f4a0e12eeef69dd/Capacitor_SMD.pretty/CP_Elec_5x5.4.kicad_mod) and [6.3 × 7.7](https://github.com/KiCad/kicad-footprints/blob/7ebfa6b23cc292a56f751b7b5f4a0e12eeef69dd/Capacitor_SMD.pretty/CP_Elec_6.3x7.7.kicad_mod) roundrect footprints with R0.25 corners. [Small STEP](https://github.com/KiCad/kicad-packages3D/blob/b8b3cfdfad88ba66f21002b3de51dc6f7d55ba5a/Capacitor_SMD.3dshapes/CP_Elec_5x5.4.step) and [large STEP](https://github.com/KiCad/kicad-packages3D/blob/b8b3cfdfad88ba66f21002b3de51dc6f7d55ba5a/Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.step) are © 2018 KiCad StepUp, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) with its electronic-design exception. Only measurements enter the new section model.
 
 - In both files compare vertices 22, 24, 66 and 639 for the heel roll and bead. The bead centres lie 1.800 and 2.248 above the seating plane. Vertex 1238 fixes the lid and polarity chord. Vertices 283, 293, 412 and 422 bound the shaped carrier.
 - Vertices 720, 815, 955, 1090, 1112 and 1122 and surfaces 1077 and 1159 bound the terminals. The measured inner end is the half-round centre minus R0.325. The mesh uses a rectangular heel envelope. Bearing excludes the entire half-round.
-- Add 0.035 copper to the STEP heights for the board-relative stack. The 7.5 and 10.5 placement heights are retained limits. The [assembly test](layout/packages_test.omg) checks projected case and terminal boxes against top-side footprint bodies, including other carriers. It does not establish trace, hole, shielding or case clearances. The display simplifies small carrier corner radii and omits the 0.2/0.5 high corner ears above the flat 0.65 carrier seat.
+- Add 0.035 copper to the STEP heights for the board-relative stack. The 7.5 and 10.5 placement heights are retained limits. The [assembly test](layout/packages_test.omg) checks the proposed courtyards against the other top-side footprint rectangles. Verify the shielding and case clearances independently. The display simplifies small carrier corner radii and omits the 0.2/0.5 high corner ears above the flat 0.65 carrier seat.
 
 As a cross-check, [OpeN64 C28](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64.kicad_pcb#L1230) specifies 33 µF / 25 V with another case and 1.75 × 3.25 pads on 5.09 pitch. This comparison does not establish interchangeability. Choose orderable parts for ripple, temperature, life and rail derating, then revise and reroute lands using the selected manufacturer drawings. Repeat copper, mask, stencil, height and seating checks before release.
