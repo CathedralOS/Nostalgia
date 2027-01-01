@@ -49,6 +49,23 @@ For the labelled counterexample, use Nostalgia `656974ed` with only `controller/
 
 The historical solid satisfied the local height checks at 36, 48 and 60 mm. Its outer drop reverses sign before the end. Keep the [geometry checks](../controller/README.md) and full qualification alongside this review. The rail test alone cannot establish a connected sharp edge or physical fidelity.
 
+## Advisory section shape
+
+`SCOPE reach only` identifies what a passing exit status establishes. Each `ADVISORY` row reports the shape across one fixed X section on the left or right. These measurements have no pass threshold and do not affect exit status or qualification. All distances are in millimetres.
+
+The driver takes the greatest Y on the finished mesh every 0.125 mm along Z from `center_z − 2` to `center_z + 2`. The four centers lie on that sampling grid near the front break. [Fabrica](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/reference/README.md#measure-a-local-drop) compares the initial and final heights (`drop_4mm`) to the largest fall across any four intervals (`peak_0.5mm`). The output includes the midpoint of that steepest span and its share of the full drop. A missing or invalid section has no measurement. A nonpositive total has no percentage.
+
+| Absolute X | Center Z | r2 peak share L / R | r5 peak share L / R |
+| ---: | ---: | ---: | ---: |
+| 48 | −4.625 | 80.07% / 80.07% | 79.95% / 79.95% |
+| 52 | −5.125 | 78.46% / 78.46% | 78.34% / 78.34% |
+| 56 | −5.875 | 74.31% / 74.31% | 73.48% / 73.48% |
+| 60 | −7.250 | 69.03% / 69.03% | 70.73% / 70.70% |
+
+The r5 return passes the reach regression. Its front lip remains almost as abrupt as r2. At X = ±52 the r5 shell drops 5.55 mm in total, including 4.35 mm in one 0.5 mm span. A separate comparison to the [historical upper](../controller/README.md) at `ee3d767e` found total drops of 5.40 and 5.34 mm with local peaks of 1.44 and 1.50 mm. The endpoint drops alone hide that difference.
+
+For that experiment the archive was aligned in X and Z by a least-squares rigid fit of the eight projected openings for the D-pad, Start, A, B and four C buttons. Opening centroids used a 0.5 mm X by 0.125 mm Z grid, with an RMS fit residual of 0.253 mm. This alignment applies only to that comparison. The CLI uses the supplied coordinates directly. The archive is uncalibrated, the two sides differ and the sample grid can miss narrow features. Measure independent donor sections before specifying tolerances.
+
 ## Side returns
 
 From Z = −21 to −29 mm the direction of the ledge changes. The [return check](https://github.com/CathedralOS/Fabrica/blob/main/source/design/metrology/README.md#trace-a-return-along-a-side-wall) now follows the corner toward the cord. At each Z it compares the heights on three rails 1 mm apart along X. It requires a drop of at least 0.72 mm between deck and foot and at least 0.22 mm more drop than in the preceding millimetre on the deck. A sloped grip alone can give a large drop while showing little change in slope.
