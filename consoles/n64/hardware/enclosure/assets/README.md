@@ -6,6 +6,7 @@ Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_ca
 | --- | --- | --- |
 | NUS-001 case | [Lower](n64_console_bottom_asset.omg) | [Upper](n64_console_top_asset.omg) |
 | NUS-005 controller | [Lower](n64_ctrl_lower_asset.omg) | [Upper](n64_ctrl_upper_asset.omg) |
+| NUS-005 shoulders | [Left](shoulders/n64_ctrl_left_shoulder_asset.omg) | [Right](shoulders/n64_ctrl_right_shoulder_asset.omg) |
 | Console switch caps | [Power](n64_power_asset.omg) | [Reset](n64_reset_asset.omg) |
 | Separate links under the deck | [SW1 power](n64_power_link_asset.omg) | [SW2 reset](n64_reset_link_asset.omg) |
 
