@@ -6540,6 +6540,84 @@ to 1598 differing paths (1558 distinct payloads), 83 matches
 (79 payloads), six early stops and 16 inputs outside the candidate
 set. Differences include menus and demos.
 
+## Strategy turns and campaign saves
+
+The [3600-field follow-up](#reproducing-the-six-stops) can back out
+of a scenario with B or leave a game running with zero human players.
+Start from blank saves on export NTSC with one controller. Run
+[`--pairs` and `--review`](README.md#capture-paired-recordings-in-a-batch)
+at the same interval. The pair column gives the common filename
+prefix followed by the two suffixes in order. P1 is the first field
+where the controller changes between recordings.
+
+| Image | Pair | Fields | Interval | P1 | First different picture at field | Different pictures |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Liberty or Death | `congress` left / right | 4920 | 60 | 3450 | 3900 | 18 of 82 |
+| Same, district orders | `ticonderoga` up / idle | 11520 | 120 | 7110 | 7320 | 36 of 96 |
+| Genghis Khan II | `onon` transfer / return | 6600 | 60 | 3450 | 3480 | 53 of 110 |
+| Same, later orders | `policy` left / right | 6720 | 60 | 4920 | 5520 | 21 of 112 |
+| New Horizons | `lisbon` left / right | 9600 | 120 | 7870 | 7920 | 15 of 80 |
+| Same, waterfront | `quay` left / right | 12000 | 120 | 10020 | 10080 | 17 of 100 |
+| Romance of the Three Kingdoms III | `beiping` personnel / military | 6960 | 120 | 3430 | 3600 | 28 of 58 |
+| Nobunaga's Ambition | `owari` left / right | 8760 | 120 | 4830 | 5880 | 25 of 73 |
+| Operation Europe | `allied` attack / move | 11520 | 120 | 8050 | 8160 | 29 of 96 |
+| Aerobiz | `tokyo` left / right | 12960 | 120 | 11300 | 11400 | 14 of 108 |
+| Aerobiz Supersonic, setup only | `rome` left / right | 14640 | 120 | 12400 | 12480 | 19 of 122 |
+
+* Liberty or Death allocates 0 or 100 to regiments in Congress.
+  In the separate district run both reach Ticonderoga on July 1,
+  1775. The extra Up taps lead to borrowing. The first loan raises
+  funds from 187 to 297. The other branch selects parade officers.
+* Genghis Khan II takes five points from the first labor row. Down
+  moves those points to the second row, leaving 5 and 65 in place
+  of 10 and 60. The policy pair accepts the same initial orders
+  before changing the allocation on the next screen.
+* In New Horizons, decline renaming João and finish the tavern
+  conversation. Both waterfront tapes repeat `lisbon-left` through
+  9600, walk south and then take opposite paths along the shore.
+* Romance starts with one player in Beiping. A single Down input
+  leads to choosing an officer to search while the other branch
+  requests a military destination. In Nobunaga the left run saves
+  in spring 1560. The right run taxes the province and reaches a
+  summer battle in Mino.
+* Operation Europe selects one player and assigns staff. On the
+  May 10 map the attack order reports no enemy regiment. Move
+  asks for a target. Unit movement and combat remain unverified.
+* Aerobiz selects a human player and Tokyo, passes the business
+  plan and reaches route selection. The origin and destination
+  prompts react to the cursor. No operating route was verified.
+  Supersonic reaches Rome and then the home base picker for the
+  next airline. One branch selects Karachi. Keep this as setup.
+
+### Reloading Beiping and Owari
+
+Run [two independent series](README.md#generate-the-regression-tapes)
+per game, interval 120 and 288000000 instructions each. Both
+recordings have identical inputs after power-on for the second
+boot. Only the save branch confirms the slot before that boot.
+
+| Image | Pair | Fields | P1 | Reload before field | Bytes restored | Different pictures |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Romance III | `beiping` save / empty | 8280 | 4060 | 5401 | 32768 | 25 of 69 |
+| Nobunaga | `owari` save / empty | 11280 | 6020 | 7801 | 8192 | 32 of 94 |
+
+In Romance III open [Options with Start](https://segaretro.org/images/b/b4/Romance_of_the_Three_Kingdoms_III_MD_US_Manual.pdf#page=5),
+then select Stop and Save. Field 6840 shows scenario 1, January 189
+and Gongsun Zan on the saved branch. The campaign resumes and
+requests a move destination. In Nobunaga field 9120 shows slot 1
+in spring 1560. Loading it leads to the invasion prompt. Both
+controls report no saved data at those same checkpoints. Only
+cartridge storage crosses the power cycle. Other slots, later
+campaigns and external file persistence remain untested.
+
+All 22 ordinary runs have varying PCM in the final field and no
+unmapped Z80 accesses. These checks leave sound accuracy open.
+Counting each of the eight paths once brings the
+[rolling comparison](#selected-results-after-detune) to 1606
+differing paths (1566 distinct payloads), 75 matches (71 payloads),
+six early stops and 16 inputs outside the candidate set. Differences
+still include setup, menus and demos.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
