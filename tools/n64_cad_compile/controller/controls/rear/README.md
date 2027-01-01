@@ -11,7 +11,7 @@ The [keeper](cradle.omg) on the stick module carries the rear switch. [This asse
 5. Fixture the board against the top and end planes. Use an edge bond at the lateral guides to hold the centred position and prevent withdrawal. Keep adhesive clear of the moving web and faces that set the assembled height. The fit assumes a bonded position. The 0.30 side and height gaps alone do not locate the board precisely.
 6. Lay the paddle in the lower shell. Assemble the bearing using the [keeper sequence](../README.md#proposed-fit-in-millimetres). Verify that the rear switch settles on the paddle. During disassembly the coupon, membrane and keeper lift together. The paddle remains in the lower shell.
 
-The solid export describes bare FR4 stock. The exposed lands in the switch study are a mechanical fit coupon. There is no attached wiring or daughterboard CAM. J5 on the main board has Z at pin 1 and ground at pin 2. Test the lead path and strain relief between the exposed end of the carrier and J5 before fitting an electrical assembly.
+The STEP and STL describe the bare stock. Use `n64_inspect z-board` for the [unpowered switch board, Gerber layers and J5 continuity checks](../../../../n64_mechanics/rear/README.md). Confirm the contact and seating heights with the actual plated board. Verify lead clearance and strain relief before committing the edge bond.
 
 ## Read the measurements
 
