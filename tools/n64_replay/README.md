@@ -111,3 +111,31 @@ runs saw 91 and 258 throttled periods respectively. In separate
 instructions on Cube and 3,821,004,114 → 3,217,661,664 on N64NICCC.
 The eight-call LZ77 counts differed by just 204 instructions out of
 1.39 billion. Treat its small timing changes as noise.
+
+## Unblended pixels and constant spans
+
+Repeat the preceding procedure with the same compiler and Silicon
+revision. Compare Nostalgia `742ae69` against the unblended pixel
+path and the constant color span together. The first change shares
+dither and storage with the general blender. The second evaluates
+the texture and LOD equation once per untextured row when shade,
+feedback, depth and blending cannot affect its result. It still
+computes exact coverage at the edges and whenever a subrow is invalid.
+
+| Program | Calls | Before ms | After ms | User CPU before ms | User CPU after ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 97.5 | 96.5 | 85 | 82.5 |
+| Cube | 64 | 325 | 161.5 | 309 | 143.5 |
+| N64NICCC | 64 | 236.5 | 153 | 217.5 | 136.5 |
+| LZ77 | 256 | 541 | 530.5 | 502.5 | 494.5 |
+| Cube | 256 | 1,207 | 464.5 | 1,152 | 445.5 |
+| N64NICCC | 256 | 1,235 | 468 | 1,214.5 | 431 |
+
+All 144 timed outputs and the seven separate replay records matched.
+The short run had zero throttled periods and the 256-call comparison
+had three. For 64 calls on Cube, Callgrind reported 4,907,757,937
+host instructions before, 3,789,521,533 after the pixel change and
+2,278,381,517 after the span change. On N64NICCC the corresponding
+counts were 3,217,661,664, 2,681,235,183 and 1,988,379,095.
+LZ77 had the same 1,385,119,453 instructions at eight calls before
+and after both changes. These gains depend on the RDP modes in use.
