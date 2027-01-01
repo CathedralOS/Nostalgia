@@ -12,3 +12,7 @@
 | Map controller and motherboard laminate into the same atlas | [laminate.omg](laminate.omg) |
 
 Keep the route packet generated. Run the offline driver after changes to geometry, placement, net assignments or keepouts, then compare its replay and independent DRC results. The current board remains an unpowered trial.
+
+The board and [workbench](../../../../../../apps/workbench/nus001/README.md) use the same CAM marks and nominal white legend ink. On the current route, the 400 µm dot at X 57.010, Y 25.910 mm sits beside U1 pin 1. The lower-face mark at X 81.319, Y 45.400 mm aligns with J1 contact 1. J2–J6 have marks at their first terminals. The motherboard J1 lands and the controller switch and QFP lands already have physical thickness in the assembly. The laminate preview leaves their metal to the mesh.
+
+The 200 µm legend exclusion assumes up to 100 µm of placement error. Check printing capability and label clipping at full scale. Display colours and print registration remain nominal. The KiCad review export uses hidden references and has no plotted silk. Inspect direct Fabrica Gerbers for the printed legend.
