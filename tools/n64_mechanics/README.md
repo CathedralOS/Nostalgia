@@ -113,6 +113,8 @@ Run `../inspect/n64_inspect sealed` to check both ray surveys and the assembled 
 
 ## Inspect the plotted copper
 
+The last line compares independently numbered J1 and EDGE1 positions with every terminal on each footprint, then verifies their circuit assignments. Expect eight for the proposed SMT fixture. The [50-position donor connector](../../consoles/n64/hardware/enclosure/console/edge/README.md) has different banks, contacts, spacing and wiring. A fully mapped trial patch gives no electrical interchangeability claim.
+
 Run `build/inspect/n64_inspect copper` after building the inspector. This mode needs no scene, capture directory or emulator. It constructs the controller, motherboard and cartridge boards, checks the model DRC and nominal connectivity, then emits and reopens Gerber copper and Excellon drill data in memory.
 
 NUS-005 uses the [registered profile](../../consoles/n64/hardware/board/controller_profile.omg) for both the physical model and the electrical writers. Expect 106 chord edges. `edge_violations` counts features outside the footprint or too close to an edge. `first_kind` identifies pads (1), tracks (2), holes (3), vias (4), zones (5) or package boxes (6). `first_index` is zero-based in that collection.
