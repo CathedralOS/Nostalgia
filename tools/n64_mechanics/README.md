@@ -32,6 +32,8 @@ mkdir -p build/review
 (cd build/review && ../inspect/n64_inspect all)
 ```
 
+Use `cutaway` for a positive control on the populated console. The [image pass](view/image.omg) captures the intact assembly, removes stock in front of the workbench Z plane and repeats the same camera. The roof must remain visible with reduced coverage and the previously hidden motherboard must become visible. The command supports `four-` and runs during raster `sealed`. The opaque tracer rejects cut planes. This replaces a 32 × 24 pixel comparison of a separate approximation with different cameras.
+
 Use `reference` for the two matched controller views, `stick` and `face`
 for close views, `shell` for eight controller angles including the underside
 and rear shoulder, `ports` for the power switch, controller sockets and cartridge slot, and `console` for seven chassis views. Both console modes include the motherboard and closed cartridge doors. Use `bare` to repeat the four port views with the case empty. The isolated assemblies
