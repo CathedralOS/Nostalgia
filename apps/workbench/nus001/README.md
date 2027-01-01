@@ -8,6 +8,10 @@ In the [browser](wasm/wasm_main.omg) or [desktop host](desktop.omg), press Escap
 
 The [input handler](workbench/events.omg) updates the mesh and outliner together. The [native check](view_review.omg) opens the HUD over a selection and exercises a press, repeat, release and second press. The Wasm host forwards those events to the same handler.
 
+## Browser draw ranges
+
+The [closed view](workbench/scene.omg) omits a group of enclosed controller packages from the opaque colour pass when the camera is at home and all controls are neutral. See [qualification and fallbacks](workbench/README.md#qualify-the-closed-view) for the selected geometry, the full shadow pass and how to check changes.
+
 ## Native desktop
 
 [Build the desktop host](desktop_build.omg) with a sibling [Gpu](https://github.com/CathedralOS/Gpu) checkout. The macOS executable accepts an optional `--rom FILE`. For an Apple Silicon build use `omega build --offline --target macos_arm64 --build-dir build/nus001/desktop apps/workbench/nus001/desktop_build.omg`.
