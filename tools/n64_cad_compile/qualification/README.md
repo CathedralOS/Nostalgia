@@ -22,17 +22,19 @@ build/n64-compiler/n64_cad_compile verify
 | Investigation | Source | What to inspect |
 | --- | --- | --- |
 | Reproduce a candidate | [run.omg](run.omg) | Exported files, hashes, exit conditions and outstanding requirements |
-| Check tool survival | [features.omg](features.omg) | Expected roles on finished faces after every operation |
-| Follow the finished face and its boundary | [Surface relationships](deck.omg), [independent STL regression](../review/README.md) |
+| Check tool survival | [features.omg](shape/features.omg) | Expected roles on finished faces after every operation |
+| Follow the finished face and its boundary | [Surface relationships](shape/deck.omg), [independent STL regression](../review/README.md) | Continuous front, left and right turns, reach to the shoulder |
+| Investigate a crease or wall | [Shape checks](shape/README.md) | Unresolved triangle pairs, limiting wall faces and archive registration |
 | Check the substrate | [board.omg](board.omg) | Reviewed KiCad and STEP bytes, stock and all ten NPTH positions |
 | Reconcile fit and strength | [Joint map](joints/README.md), [locator.omg](joints/locator.omg) | Separate H2/H7 location, H1/H6 clamp and mean pressure |
+| Trace the whole PCB outline | [perimeter.omg](joints/perimeter.omg) | Every edge through the stock band, including rotation and part tolerances |
 | Bound moving surface clearance | [rocking.omg](joints/rocking.omg) | D-pad sweep with free and coupled plunge |
 | Inspect seats and travel | [assembly.omg](joints/assembly.omg) | All seven screws, pilot, radial paths, H1/H6, rocker to contact plane |
-| Inspect the screw wall | [web.omg](joints/web.omg) | Three bearing sections and the exposed mouth on axes 6 and 7 |
+| Inspect the screw wall | [web.omg](joints/web.omg) | Three bearing sections, mouths at axes 6 and 7, common seat widths and mean pressure |
 | Compare processes | [process.omg](process.omg) | PA12 printing, ABS tooling, locator pitch and load assumptions |
-| Compare the exterior | [metrology.omg](metrology.omg) | Archived stations, signed sections, projected tips, turning angle and distances both ways |
+| Compare the exterior | [metrology.omg](shape/metrology.omg) | Archived stations, signed sections, projected tips, turning angle and distances both ways |
 | Inspect locator spacing | [fixture.omg](joints/fixture.omg) | Analytic bored STEP gauge based on the reference drill coordinates |
-| Conduct a physical trial | [trial.omg](trial.omg) | 52 required observations and the bench protocol |
+| Conduct a physical trial | [trial.omg](trial.omg) | 58 required observations and the bench protocol |
 
 ## Interpret the files
 
@@ -51,10 +53,11 @@ build/n64-compiler/n64_cad_compile verify
 | 25–28 | C groove, left and right shoulder, cable |
 | 29, 30 | Continuous exterior control deck and interior relief |
 | Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
+| Checks 6320–6324 | Non-neighbor separation and deck wall bounds |
 | Checks 4100–4201, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
-| 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8151 | Feature survival, gauge, screw wall, open scope, trial |
+| 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8157 | Feature survival, gauge, screw wall, open scope, trial |
 
-For the patch witness, face and neighbor identify the right and left anchor faces on the same component. For each return seam they identify the two meeting surfaces at the outside anchor. The [form contract](deck.omg) uses independently declared regions, a face-normal limit, constrained paths and the [rail checks](deck_trace.omg). The limits describe design intent and do not establish an OEM manufacturing tolerance.
+For the patch witness, face and neighbor identify the right and left anchor faces on the same component. For each return seam they identify the two meeting surfaces at the outside anchor. The [form contract](shape/deck.omg) uses independently declared regions, a face-normal limit, constrained paths and the [rail checks](shape/deck_trace.omg). The limits describe design intent and do not establish an OEM manufacturing tolerance.
 
 ### Limits on interpretation
 

@@ -8,6 +8,7 @@
 | Is there enough supporting material? | [web.omg](web.omg) measures the bearing web and checks the two exposed lower mouths separately. |
 | Do the dry locating pins fit? | [locator.omg](locator.omg) inspects the blank, finish, cutter access and H1/H6 annular support. |
 | What happens to remote contacts? | [position.omg](position.omg) projects loose seating and rotation onto SW1–SW11. [Tests](position_test.omg) include a printable pair that seats and loses registration. |
+| Does the whole board clear both shells? | [perimeter.omg](perimeter.omg) sweeps the closed profile between the stock faces and repeats with assembly tolerances. |
 | How can the spacing be checked on a physical part? | [fixture.omg](fixture.omg) emits the GO and NO-GO gauge. |
 | Does the D-pad avoid the shell as it moves? | [rocking.omg](rocking.omg) checks the finished pair over the tilt and plunge envelope. |
 
@@ -18,6 +19,12 @@ H1/H6 were dual-purpose Ø4.10 spigots tapped by a Ø2.50 screw. Under the propo
 The same two screws now pass through the existing Ø4.80 holes to upper Ø7.00 receivers at the top board face. The lower Ø7.80 supports end on the bottom board face. The seats move 0.80 inward to maintain engagement, and the Ø3.20 shank clearance replaces Ø3.00. Under the vertical-bore bias, diameter tolerances and 0.10 alignment allowance, residual shank clearance improves from 0.016 to 0.116 mm. These calculations assume screws at most Ø2.50 with Ø4.40 to Ø4.50 heads and flat bearing faces. Confirm thread choice, head fillet, squareness and dimensions on stock.
 
 Checks 5161–5163 use sections 0.02 inside the shoulders to bound contact width and mean stress on the common ring, assuming flat parallel seats at 20 N per screw. Checks 5167–5169 measure shank and head passage and the lower bearing. The 5 MPa mean pressure limit is provisional. Test preload relaxation, pressure distribution, local peak stress, mask damage, pilot shape and pullout. An R3 mouth pass requires an intact ring near the head end. Gauge head depth relative to the local exterior separately.
+
+### Direct seats on axes 1–5
+
+The former Ø5.80 right receiver at (62.50, −13.70) left a nominal 0.601 mm beside the X = 59 wing. The perimeter bound reached −0.087 mm at this post once the rear corners cleared. The two outer receivers at X = ±62.50 now use Ø5.20. All seven screw axes stay fixed. The model’s screw positions still need independent measurement against the intended shell revision.
+
+Checks 5172–5173 inspect the two finished faces of each direct joint. They allow for the PA12 diameter windows and 0.10 mm alignment on both radii. The wing receivers retain a calculated 1.261 mm thread wall and at least 0.683 mm of common radial bearing. At 20 N, estimated mean pressure there is 2.253 MPa or less. The lower screw heads govern the bearing pressure screen at 3.425 MPa. Record the smallest actual continuous overlap over all direct joints in trial 8157. Inspect for gaps, wear and thread damage after cycling.
 
 ## Proposed PA12 machining trial
 
@@ -34,6 +41,18 @@ Check 5122 holds H2 centered during insertion. The proposed 2.20 ±0.05 holes an
 Use [trial rows](../trial.omg) 8136–8151 for the worst readings across both pins, H1/H6 and all controls. Measure the two drill diameters used for registration and the two clearance diameters relative to their own targets. Use the H2/H7 line as the board datum. Bound hole and contact center errors in that frame by 0.05 mm. With the assembly torqued, check 0.10 mm maximum frame displacement at each screw and control station, including rotation. Measure control placement within 0.10 of its local datum. Record the final offset between every contact and its skirt. Capture overlaps and clearances under clamp load with actual stock thickness within 1.60 ±0.10 and maximum bow change 0.15. Include uncertainty in all measurements.
 
 Run `omega build --offline --compare-tests --group ControllerAlignmentTests::run tools/n64_cad_compile/build.omg` from the Nostalgia root. The counterexamples include a directly printed Ø1.96 pair that can jam and a Ø1.44 pair whose modeled seating leaves excessive possible rotation.
+
+## PCB perimeter
+
+Checks 5170 and 5171 compare both finished shells to all 106 segments in the [registered gauge outline](../../../../consoles/n64/hardware/board/controller_profile.omg), including segment 105 back to point 0. Fabrica’s [slot probe](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/bore.omg) clips every nearby triangle to the whole height band and finds the smallest lateral gap to the full segment. The witness is the probe point. The face belongs to that shell and the neighbor is the zero-based start index of the limiting gauge edge. A missing closest hit inside the 4 mm search cannot establish an exact minimum.
+
+- 5170 uses the nominal Y range 22.40–24.00.
+- 5171 uses Y = 22.15–24.35 and subtracts worst-case lateral movement. The bound includes free translation and rotation on the machined pins, plus 0.05 profile error, 0.10 frame error and 0.15 wall error. The displacement vector for a given rigid placement varies linearly along a segment, so both endpoint bounds cover the interior. A negative result means the proposed 0.10 gap cannot be assured. It does not prove a collision.
+- The original continuous-deck shell had 0.596 mm nominal gap at (25.25, 24.00, −67.50). The lower bound fell to −0.539 at this corner after applying the full stack. The two wings alone would miss it.
+- With the [revised shoulder profile](../../controller/README.md#shape-constraints) and wing receivers, the minimum nominal upper gap is 0.901 mm and the tolerance bound is 0.213 mm at the right receiver. The lower shell gives 3.817 mm nominal and a 2.448 mm bound. These are rounded model results.
+- Trial 8152 measures maximum deviation from the polygon in the H2/H7 frame, including the difference between CAM arcs and chords. 8153 limits total lateral wall error in the pin frame throughout the expanded band. 8154 limits absolute underside offset after torque, including initial warp, seat height and bow. 8155 bounds stock variation. Inspect actual assembled clearance along the entire profile for 8156. Include uncertainty.
+
+This screen assumes an initially seated board in the cavity. Check enclosed bosses, population, mask, harnesses and the assembly path separately.
 
 ## Rocker
 

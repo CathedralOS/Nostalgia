@@ -1,6 +1,6 @@
 # Controller deck review
 
-[CAD compiler](../README.md) · [Qualification](../qualification/README.md) · [Shared inspection path](../qualification/deck_trace.omg) · [Standalone driver](trace.omg)
+[CAD compiler](../README.md) · [Qualification](../qualification/README.md) · [Shared inspection path](../qualification/shape/deck_trace.omg) · [Standalone driver](trace.omg)
 
 The [review program](../trace_build.omg) reads the finished upper shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
 
@@ -45,13 +45,15 @@ The [Fabrica inspector](https://github.com/CathedralOS/Fabrica/blob/main/source/
 | Left | 67.022 | 77.990 | 10.968 | 7.228 | −0.266 |
 | Right | 66.923 | 77.991 | 11.068 | 7.327 | −0.266 |
 
+For the labelled counterexample, use Nostalgia `656974ed` with only `controller/terraces.omg` restored from `56ea6663`. This pairs the last independent pads with the continuous-face checks while retaining the r2 fasteners. `controller` must stop at `DECK_INCOMPLETE` with exit 2 before writing the upper shell. `qualify` reproduces the r2 upper digest above. In that report 15 of the 17 checks in 6300–6306 and 6310–6311 fail. Only the two terminal side-to-rim distances pass because the probe paths are near the rim even where the actual step has vanished. All 17 pass on r5. The independent archival comparisons in 6307 still fail.
+
 The historical solid satisfied the local height checks at 36, 48 and 60 mm. Its outer drop reverses sign before the end. Keep the [geometry checks](../controller/README.md) and full qualification alongside this review. The rail test alone cannot establish a connected sharp edge or physical fidelity.
 
 ## Side returns
 
 From Z = −21 to −29 mm the direction of the ledge changes. The [return check](https://github.com/CathedralOS/Fabrica/blob/main/source/design/metrology/README.md#trace-a-return-along-a-side-wall) now follows the corner toward the cord. At each Z it compares the heights on three rails 1 mm apart along X. It requires a drop of at least 0.72 mm between deck and foot and at least 0.22 mm more drop than in the preceding millimetre on the deck. A sloped grip alone can give a large drop while showing little change in slope.
 
-The [path](../qualification/deck_trace.omg) declares five centre positions. At a narrower station the path moves inward to leave at least 0.15 mm from the foot to the projected rim. The inspector interpolates the three rails between knots and tests all intervals of the mesh. At Z = −29 the centre must end within 1.8 mm of the side.
+The [path](../qualification/shape/deck_trace.omg) declares five centre positions. At a narrower station the path moves inward to leave at least 0.15 mm from the foot to the projected rim. The inspector interpolates the three rails between knots and tests all intervals of the mesh. At Z = −29 the centre must end within 1.8 mm of the side.
 
 | Side check | Inspection |
 | --- | --- |
@@ -65,12 +67,13 @@ The [path](../qualification/deck_trace.omg) declares five centre positions. At a
 | --- | ---: | ---: | ---: | ---: |
 | Archive at `ee3d767e` | 0.825 / 0.991 | 0.286 / 0.539 | 0 / 0 | 0.650 / 0.650 |
 | NUS-005.r2 | 0.356 / 0.356 | 0.031 / 0.031 | 6.469 / 6.469 | 1.553 / 1.555 |
-| Revised upper `703b1d39` | 2.097 / 2.097 | 1.570 / 1.571 | 0 / 0 | 1.520 / 1.529 |
+| NUS-005.r3 `703b1d39` | 2.097 / 2.097 | 1.570 / 1.571 | 0 / 0 | 1.520 / 1.529 |
+| NUS-005.r5 `b4d2e579` | 1.006 / 1.006 | 0.480 / 0.480 | 0 / 0 | 1.598 / 1.605 |
 
-The SHA-256 prefix identifies the reviewed STL. The revised upper also reaches 74.25 mm on both front traces with zero interruption. The side returns have substantially greater contrast than the archive. This test enforces a minimum and cannot establish that the slope is an accurate match.
+The SHA-256 prefix identifies the reviewed STL. The revised upper also reaches 74.25 mm on both front traces with zero interruption. Reducing the shoulder depression from 1.90 to 0.82 mm brought the return closer to the archived slope and eliminated two regions of [internal crossing](../qualification/shape/README.md). This test enforces a minimum and cannot establish that the slope is an accurate match.
 
 ## Historical rim comparison
 
-For the five stations, measure the archived upper as in [metrology.omg](../qualification/metrology.omg). At each fixed Z take the largest outward X over all Y, separately for the left and right. Preserve the original asymmetry. The historical scan derivative supplied some design inputs and has no calibrated uncertainty.
+For the five stations, measure the archived upper as in [metrology.omg](../qualification/shape/metrology.omg). At each fixed Z take the largest outward X over all Y, separately for the left and right. Preserve the original asymmetry. The historical scan derivative supplied some design inputs and has no calibrated uncertainty.
 
-The standalone exit code covers the front and return traces. It prints the archived rim residuals separately. Full qualification records them under code 6307 with a 0.65 mm regression limit. The revised upper still exceeds that limit by a wide margin. At Z = −27 the left and right rims project 2.322 and 2.406 mm farther out than the archived profiles. Verify these widths and corner sections on independently registered hardware.
+The standalone exit code covers the front and return traces. It prints the archived rim residuals separately. Full qualification records them under code 6307 with a 0.65 mm regression limit. The revised upper still exceeds that limit by a wide margin. At Z = −27 the left and right rims project 2.387 and 2.466 mm farther out than the archived profiles. Verify these widths and corner sections on independently registered hardware.
