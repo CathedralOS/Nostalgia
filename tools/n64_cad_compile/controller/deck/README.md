@@ -24,3 +24,42 @@ The cavity starts on the 1.8 mm inward offset of the retained base. It uses the 
 The starting sections came from the archived [FCAD upper](../README.md#face-and-grip-reference), registered in the X,Z plane using D-pad, START, A, B and four C centers. A rigid fit gave a +0.444° rotation, −0.022 mm X and −0.549 mm Z translation, with 0.253 mm RMS and 0.393 mm maximum residual. There is no calibrated Y registration. The two wings disagree in height, by about 2.5 mm at X = ±52. Average the left and right section heights for the nominal crown, and retain both sides for independent inspection.
 
 The tables are design controls in millimetres. They include nominal continuations through holes and beyond the trimmed domain. The face and the grip use different coordinates along their boundaries. Control positions, stock, board corner clearances and the stick opening constrain the fit. The archive cannot establish tooling tolerances or certify the shape. Recheck the finished model in side, end and oblique views, including the front arches and shoulder transitions. Contiguous returns alone do not establish agreement with a physical controller.
+
+## Grip depth and taper
+
+A plan outline cannot establish how a handle fills the palm. The former lower shell
+passed nearly all the projected tip-distance screens but the base of each outer
+grip rose only 2.43 mm in a section where the archive rose 4.77 mm. The lower
+cage now follows the cross-sectional rise through the three handles. The common
+rim controls the inner flanks. The upper knuckle profile keeps the thumb side
+flatter than the underside. Changing a rim station also changes the parting
+surface and cavity. Run both `controller` and `qualify` and inspect both lower
+pin variants for non-neighbor intersections.
+
+[Grip checks](../feature_checks.omg) take two Y-parallel rays per comparison.
+Use the exterior maximum Y on the upper and minimum Y on the lower. For each
+row take the second hit minus the first. Mirror X for the opposite side.
+To reproduce the nominal values, decode both [archived FCAD files](../../qualification/shape/metrology.omg)
+at `ee3d767e` in their own millimetre frames, intersect their triangles at
+the listed X and Z, then average the signed differences from the two sides.
+This cancels the unknown relative Y translation. The archive halves overlap
+if simply assembled on their stored origins.
+
+| Shell | First X, Z (mm) | Second X, Z (mm) | Nominal ΔY (mm) |
+| --- | --- | --- | --- |
+| Upper | 64, 10 | 73, 10 | −1.25 |
+| Upper | 65, 28 | 73, 28 | −1.21 |
+| Upper | 64, 8 | 66, 36 | −10.87 |
+| Upper | 4, 28 | 4, 70 | −12.66 |
+| Lower | 64, 10 | 73, 10 | 4.77 |
+| Lower | 65, 28 | 73, 28 | 4.44 |
+| Lower | 4, 42 | 11, 42 | 5.41 |
+| Lower | 4, 54 | 10, 54 | 5.33 |
+
+The production compiler checks each side separately within 0.75 mm of
+the nominal rise. The [reference views](../../../n64_mechanics/README.md)
+are a separate visual review. Their cameras fit control centers, leaving
+the grips out of the fit. The blue view still shows longer tips than the
+photo, while the gray view suggests a lateral offset at the center grip.
+These projections disagree about shortening the handles. Preserve the
+measured Z spans until a registered physical measurement is available.
