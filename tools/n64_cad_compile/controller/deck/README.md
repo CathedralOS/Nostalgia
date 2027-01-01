@@ -676,6 +676,51 @@ pull rises from about 262 to 278 mm² in the seven-corner guide assembly.
 These local improvements leave the draft and mold-access issues open.
 
 
+### Under the shoulder keys
+
+Continue the integer grid above toward the rear, keeping both the
+registration and the mirrored average. Cast upward from below and use
+the first material crossing of each [lower shell](../lower_cage.omg).
+Use all integer points in each rectangle, including its endpoints and
+both signs of X. The regions overlap. These comparisons share their
+source with the fit.
+
+| Absolute X range, mm | Z range, mm | Readings | Prior RMS, mm | New RMS, mm | Prior peak, mm | New peak, mm |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 30…58 | −32…−2 | 1798 | 0.342 | 0.326 | 0.975 | 0.891 |
+| 42…58 | −52…−45 | 272 | 4.223 | 0.336 | 5.824 | 0.600 |
+| 42…70 | −44…−33 | 696 | 1.647 | 0.390 | 3.396 | 1.384 |
+| 58…70 | −36…−21 | 416 | 0.761 | 0.713 | 1.709 | 1.809 |
+| 59…70 | −21…−17 | 120 | 1.663 | 0.986 | 2.398 | 1.616 |
+| 59…75 | −9…6 | 544 | 0.518 | 0.421 | 1.423 | 1.083 |
+
+The archived left and right heights in the 272-reading band differ
+by up to 3.13 mm. Treat the mean as a shape guide. The peak error
+in the 416-reading band grew by 0.10 mm and moved to |X| = 70 and
+Z = −25. The 234 stored root comparisons now measure 0.366 mm RMS,
+0.869 mm peak. The planes containing the screw bores and socket have
+much larger differences. At |X| = 29, Z = −38 the error remains
+7.41 mm. Do not move the bosses or the socket to match unregistered
+holes in the archive. Recheck body pose and the [assembled accessory
+bay](../README.md) independently.
+
+The lower control rows now wrap below both keys and continue around the
+outside palms. Keep the station row at the lip and the palm support fixed.
+[The cavity](form.omg) uses the existing core taper at up to 55% in the
+finger webs and 35% under the paddle sills. Full weight under the sills
+folded six facets of the offset. The outside of the [Pak wall](../pak_bay.omg)
+flares more gradually into the new base. The revised [journal support](../shoulder/README.md#support-under-the-journal)
+reaches the skin below it.
+
+Together these changes bring projected blocked area from 353 to 310 mm²
+on the upper and from 278 to 259 mm² on the lower. Steep blocked faces
+now account for more material on the lower, where the unprojected sum
+rises from 1,994 to 2,168 mm². The upper sum falls from 2,050 to
+1,872 mm². Straight pull still fails. Total solid volume rises from 110,373 to
+114,493 mm³, or 4.29 g more at the assumed ABS density. The proposed
+shoulder supports contain thick sections. Check sink, cooling, tool
+access and bore alignment before considering an injection tool.
+
 ## Rounding the three grip ends
 
 The grip meridians at the center tip were about 2 mm apart. A 1 mm
