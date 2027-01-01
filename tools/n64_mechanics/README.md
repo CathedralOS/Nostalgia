@@ -29,8 +29,8 @@ mkdir -p build/review
 ```
 
 Use `reference` for the two matched controller views, `stick` and `face`
-for close views, `shell` for seven controller angles including the underside
-and rear shoulder, `ports` for the power switch, controller sockets and cartridge slot, and `console` for six chassis views. Both console modes include the motherboard and closed cartridge doors. Use `bare` to repeat the three port views with the case empty. The isolated assemblies
+for close views, `shell` for eight controller angles including the underside
+and rear shoulder, `ports` for the power switch, controller sockets and cartridge slot, and `console` for seven chassis views. Both console modes include the motherboard and closed cartridge doors. Use `bare` to repeat the four port views with the case empty. The isolated assemblies
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 
@@ -58,7 +58,9 @@ Run `../inspect/n64_inspect visibility` from the same review directory. Use an e
 
 Use `pak` for a rear and quarter view with the Controller Pak installed and two views with it removed. Only the removable assembly is hidden in the open views. The turntable rotates both camera and model when the camera is below or inverted.
 
-Use `detail` for the forehead, rear trigger and cable seat. Use `all` for the complete rotation and detail set. Keep the visibility scan independent as its image count depends on the current geometry.
+Use `detail` for the forehead, rear trigger and cable seat. Use `all` for the complete rotation and detail set. The separate `visibility` scan only saves images if a ray hits a board.
+
+Run `../inspect/n64_inspect sealed` to check both ray surveys and the assembled views in one command. It omits the two open Pak views, where the exposed socket is intentional. Every populated view reports how many opaque pixels belong to the board or its mounted components. If there is a hit, inspect the first pixel and its approximate position in local millimetres reconstructed from raster depth. Missing targets, empty frames, failed writes, a ray hit or even one exposed board pixel fail the run. A clean result only covers those lines of sight. Inspect the PNGs against the reference views and try additional angles before accepting a change. Intentional external connector contacts, thermal paths and release clearances need separate checks.
 
 ## Inspect the plotted copper
 
