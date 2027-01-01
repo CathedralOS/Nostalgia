@@ -6,7 +6,8 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | --- | --- |
 | Choose a target and reserve scratch space | [main.omg](main.omg), [build.omg](build.omg) |
 | Change the case, fasteners and board seats | [console_compile.omg](console_compile.omg), [assembly datums](../../consoles/n64/hardware/enclosure/console/README.md), [fastener stack](console/fastener_stack.omg) |
-| Change the power and reset mechanism | [actuators.omg](console/actuators.omg), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
+| Build a seated identification plate or a print transfer | [Front identification plate](console/apron/README.md) |
+| Change the power and reset mechanism | [caps, guides and lettering](console/controls/README.md), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
 | Change the RF shields and heat spreader | [shields.omg](console/shields.omg), [assembly](../../consoles/n64/hardware/enclosure/console/thermal.omg) |
 | Change the intake banks or EXT pocket | [underbody.omg](console/underbody.omg), [ext_bay.omg](console/ext_bay.omg), [base parts](../../consoles/n64/hardware/enclosure/console/base.omg) |
 | Change controller sockets or solder terminals | [Joybus compiler](joybus/README.md), [assembly and provenance](../../consoles/n64/hardware/enclosure/peripherals/joybus.md) |
@@ -55,7 +56,7 @@ do
 done
 ```
 
-`console` rebuilds both RF shields, the spreader, the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, the [expansion cover](console/expansion/cover.omg), both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. `harness` exports the laid-out cable and plug. Run it after installing the new FCAD assets so the seating checks use the delivered parts. Each master produces one FCAD Omega module, a binary STL and a faceted solid STEP. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+`console` rebuilds the seated front plate, its print transfer, both RF shields, the spreader, the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, the [expansion cover](console/expansion/cover.omg), both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. `harness` exports the laid-out cable and plug. Run it after installing the new FCAD assets so the seating checks use the delivered parts. Each master produces one FCAD Omega module, a binary STL and a faceted solid STEP. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
 
 Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
@@ -66,7 +67,7 @@ omega build --offline --build-dir build/mechanical-export apps/workbench/nus001/
 build/mechanical-export/nus001_export build/prototype
 ```
 
-Use a fresh directory. Read `parts.json` only after exit code 0. Its individual assembly-coordinate STLs correspond to the following compiler files. The console-only 3MF rotates to Z up and lays the halves out as separate objects. Inspect the build plate size in the slicer and move the objects to separate beds when needed.
+Use a fresh directory. Read `parts.json` only after exit code 0. Its individual assembly-coordinate STLs correspond to the following compiler files. The print mask `nus001_jewel.svg` shares its origin with the [front plate](console/apron/README.md). The console-only 3MF rotates to Z up and lays the halves out as separate objects. Inspect the build plate size in the slicer and move the objects to separate beds when needed.
 
 | Manifest stem | Compiler STEP stem | Compiler STL stem |
 | --- | --- | --- |
@@ -79,6 +80,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus001_guide, nus001_dust_leaf | n64_guide, n64_dust_leaf | n64_guide, n64_dust_leaf |
 | nus01_front, nus01_rear | n64_cart_front, n64_cart_rear | n64_cart_front, n64_cart_rear |
 | nus001_expansion | n64_expansion | n64_expansion |
+| nus001_jewel | n64_jewel | n64_jewel |
 | nus004_body, nus004_cap, nus004_card | n64_pak_body, n64_pak_cap, n64_pak_card | n64_pak_body, n64_pak_cap, n64_pak_card |
 | nus005_grommet | n64_grommet | n64_grommet |
 | nus005_paddle | n64_paddle | n64_paddle |
