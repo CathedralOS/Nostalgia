@@ -1,0 +1,26 @@
+# Dreamcast hardware ownership
+
+Start with [the board](console.omg) and [the dependency rules](../../docs/dependency-rules.md). Draw the boundary at the chip pins. Silicon models device registers, pins, bank selection, device-local decoding, edges, fault order and partial writes. Expose the same transitions to the interpreter and a future Chi execution path.
+
+The board chooses the installed devices, memory sizes, connections and physical ranges. It schedules access, arbitrates competing bus masters and routes device signals. Keep firmware substitutes, disc identification, media access and presentation here or in their owning runtime packages. A synthetic service response is evidence about the launch profile, never a chip specification.
+
+## PowerVR2
+
+[Silicon](https://github.com/CathedralOS/Silicon/tree/main/processors/powervr2) owns TA setup, packet and strip state, list validation, parameter and object writes, YUV conversion and the video memory bank permutation. The board supplies memory. Save both the device state and the bytes it has written before continuing a partial list.
+
+- The [polygon port](core/bus/ta_port.omg) and [YUV port](core/bus/yuv_port.omg) route requests after CPU translation. A list or image can complete independently of channel 2. A rejected transfer must leave the DMA channel retryable.
+- The remaining graphics work includes [ISP registers](core/graphics/isp.omg), [fog](core/graphics/fog.omg), [rendering](core/graphics/render.omg), [display timing](core/graphics/display/display.omg) and [scanout](core/graphics/display/scanout.omg). Separate the device's output pixels and comparator events from host presentation, cable wiring and interrupt routing.
+- Keep the Dreamcast polygon and converter apertures and [video memory windows](core/graphics/vram.omg) here. Once the board selects the texture window, Silicon determines the bank and lane. CPU address translation belongs to the SH-4.
+
+## Other devices still on the board
+
+| Area | Hardware to isolate or reuse | Board responsibility |
+| --- | --- | --- |
+| [Holly](core/bus/holly.omg) and [sort DMA](core/bus/sort_dma.omg) | Register masks, pending bits, priority, interrupt lines, link decoding and transfer progress | Select physical ranges and connect the SH-4 DMAC, RAM and device ports in bus order |
+| [G2](core/devices/g2.omg) and [AICA](core/devices/aica.omg) | Bus protection, wave DMA, channel and sample state, ARM reset, timer edges and interrupt lines around the Silicon ARM7DI and DSP | Schedule clocks, supply wave RAM and select launch assumptions |
+| [G1 and drive](core/gdrom/gdrom.omg) | Controller registers, packet phases, drive status, transfer handshakes and DMA completion | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
+| [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
+| [RTC](core/devices/rtc.omg) and [modem](core/devices/modem.omg) | Identify actual clock, register and pin behavior separately from unimplemented probes | Select initial time and installed peripherals |
+| [System memory](core/bus/memory_map.omg) and [flash service](core/services/flash.omg) | Check physical flash behavior against Silicon memory devices. Audit CPU exceptions and queue effects against the existing SH-4 core. | Own address aliases, physical placement, boot entry, firmware buffers and service policy |
+
+For each move, test device state and backing bytes independently, then test the board's mapping, timing, interrupt order and retry path. Compare native and Psi execution and replay the full previously verified disc set through normal composed scanout. Keep disc identities, captures and replay rows local.
