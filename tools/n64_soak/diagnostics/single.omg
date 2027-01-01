@@ -1,0 +1,492 @@
+// Single-cartridge checkpoints, optional audio checks and the final verdict.
+use oracle_diff.omg as odiff;
+use {nostalgia_media_cartridges}/n64_header.omg as n64_hdr;
+use {nostalgia_host_audio}/audio.omg as host_audio;
+use {nostalgia_host_audio}/resampler.omg as host_resample;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {silicon_core}/fault.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/time/time_host.omg;
+use diagnostics/options.omg;
+use diagnostics/buffers.omg;
+use diagnostics/numbers.omg;
+use diagnostics/frames.omg;
+use diagnostics/panels.omg;
+
+public machine run_soak_bound(
+    opts: @|options|::SoakOptions,
+    rom_buf: @mutable [u8],
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    sram: @mutable [u8],
+    rgba: @mutable [u8],
+    strip_rgb: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |time_host|::TimeHost
+{
+    let rom_path: @[u8] = @opts.rom_path[0u64..|buffers|::min_u64(opts.rom_len, |buffers|::MAX_PATH_BYTES)];
+    let rom_read: u64 = blocks? |buffers|::read_whole_file(rom_path, rom_buf);
+    let safe_len: u64 = |buffers|::min_u64(rom_read, rom_buf.length);
+    transition (safe_len < 4096u64) || (rgba.length < |buffers|::FB_MAX_RGBA_BYTES) || (strip_rgb.length < |buffers|::STRIP_RGB_BYTES) {
+        true -> fail_rom(),
+        false -> blocks? exec_soak(opts, rom_buf, safe_len, rdram, rdram_hidden, sram, rgba, strip_rgb)
+    }
+
+    machine fail_rom() -> i32 reaches |proc_auth|::StandardError {
+        |stderr|::ErrorConsole::write_line("nostalgia_n64_soak: failed to read ROM");
+        2i32
+    }
+
+    machine exec_soak(
+        opts: @|options|::SoakOptions,
+        rom_buf: @mutable [u8],
+        rom_len: u64,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        sram: @mutable [u8],
+        rgba: @mutable [u8],
+        strip_rgb: @mutable [u8]
+    ) -> i32
+        requires rom_len <= rom_buf.length && rgba.length >= |buffers|::FB_MAX_RGBA_BYTES && strip_rgb.length >= |buffers|::STRIP_RGB_BYTES
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardOutput + |time_host|::TimeHost
+    {
+        _ = |n64_hdr|::normalize_n64_rom_to_z64_in_place(@mutable rom_buf[0u64..rom_len]);
+        let rom_view: @[u8] = @rom_buf[0u64..rom_len];
+        mutable n64: |n64_core|::N64Console = |n64_core|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64_core|::boot_n64_from_rom(@mutable n64, rdram, rom_view);
+        match opts.mempak {
+            true -> { _ = |n64_pif|::pif_set_controller_pak(@mutable n64.pif, 0u64, |n64_pif|::ControllerPakKind::MemPak); },
+            false -> {}
+        };
+
+        transition opts.audio_soak {
+            true -> run_audio_soak(@mutable n64, rdram, rdram_hidden, rom_view, sram, opts.total_frames),
+            false -> blocks? run_visual_soak(opts, @mutable n64, rdram, rdram_hidden, rom_view, sram, rgba, strip_rgb)
+        }
+    }
+
+    machine run_audio_soak(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom_view: @[u8],
+        sram: @mutable [u8],
+        total: u64
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |time_host|::TimeHost
+    {
+        mutable ring: |host_audio|::StereoRingBuffer;
+        |host_audio|::ring_init(@mutable ring);
+        mutable resampler: |host_resample|::RationalResampler = |host_resample|::resampler_n64_to_48k();
+        mutable pcm_in: [i16; 8192];
+        mutable pcm_out: [i16; 1920];
+
+        mutable active_frames: u64 = 0u64;
+        mutable nonsilent_samples: u64 = 0u64;
+        mutable total_in_frames: u64 = 0u64;
+        mutable steady_started: bool8 = false;
+        mutable steady_frames: u64 = 0u64;
+        mutable min_fill: u64 = 4096u64;
+        mutable max_fill: u64 = 0u64;
+        mutable pal_detected: bool8 = false;
+        mutable pre_overruns: u64 = 0u64;
+        mutable pre_underruns: u64 = 0u64;
+
+        let tps: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+        let safe_tps: u64 = match tps == 0u64 { true -> 1_000_000_000u64, false -> tps };
+        let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+
+        audio_loop(
+            n64, rdram, rdram_hidden, rom_view, sram,
+            @mutable ring, @mutable resampler, @mutable pcm_in[..], @mutable pcm_out[..],
+            @mutable active_frames, @mutable nonsilent_samples, @mutable total_in_frames,
+            @mutable steady_started, @mutable steady_frames, @mutable min_fill, @mutable max_fill,
+            @mutable pal_detected, @mutable pre_overruns, @mutable pre_underruns,
+            0u64, total
+        );
+
+        let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+        let elapsed_ms: u64 = ((t1 -| t0) *% 1000u64) / safe_tps;
+        let fps: u64 = match elapsed_ms > 0u64 { true -> (total *% 1000u64) / elapsed_ms, false -> 0u64 };
+        let steady_overruns: u64 = ring.overrun_frames.load(Receive) -| pre_overruns;
+        let steady_underruns: u64 = ring.underrun_frames.load(Receive) -| pre_underruns;
+
+        |console|::Console::write("[AUDIO_SOAK] frames=");
+        |numbers|::write_u64_dec(total);
+        |console|::Console::write(" mode=");
+        match pal_detected {
+            true -> |console|::Console::write("PAL50"),
+            false -> |console|::Console::write("NTSC60")
+        };
+        |console|::Console::write(" ai_dmas=");
+        |numbers|::write_u64_dec(n64.io.ai_dma_count);
+        |console|::Console::write(" in_frames=");
+        |numbers|::write_u64_dec(total_in_frames);
+        |console|::Console::write(" active_vi=");
+        |numbers|::write_u64_dec(active_frames);
+        |console|::Console::write(" nonsilent=");
+        |numbers|::write_u64_dec(nonsilent_samples);
+        |console|::Console::write(" steady_vi=");
+        |numbers|::write_u64_dec(steady_frames);
+        |console|::Console::write(" fill=[");
+        |numbers|::write_u64_dec(min_fill);
+        |console|::Console::write("..");
+        |numbers|::write_u64_dec(max_fill);
+        |console|::Console::write("] underruns=");
+        |numbers|::write_u64_dec(steady_underruns);
+        |console|::Console::write(" overruns=");
+        |numbers|::write_u64_dec(steady_overruns);
+        |console|::Console::write(" fps=");
+        |numbers|::write_u64_dec(fps);
+        |console|::Console::write(" | verdict=");
+        let ok: bool8 = !n64.has_fatal_fault && (steady_frames >= 1000u64) && (nonsilent_samples >= 1000u64) && (steady_underruns == 0u64) && (steady_overruns == 0u64);
+        match ok {
+            true -> |console|::Console::write_line("PASS"),
+            false -> |console|::Console::write_line("FAIL")
+        };
+        transition ok { true -> 0i32, false -> 1i32 }
+
+        machine audio_loop(
+            n64: @mutable |n64_core|::N64Console,
+            rdram: @mutable [u8],
+            rdram_hidden: @mutable [u8],
+            rom_view: @[u8],
+            sram: @mutable [u8],
+            ring: @mutable |host_audio|::StereoRingBuffer,
+            resampler: @mutable |host_resample|::RationalResampler,
+            pcm_in: @mutable [i16],
+            pcm_out: @mutable [i16],
+            active_frames: @mutable u64,
+            nonsilent_samples: @mutable u64,
+            total_in_frames: @mutable u64,
+            steady_started: @mutable bool8,
+            steady_frames: @mutable u64,
+            min_fill: @mutable u64,
+            max_fill: @mutable u64,
+            pal_detected: @mutable bool8,
+            pre_overruns: @mutable u64,
+            pre_underruns: @mutable u64,
+            frame: u64,
+            lim: u64
+        )
+            requires frame <= lim && pcm_in.length >= 8192u64 && pcm_out.length >= 1920u64
+            terminates by lim - frame
+            reaches none
+        {
+            transition frame < lim {
+                false -> {},
+                true -> step_a(
+                    n64, rdram, rdram_hidden, rom_view, sram,
+                    ring, resampler, pcm_in, pcm_out,
+                    active_frames, nonsilent_samples, total_in_frames,
+                    steady_started, steady_frames, min_fill, max_fill,
+                    pal_detected, pre_overruns, pre_underruns,
+                    frame, lim
+                )
+            }
+        }
+
+        machine step_a(
+            n64: @mutable |n64_core|::N64Console,
+            rdram: @mutable [u8],
+            rdram_hidden: @mutable [u8],
+            rom_view: @[u8],
+            sram: @mutable [u8],
+            ring: @mutable |host_audio|::StereoRingBuffer,
+            resampler: @mutable |host_resample|::RationalResampler,
+            pcm_in: @mutable [i16],
+            pcm_out: @mutable [i16],
+            active_frames: @mutable u64,
+            nonsilent_samples: @mutable u64,
+            total_in_frames: @mutable u64,
+            steady_started: @mutable bool8,
+            steady_frames: @mutable u64,
+            min_fill: @mutable u64,
+            max_fill: @mutable u64,
+            pal_detected: @mutable bool8,
+            pre_overruns: @mutable u64,
+            pre_underruns: @mutable u64,
+            frame: u64,
+            lim: u64
+        )
+            requires frame < lim && pcm_in.length >= 8192u64 && pcm_out.length >= 1920u64
+            terminates by lim - frame
+            reaches none
+        {
+            n64.pif.controllers[0] = |frames|::scripted_pad_for_frame(frame);
+            _ = |n64_core|::run_n64_until_frame(n64, rdram, rdram_hidden, rom_view, sram, 2_500_000u64);
+
+            let is_pal: bool8 = n64.io.vi_v_sync > 550u32;
+            match is_pal { true -> { $pal_detected = true; }, false -> {} };
+            let want_pop: u64 = match is_pal { true -> 960u64, false -> 800u64 };
+
+            let drained_samples: u64 = |n64_core|::drain_n64_audio(n64, pcm_in);
+            let drained_frames: u64 = |buffers|::min_u64(drained_samples / 2u64, 4096u64);
+            match drained_frames > 0u64 {
+                true -> {
+                    $active_frames = $active_frames +% 1u64;
+                    $total_in_frames = $total_in_frames +% drained_frames;
+                },
+                false -> {}
+            };
+
+            let fill_before: u64 = |host_audio|::ring_available_read(@$ring);
+            |host_resample|::resampler_apply_drc(resampler, fill_before, 2048u64, |host_resample|::DRC_DEFAULT_MAX_SKEW_PPM);
+            push_pcm_to_ring(resampler, ring, @pcm_in[..], drained_frames, nonsilent_samples, 0u64);
+
+            let fill_after_push: u64 = |host_audio|::ring_available_read(@$ring);
+            match !($steady_started) && (fill_after_push >= 1600u64) {
+                true -> {
+                    $steady_started = true;
+                    $pre_overruns = ring.overrun_frames.load(Receive);
+                    $pre_underruns = ring.underrun_frames.load(Receive);
+                },
+                false -> {}
+            };
+
+            match $steady_started {
+                true -> {
+                    _ = |host_audio|::ring_pop_frames(@$ring, pcm_out, want_pop);
+                    let fill_now: u64 = |host_audio|::ring_available_read(@$ring);
+                    $steady_frames = $steady_frames +% 1u64;
+                    match fill_now < $min_fill { true -> { $min_fill = fill_now; }, false -> {} };
+                    match fill_now > $max_fill { true -> { $max_fill = fill_now; }, false -> {} };
+                },
+                false -> {}
+            };
+
+            audio_loop(
+                n64, rdram, rdram_hidden, rom_view, sram,
+                ring, resampler, pcm_in, pcm_out,
+                active_frames, nonsilent_samples, total_in_frames,
+                steady_started, steady_frames, min_fill, max_fill,
+                pal_detected, pre_overruns, pre_underruns,
+                frame + 1u64, lim
+            )
+        }
+
+        machine push_pcm_to_ring(
+            resampler: @mutable |host_resample|::RationalResampler,
+            ring: @mutable |host_audio|::StereoRingBuffer,
+            pcm_in: @[i16],
+            limit: u64,
+            nonsilent: @mutable u64,
+            idx: u64
+        )
+            requires idx <= limit && limit <= 4096u64 && pcm_in.length >= 8192u64
+            terminates by limit - idx
+            reaches none
+        {
+            transition idx < limit {
+                false -> {},
+                true -> push_one(resampler, ring, pcm_in, limit, nonsilent, idx)
+            }
+        }
+
+        machine push_one(
+            resampler: @mutable |host_resample|::RationalResampler,
+            ring: @mutable |host_audio|::StereoRingBuffer,
+            pcm_in: @[i16],
+            limit: u64,
+            nonsilent: @mutable u64,
+            idx: u64
+        )
+            requires idx < limit && limit <= 4096u64 && pcm_in.length >= 8192u64
+            terminates by limit - idx
+            reaches none
+        {
+            let left_sample: i16 = pcm_in[idx *% 2u64];
+            let right_sample: i16 = pcm_in[(idx *% 2u64) + 1u64];
+            match (left_sample != 0i16) || (right_sample != 0i16) {
+                true -> { $nonsilent = $nonsilent +% 1u64; },
+                false -> {}
+            };
+            _ = |host_resample|::resampler_push_frame_to_ring(resampler, left_sample, right_sample, ring);
+            push_pcm_to_ring(resampler, ring, pcm_in, limit, nonsilent, idx + 1u64)
+        }
+    }
+
+    machine run_visual_soak(
+        opts: @|options|::SoakOptions,
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom_view: @[u8],
+        sram: @mutable [u8],
+        rgba: @mutable [u8],
+        strip_rgb: @mutable [u8]
+    ) -> i32
+        requires rgba.length >= |buffers|::FB_MAX_RGBA_BYTES && strip_rgb.length >= |buffers|::STRIP_RGB_BYTES
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardOutput + |time_host|::TimeHost
+    {
+        let total: u64 = opts.total_frames;
+        let cp3: u64 = total;
+        let cp2: u64 = |buffers|::min_u64(1200u64, cp3);
+        let cp1: u64 = |buffers|::min_u64(600u64, cp2);
+        let cp0: u64 = |buffers|::min_u64(240u64, cp1);
+
+        n64.rdp.track_fb_readbacks = true;
+        mutable saw_480i: bool8 = false;
+        let tps: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+        let safe_tps: u64 = match tps == 0u64 { true -> 1_000_000_000u64, false -> tps };
+        let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+
+        |frames|::run_range_frames_prof(n64, rdram, rdram_hidden, rom_view, sram, 0u64, cp0, opts.trace, opts.profile, @mutable saw_480i);
+        let s0: |panels|::StageStats = |panels|::capture_stage_panel(@$n64, @rdram[..], @rdram_hidden[..], rgba, strip_rgb, 0u64, cp0);
+        |frames|::run_range_frames_prof(n64, rdram, rdram_hidden, rom_view, sram, cp0, cp1, opts.trace, opts.profile, @mutable saw_480i);
+        let s1: |panels|::StageStats = |panels|::capture_stage_panel(@$n64, @rdram[..], @rdram_hidden[..], rgba, strip_rgb, 1u64, cp1);
+        |frames|::run_range_frames_prof(n64, rdram, rdram_hidden, rom_view, sram, cp1, cp2, opts.trace, opts.profile, @mutable saw_480i);
+        let s2: |panels|::StageStats = |panels|::capture_stage_panel(@$n64, @rdram[..], @rdram_hidden[..], rgba, strip_rgb, 2u64, cp2);
+        |frames|::run_range_frames_prof(n64, rdram, rdram_hidden, rom_view, sram, cp2, cp3, opts.trace, opts.profile, @mutable saw_480i);
+        let s3: |panels|::StageStats = |panels|::capture_stage_panel(@$n64, @rdram[..], @rdram_hidden[..], rgba, strip_rgb, 3u64, cp3);
+
+        let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+        let elapsed_ms: u64 = ((t1 -| t0) *% 1000u64) / safe_tps;
+        let fps: u64 = match elapsed_ms > 0u64 { true -> (total *% 1000u64) / elapsed_ms, false -> 0u64 };
+
+        let strip_path: @[u8] = @opts.strip_path[0u64..|buffers|::min_u64(opts.strip_len, |buffers|::MAX_PATH_BYTES)];
+        _ = blocks? |buffers|::write_strip_ppm(strip_path, @strip_rgb[..]);
+
+        match opts.diag {
+            true -> print_diag(@$n64, @rdram[..]),
+            false -> {}
+        };
+        match opts.dump_len > 0u64 {
+            true -> {
+                let dp: @[u8] = @opts.dump_path[0u64..|buffers|::min_u64(opts.dump_len, |buffers|::MAX_PATH_BYTES)];
+                _ = blocks? |buffers|::write_raw_file(dp, @rdram[..]);
+            },
+            false -> {}
+        };
+
+        let max_nb: u64 = |panels|::max4(s0.nb_pct, s1.nb_pct, s2.nb_pct, s3.nb_pct);
+        let max_diff: u64 = |panels|::max3(s1.diff_pct, s2.diff_pct, s3.diff_pct);
+        let any_hash_chg: bool8 = (s0.fb_hash != s1.fb_hash) || (s1.fb_hash != s2.fb_hash) || (s2.fb_hash != s3.fb_hash);
+
+        |console|::Console::write("[SOAK] w=");
+        |numbers|::write_u64_dec(s3.vi_w as u64);
+        |console|::Console::write(" ctrl=");
+        |numbers|::write_hex32(s3.vi_ctrl);
+        |console|::Console::write(" pc=");
+        |numbers|::write_hex32(s3.pc);
+        |console|::Console::write(" ai=");
+        |numbers|::write_u64_dec(s3.ai_dmas);
+        |console|::Console::write(" fps=");
+        |numbers|::write_u64_dec(fps);
+        |console|::Console::write(" | ");
+        |panels|::print_stage("f240", s0, false);
+        |console|::Console::write(" | ");
+        |panels|::print_stage("f600", s1, true);
+        |console|::Console::write(" | ");
+        |panels|::print_stage("f1200", s2, true);
+        |console|::Console::write(" | ");
+        |panels|::print_stage("f1800", s3, true);
+        |console|::Console::write(" | verdict=");
+        match {
+            n64.has_fatal_fault -> { |console|::Console::write_line("FAULT"); },
+            max_nb < 3u64 -> { |console|::Console::write_line("BLACK"); },
+            (max_diff < 2u64) && !any_hash_chg -> { |console|::Console::write_line("STAGNANT"); },
+            max_diff < 2u64 -> { |console|::Console::write_line("LOW_DELTA"); },
+            _ -> { |console|::Console::write_line("PASS"); }
+        };
+        let fmask: u32 = |odiff|::compute_feature_mask(@$n64, saw_480i);
+        |odiff|::print_feature_coverage(@$n64, fmask);
+        0i32
+    }
+
+    machine read_be32_safe(buf: @[u8], off: u64) -> u32 reaches none {
+        let ok: bool8 = (buf.length >= 4u64) && (off <= buf.length - 4u64);
+        transition ok {
+            false -> 0u32,
+            true -> load32(buf, off)
+        }
+        machine load32(buf: @[u8], off: u64) -> u32 requires buf.length >= 4u64 && off <= buf.length - 4u64 reaches none {
+            ((buf[off] as u32) <<% 24u32) | ((buf[off + 1u64] as u32) <<% 16u32) | ((buf[off + 2u64] as u32) <<% 8u32) | (buf[off + 3u64] as u32)
+        }
+    }
+
+    machine dump_words(tag: @[u8], rdram: @[u8], vaddr: u32)
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write(tag);
+        dump_step(rdram, vaddr, 0u64);
+        |console|::Console::write_line("");
+
+        machine dump_step(rdram: @[u8], vaddr: u32, idx: u64)
+            requires idx <= 8u64
+            terminates by 8u64 - idx
+            reaches |proc_auth|::StandardOutput
+        {
+            transition idx < 8u64 {
+                false -> {},
+                true -> dump_one(rdram, vaddr, idx)
+            }
+        }
+
+        machine dump_one(rdram: @[u8], vaddr: u32, idx: u64)
+            requires idx < 8u64
+            terminates by 8u64 - idx
+            reaches |proc_auth|::StandardOutput
+        {
+            let phys: u64 = ((vaddr & 0x1FFF_FFFFu32) +% ((idx *% 4u64) as u32)) as u64;
+            |console|::Console::write(" ");
+            |numbers|::write_hex32(read_be32_safe(rdram, phys));
+            dump_step(rdram, vaddr, idx + 1u64);
+        }
+    }
+
+    machine print_diag(n64: @|n64_core|::N64Console, rdram: @[u8]) reaches |proc_auth|::StandardOutput {
+        let pc32: u32 = (|n64_core|::console_cpu_pc(n64) & 0xFFFF_FFFFu64) as u32;
+        let epc32: u32 = (n64.cpu.cop0[14] & 0xFFFF_FFFFu64) as u32;
+        let status32: u32 = (n64.cpu.cop0[12] & 0xFFFF_FFFFu64) as u32;
+        let cause32: u32 = (n64.cpu.cop0[13] & 0xFFFF_FFFFu64) as u32;
+        let badv32: u32 = (n64.cpu.cop0[8] & 0xFFFF_FFFFu64) as u32;
+        let cnt32: u32 = (n64.cpu.cop0[9] & 0xFFFF_FFFFu64) as u32;
+        let cmp32: u32 = (n64.cpu.cop0[11] & 0xFFFF_FFFFu64) as u32;
+        |console|::Console::write("[DIAG] pc="); |numbers|::write_hex32(pc32);
+        |console|::Console::write(" ra="); |numbers|::write_hex32((n64.cpu.gpr[31] & 0xFFFF_FFFFu64) as u32);
+        |console|::Console::write(" sp="); |numbers|::write_hex32((n64.cpu.gpr[29] & 0xFFFF_FFFFu64) as u32);
+        |console|::Console::write(" v0="); |numbers|::write_hex32((n64.cpu.gpr[2] & 0xFFFF_FFFFu64) as u32);
+        |console|::Console::write(" a0="); |numbers|::write_hex32((n64.cpu.gpr[4] & 0xFFFF_FFFFu64) as u32);
+        |console|::Console::write(" a1="); |numbers|::write_hex32((n64.cpu.gpr[5] & 0xFFFF_FFFFu64) as u32);
+        |console|::Console::write_line("");
+        |console|::Console::write("[DIAG] status="); |numbers|::write_hex32(status32);
+        |console|::Console::write(" cause="); |numbers|::write_hex32(cause32);
+        |console|::Console::write(" epc="); |numbers|::write_hex32(epc32);
+        |console|::Console::write(" badv="); |numbers|::write_hex32(badv32);
+        |console|::Console::write(" cnt="); |numbers|::write_hex32(cnt32);
+        |console|::Console::write(" cmp="); |numbers|::write_hex32(cmp32);
+        |console|::Console::write_line("");
+        |console|::Console::write("[DIAG] mi_intr="); |numbers|::write_hex32(n64.io.mi_intr);
+        |console|::Console::write(" mi_mask="); |numbers|::write_hex32(n64.io.mi_mask);
+        |console|::Console::write(" sp_pc="); |numbers|::write_hex32(n64.rsp.pc);
+        |console|::Console::write(" sp_st="); |numbers|::write_hex32(n64.rsp.status);
+        |console|::Console::write(" dp_st="); |numbers|::write_hex32(n64.rdp.dp_status);
+        |console|::Console::write(" pi_st="); |numbers|::write_hex32(n64.io.pi_status);
+        |console|::Console::write(" si_st="); |numbers|::write_hex32(n64.io.si_status);
+        |console|::Console::write_line("");
+        |console|::Console::write("[DIAG] vi_ctrl="); |numbers|::write_hex32(n64.io.vi_control);
+        |console|::Console::write(" vi_orig="); |numbers|::write_hex32(n64.io.vi_origin);
+        |console|::Console::write(" vi_w="); |numbers|::write_u64_dec(n64.io.vi_width as u64);
+        |console|::Console::write(" vi_cur="); |numbers|::write_u64_dec(n64.io.vi_current as u64);
+        |console|::Console::write(" vi_intr="); |numbers|::write_u64_dec(n64.io.vi_intr as u64);
+        |console|::Console::write(" vi_frames="); |numbers|::write_u64_dec(n64.io.vi_completed_frames);
+        |console|::Console::write(" ai_fifo="); |numbers|::write_u64_dec(n64.io.ai_fifo_count as u64);
+        |console|::Console::write(" flash="); |numbers|::write_u64_dec(match n64.io.flash_enabled { true -> 1u64, false -> 0u64 });
+        |console|::Console::write(" fstat="); |numbers|::write_hex32((n64.io.flash_status >> 32u64) as u32);
+        |console|::Console::write_line("");
+        dump_words("[DIAG] @PC-16:", rdram, pc32 -% 16u32);
+        dump_words("[DIAG] @EPC-16:", rdram, epc32 -% 16u32);
+        dump_words("[DIAG] @0x80000180:", rdram, 0x8000_0180u32);
+    }
+}
