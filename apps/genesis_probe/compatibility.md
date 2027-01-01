@@ -6080,6 +6080,51 @@ to 1560 differing paths (1521 distinct payloads), 121 matching paths
 (116 payloads), six early stops and 16 inputs outside the candidate set.
 The totals still include menu and demo responses.
 
+## Menacer receiver
+
+Use the [Menacer pair command](README.md#replay-a-menacer-receiver)
+on export NTSC, with an interval of 60 fields. Keep both players'
+buttons fixed between branches. Only the time of the falling TH edge
+within a line changes. The first byte in the aim recording gives that
+time. The second byte stays identical between branches.
+
+The table gives tape stems. Append the field count and `.pad` to
+each stem, for example `office-fire-4200.pad`. Scores follow the order
+of the two aim tapes.
+
+| Game | Fields | Buttons | Aim pair | First input change | First picture change | Different pictures | Final scores |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| Menacer 6-Game Cartridge | 3000 | `tomatoes-fire` | `tomatoes-early`, `tomatoes-late` | 1601 | 1620 | 24 of 50 | 1000, 400 |
+| Body Count | 4200 | `office-fire` | `office-left`, `office-right` | 2711 | 2760 | 25 of 70 | 343, 441 |
+| T2 – The Arcade Game (US, Europe) | 5400 | `metal-start` | `metal-left`, `metal-right` | 3721 | 3780 | 28 of 90 | 500, 750 |
+
+* The six-game cartridge reaches the tomato game. The crosshair shifts
+  across the field, and the two runs finish with 17 and seven tomatoes.
+  The other five activities still need checks.
+* In Body Count, Right at 625 selects the receiver. Both runs reach the
+  office and score 196 before the crosshair moves to different targets.
+* T2 selects the Menacer with Start at 2700. The aim change separates
+  the sights during the opening attack. The `metal-button` control
+  replaces that press with A at 2750. It stays on the device menu and
+  neither side has varying PCM after 2467.
+* On the August 1992 T2 beta, `metal-start` leaves an empty battlefield
+  on both sides. PCM stops varying at 2092. Keep the earlier controller
+  comparison in the totals. This beta still needs investigation.
+
+The three scoring pairs have varying PCM through their final fields on
+both sides. A chip activity check cannot establish audio fidelity. The
+replays exercise the [receiver pins and external interrupt](../../consoles/genesis/core/video/VDP.md#external-input).
+Optical calibration and Konami Justifier support remain open.
+
+Body Count already had a controller response. The other two scoring
+pairs move the [rolling comparison](#selected-results-after-detune) to
+1562 differing paths (1523 distinct payloads), 119 matches (114 payloads),
+six early stops and 16 inputs outside the candidate set. This includes
+earlier menus and demos. The [audio totals](#three-button-pad-release)
+are unchanged. The eight Sonic, Ristar, Shinobi III and Gunstar Heroes
+picture series and all four paired execution logs matched the earlier
+three-button runs byte for byte.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
