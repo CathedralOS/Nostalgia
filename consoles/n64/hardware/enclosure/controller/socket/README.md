@@ -6,6 +6,8 @@ Use [fit.omg](fit.omg) for datums, registration, the contact load and insertion 
 
 ## Register the parts
 
+Both the assembly and the section study place the socket using the board's J1 footprint. The pinned donor defines this through-hole footprint on `F.Cu`. The body sits on the underside, with the tails pointing through the board toward the top. The mount requires 34 distinct plated terminals and two owned nonplated holes. A second check in [fit.omg](fit.omg) compares the pin and locating coordinates with the donor. The card and shell keep their independent mechanical datums.
+
 The origin on the controller board is the midpoint of the Ø4.30 mounting holes, X 0.319, Z −58.55 mm in the controller. +V points toward the cord along −Z. Insert the card along +Y. Pins 1–16 face the player at −V, pins 17–32 face +V, and each bank starts at +X. Blade centres follow the registered drills, including the rear row's 0.002 mm deviation from nominal. Both slotted shield tabs stay centred on the milling paths even where copper is offset.
 
 | Interface | Proposed nominal geometry in mm |
