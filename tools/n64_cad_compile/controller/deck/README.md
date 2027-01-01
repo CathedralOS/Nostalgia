@@ -14,7 +14,7 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 
 ## Construction
 
-One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror the exterior across X = 0. Evaluate the two interior cutter envelopes independently. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations and 16 cavity stations per meridian, selected from the 29-point design profile. The upper comes from this connected surface before drilling the controls and attaching the posts.
+One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror the exterior across X = 0. Evaluate the two interior cutter envelopes independently. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations, 24 on the free palm, and 16 cavity stations per meridian. Both profiles use 29 storage slots. The upper comes from this connected surface before drilling the controls and attaching the posts.
 
 Fabrica's [section tools](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/sections) interpolate each fitted curve and height field, trace cubic spans and bridge the indexed meridians. Opening the old cover requires a single closed boundary. The replacement must have consistent winding, no open edges, positive volume and Euler characteristic 2. Opposing-wall distances and non-neighbor crossings need the separate checks on the finished part.
 
@@ -348,6 +348,83 @@ the grips out of the fit. The blue view still shows longer tips than the
 photo, while the gray view suggests a lateral offset at the center grip.
 These projections disagree about shortening the handles. Preserve the
 measured Z spans until a registered physical measurement is available.
+
+### Transverse rise through the outer wings
+
+An almost unchanged outline hid a narrow, rounded crown. At Z = 8 mm
+the outer flank fell 2.322 mm from |X| = 65 to 74. The archived mean
+was 1.468 mm. At Z = 22 the opposite flank fell 1.932 mm toward
+|X| = 56, compared with 1.101 mm. The prior rise checks and all
+ten wing tip checks passed on that shell.
+
+[WING_CROWN](../feature_checks.omg) uses the same 0.75 mm rise budget
+as [the grip survey](#grip-depth-and-taper). At each even Z from 4 to 24
+use the highest upper intersection at |X| = 65 as a local datum.
+Subtract its height from both flank heights, on both hands. Compare the
+44 signed rises separately to the mirrored means from `ee3d767e`
+rounded to 0.01 mm. Revision `9d7b774b` fails the new check at the two
+stations above. Keep registration and seating independent of this fit.
+
+[The revised meridians](section.omg) raise the inner and outer knuckles
+on the cover and cavity. Adjust the cubic end slopes through the palm.
+[The exterior strips](loft.omg) take three intermediate samples of the
+same curve on each of meridians 29 through 55. Terminate each narrow
+strip at a shared coarse vertex. Use [the smaller turn](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/sections)
+only on this free web and its join to the knuckle. The landing, split
+and control positions retain their original construction. A trial using
+just raised knuckles narrowed the displacement errors but raised
+the transverse slope error from 4.08° to 4.90° on the outer half.
+
+| Measured against the stored shell | Previous | Revised |
+| --- | ---: | ---: |
+| RMS rise, even Z, both flanks, mm | 0.495 | 0.142 |
+| RMS rise, odd Z from 5 to 23, mm | 0.499 | 0.142 |
+| RMS width, 1.5 mm below crest, mm | 2.130 | 0.369 |
+| RMS slope, inner half, degrees | 3.82 | 3.87 |
+| RMS slope, outer half, degrees | 4.08 | 2.24 |
+| Peak turn, inner half, degrees | 35.87 | 31.21 |
+| Peak turn, outer half, degrees | 21.53 | 21.94 |
+
+Use unrounded values from both sides for the table. At each integer
+Z from 3 through 31 isolate the side grip at |X| > 36 mm. Take the
+distance between the two outermost crossings 1.50 mm below the
+highest point of each section. Average the widths across the two
+grips before comparing to the archive.
+
+For independent slope measurements, average the highest left and
+right Y values at each common |X|. Step in 0.50 mm increments with
+Z starting at 3.25 and ending at 30.75. Take |X| from 50.25 through
+75.75, retaining points strictly over 2 mm inside the mean archived
+wing limits. This gives 1,167 points below |X| = 64 and 1,321 above.
+Use the angle of a centered 2 mm chord for slope. For the peak turn use the
+absolute change between adjacent 1 mm chord angles on the finished model. The inner
+slope error rose slightly and the 31° turn near (51.75, 10.75)
+still exceeds the 21° archived peak. These are uncalibrated section
+comparisons. A better height fit can hide a local ridge.
+
+Also retain the sign of the turn as |X| increases. A positive turn
+on this convex crown indicates a dip. Across the 2,488 samples the
+count over +5° fell from 90 to 71. The archive has none. The largest
+remaining positive turn is 12.35° at |X| = 60.75 and Z = 30.25,
+where the middle sample is 0.11 mm below the 2 mm chord. Check the
+actual sections alongside the shaded images.
+
+The upper gained 324 triangles (30,164 to 30,488) and 178 welded
+vertices in the installed export with exposure (24,521 to 24,699).
+A separate direct export without exposure gained 134 vertices
+(25,018 to 25,152). Solid volume increased by 257.62 mm³,
+about 0.27 g at 1.04 g/cm³. Take the highest Y hit at integer |X|
+from 56 through 74 and integer Z from 4 through 24 on both grips.
+From that face, cast along its inward geometric normal to the first
+exit. The smallest of these 798 distances went from 2.135 to 2.145 mm.
+One path through a fastener support still measures 12.39 mm.
+Check sink and cooling at the support. This sampling cannot establish
+a global wall bound or clean pull.
+
+Check the [installed cap and shared cameras](../../../n64_mechanics/README.md#check-camera-sensitivity-independently)
+alongside these sections. The near-frontal camera is particularly
+sensitive to lens depth. Keep the grip lengths tied to the physical
+survey. Neither grip tips nor photographs determine the web heights.
 
 ### Longitudinal roll at the wing tips
 
