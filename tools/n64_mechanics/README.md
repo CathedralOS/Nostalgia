@@ -34,6 +34,8 @@ and rear shoulder, `ports` for the power switch, controller sockets and cartridg
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 
+Use `studio` to repeat the registered gray, blue and loaded views using the [offline triangle tracer](https://github.com/CathedralOS/Fabrica/tree/main/source/rendering/studio) in a separate directory. Use `marks` for close views of the rear controller and console lettering. Each hit samples three disk lights with 12 rays apiece and 24 sky rays over 25 mm. A traced hit reports its owner independently of raster depth offsets. These captures omit translucent parts and have one primary sample per pixel. Keep all mechanical and sealed checks in the review.
+
 For views from more than 30° below horizontal, the Fabrica turntable applies a half turn to the resolved assembly and camera together under fixed studio lights. It restores the original pose immediately after rendering. Projected positions, albedo and mechanical measurements stay unchanged.
 
 [Landmarks](landmarks.omg) pairs eight manually observed control centres
