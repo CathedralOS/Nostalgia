@@ -6,6 +6,12 @@
 
 Build [`n64_inspect`](../README.md), then run `n64_inspect mating`. Exit zero means the survey ran on a valid trial assembly. Any reported conflict remains a blocker. `copper` independently checks the authored eight circuits. `GamePakContactTests` checks the frame, drill coordinates, angled slot and blade projection. The survey makes no artwork changes.
 
+## Check the finished connector
+
+Run `n64_inspect connected`. [Registration](registration.omg) compares every indexed corner of all eight loaded gold stampings in station-local coordinates after mesh compaction. The numerical readback allowance is 0.002 mm. This is independent of contact preload and tooling tolerances.
+
+The previous instance pass reused tessellation storage for each intervening housing wall. Its readback still gave eight connected components seated at zero gap. The second through eighth leaves contained displaced vertices with up to 60.575 mm error. Keep [housing tessellation](../../../consoles/n64/hardware/enclosure/console/edge/assembly.omg) separate from the entire contact pass. [GamePakContactTests](../cartridge_tests.omg) injects a late deformation with intact seating.
+
 ## Pin coordinates
 
 Face the label from the controller ports. X increases from the power switch to reset. Front pins 1–25 face +Z. Rear pins 26–50 face −Z. Both rows run from X = −30 to +30 at nominal 2.50 pitch, with pin 26 behind pin 1. All lengths are in mm.
