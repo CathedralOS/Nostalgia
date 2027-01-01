@@ -66,4 +66,4 @@ build/trace/n64_deck_trace --shelf build/n64_cad_top.stl
 | `SHELF_PROFILE` | Compare all 1,288 [archived readings](pedestal_reference.omg). Review the largest Z discrepancy at constant height as well as the two point-to-segment distances. |
 | `SHELF_PULL` | Look inside the shelf tip as well as outside. The early sloping profile had 0.570 mm of reverse travel on the inner face. Check winding and coverage if the result is incomplete. |
 
-Use `console` for the radial cuts, minimum stock, offsets and assembly. The trace checks the supplied surface and assumes a correctly wound upper. It cannot qualify draft or thickness on other surfaces.
+Use `console` for the radial cuts, minimum stock, offsets and assembly. `APRON_RETURN` checks adjacent faces in the specified volume. `REFINED_RETURN` follows every face touched by the two subdivision passes and checks the turn into its neighbours even beyond that volume. The trace checks the supplied surface and assumes a correctly wound upper. It cannot qualify draft or thickness on other surfaces.
