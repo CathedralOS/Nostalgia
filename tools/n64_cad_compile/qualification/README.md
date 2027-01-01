@@ -29,6 +29,7 @@ build/n64-compiler/n64_cad_compile verify
 | Reconcile fit and strength | [Joint map](joints/README.md), [locator.omg](joints/locator.omg) | Separate H2/H7 location, H1/H6 clamp and mean pressure |
 | Trace the whole PCB outline | [perimeter.omg](joints/perimeter.omg) | Every edge through the stock band, including rotation and part tolerances |
 | Bound moving surface clearance | [rocking.omg](joints/rocking.omg) | D-pad sweep with free and coupled plunge |
+| Follow a hinged shoulder | [Paddle, sockets and motion](../controller/shoulder/README.md), [evidence](joints/shoulder.omg) | Whole-stroke shell and bare-board separation, sampled bearing material, axial overlap and assumed wear |
 | Inspect seats and travel | [assembly.omg](joints/assembly.omg) | All seven screws, pilot, radial paths, H1/H6, rocker to contact plane |
 | Inspect the screw wall | [web.omg](joints/web.omg) | Three bearing sections, mouths at axes 6 and 7, common seat widths and mean pressure |
 | Compare processes | [process.omg](process.omg) | PA12 printing, ABS tooling, locator pitch and load assumptions |
@@ -38,13 +39,14 @@ build/n64-compiler/n64_cad_compile verify
 
 ## Interpret the files
 
-`build/features.json` maps triangle ranges to persistent features and includes SHA-256 of four binary STLs (three finished parts and one oversize lower pin blank), three faceted STEP solids, two [board reference files](../../../consoles/n64/hardware/board/reference/) and the analytic locator plate. The PCB source files remain in that reference directory. The compiler re-encodes the four solids and compares every STL triangle byte and the complete STEP files before hashing them. For the three finished parts the compiled FCAD and STL share triangle order and coordinates. `n64_ctrl_lower_stock.stl` is an alternative machining blank for the lower shell. Its pins cannot enter the board until machined. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices. For rocker sweeps the first face belongs to part 3 and its neighbor belongs to part 1.
+`build/features.json` maps triangle ranges to persistent features and includes SHA-256 of six binary STLs (five finished parts and one oversize lower pin blank), five faceted STEP solids, two [board reference files](../../../consoles/n64/hardware/board/reference/) and the analytic locator plate. The PCB source files remain in that reference directory. The compiler re-encodes the six solids and compares every STL triangle byte and the complete STEP files before hashing them. For the five finished parts the compiled FCAD and STL share triangle order and coordinates. `n64_ctrl_lower_stock.stl` is an alternative machining blank for the lower shell. Its pins cannot enter the board until machined. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices. For rocker sweeps the first face belongs to part 3 and its neighbor belongs to part 1.
 
 `build/qualification.json` binds every check to the exact manifest. The same digest appears on `build/trial.blank`. Preserve all bytes and line endings. Change the plan revision in [run.omg](run.omg) when acceptance semantics change. The datum and tolerance choices are engineering proposals. The counts overlap when multiple statistics describe one feature. A sampled success leaves the corresponding obligation unresolved.
 
 | IDs | Meaning |
 | --- | --- |
 | Part 1, 2, 3, 4, 5, 6 | Upper shell, lower shell, D-pad rocker, unpowered PCB gauge, locator gauge, lower machining blank |
+| Part 7, 8 | Left and right shoulder keys in [assembly coordinates](../controller/shoulder/README.md) |
 | Feature 0, 1–7 | Whole part, screw axes in [fastener order](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) |
 | 8–9 | H2 and H7 locating posts on the lower and its blank |
 | 10–15 | D-pad, stick, Pak, PCB, Z, START |

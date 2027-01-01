@@ -40,7 +40,7 @@ A perimeter test measured nearest shell points from 130,339 samples per shell. S
 
 ### Upper wall measurements
 
-The [inner tool](../../../../../tools/n64_cad_compile/controller/terraces.omg) leaves stock under the D-pad, Start and C wells and sets the spine relief farther from the rear wall. A comparison with the previous stepped shell found identical exterior Y values at 644,333 shared hits on a 0.125 mm XZ grid. FreeCAD read the reinforced upper STEP as one valid solid of 31,396.33 mm³.
+The historical r5 inner tool left stock under the D-pad, Start and C wells and set the spine relief farther from the rear wall. A comparison with the previous stepped shell found identical exterior Y values at 644,333 shared hits on a 0.125 mm XZ grid. FreeCAD read the reinforced upper STEP as one valid solid of 31,396.33 mm³.
 
 | Region | Exterior point X, Y, Z in mm | Minimum sampled wall path in mm |
 | --- | --- | --- |
@@ -56,6 +56,8 @@ Probe downward on a 0.25 mm XZ grid, accepting upper surfaces at Y ≥ 26 mm wit
 Exclude paths ending at the parting plane when the paired lower surface lies within 0.18 mm and the opposing normal dot product is below −0.999. This excluded 193 paths. At (−28, 26, 1.57), the 0.655 mm path ended on the seam facing the lower half across a 0.156 mm gap. At Y = 26.40 mm on the same section the wall measured 1.801 mm.
 
 The sampled walls exceeded the 1.20 mm design target. Sampling can miss local minima around edges, ribs and bosses. The nominal lower screw web between the Ø6.60 mm post and Ø5.14 mm driver recess is 0.73 mm. Check for cracking during repeated closure.
+
+The r6 [connected sections](../../../../../tools/n64_cad_compile/controller/deck/README.md) share their boundary vertices with the case. Both the outer surface and the inner stock use the same guide family. The earlier STEP volume and sampled wall values do not carry over.
 
 ### Control travel
 
