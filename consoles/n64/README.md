@@ -40,3 +40,7 @@ Follow the register cursor through [VR4300](state/codec/cpu.omg), [RSP](state/co
 - `core/` — Pure-LLE `nostalgia_n64_core` (`NEC VR4300` MIPS III via `Silicon/processors/mips`, exact 2:3 `RCP` clock, `RSP` VU/SU + DMA, pixel-exact `RDP` rasterizer/combiner/blender + 9-bit RDRAM coverage, `VI` 5×3 silhouette AA scanout, `AI`/`PI`/`SI`/`RI`, `PIF`/`CIC`/Joybus/`NUS-020` VRU mic).
 - `state/` — Portable `"I64S"` binary savestate codec, instant savestate slots, subframe-exact physical device-event `"I64M"` TAS engine, and deterministic state/frame hashing.
 - `hardware/` — Physical `NUS-001` / `NUS-CPU-04` / `NUS-01A-01` Fabrica hardware engineering package (`nostalgia_console_n64_hardware`), `.fab` circuits, power tree, and physical cable rig.
+
+Use the [headless replay tool](../../tools/n64_replay/README.md) for
+fixed-budget CPU timings and bytewise state comparisons on the
+N64NICCC, Cube and LZ77 demos.
