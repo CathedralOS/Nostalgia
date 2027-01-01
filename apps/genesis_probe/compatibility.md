@@ -6738,6 +6738,47 @@ using deployment. This brings the totals to 1628 differing paths
 and 16 inputs outside the candidate set. Differences include menus
 and demos.
 
+## Stadium battles and campaign orders
+
+Generate the [gameplay tapes](README.md#generate-the-regression-tapes)
+and use `--pairs 120` with each pair on the Taiwanese releases. Use
+the left and right suffixes except where indicated. P2 stays released.
+
+| Game | Pair | Fields | First P1 change | First different picture | Different samples |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pokémon Stadium | stadium | 7920 | 1840 | 1920 | 51 / 66 |
+| Pokémon Stadium | stadium (retry, expire) | 10080 | 7020 | 7080 | 26 / 84 |
+| Sangokushi V | wu-order | 9720 | 5550 | 5640 | 35 / 81 |
+| Sangokushi V | wu-amount | 9720 | 6750 | 6840 | 25 / 81 |
+
+The earlier [combat check](#lk3-cartridge-replays) missed a write to
+`$660031`. With the faster button sequence both branches stopped
+at PC `$1B88` on the bank-only model, at fields 2730 and 2451
+respectively. With the [LK3 registers](../../consoles/genesis/core/SRAM.md#lk3-cartridge-boards)
+connected, both battles advance. At field 7920 the left branch is
+counting down on Continue while the other still shows combat.
+
+The longer pair repeats the left battle through a knockout. Pressing
+Start during Continue returns to the matchup by field 7200 and a new
+battle with 150 HP by 7680. With Start released the countdown expires,
+Game Over appears and the title returns. Both runs receive the same
+B presses from 8100.
+
+In the October 201 campaign, `wu-order` opens the city map on one
+branch. The other spends one gold and leaves 10099. For `wu-amount`
+both take the same route into the amount editor. At field 8880 the
+left branch has 10040 gold and two actions remaining. The right
+branch returns to the map at 9000 with the initial 10100 and three
+actions. Both show 23600 food.
+
+All eight runs had varying PCM in the last field and no unmapped
+Z80 accesses. Sound accuracy and longer campaign play remain open.
+Count only the first Stadium pair and `wu-amount` in the
+[rolling comparison](#selected-results-after-detune). There are
+1630 differing paths (1589 distinct payloads), 51 matches (48 payloads),
+six early stops and 16 inputs outside the candidate set. The differing
+paths include menus and demos.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
