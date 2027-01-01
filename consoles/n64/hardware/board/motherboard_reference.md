@@ -70,3 +70,22 @@ grep 'X197.12Y-133.59' OpeN64-PTH.drl
 cp "$pcb" donor_default.kicad_pcb
 kicad-cli pcb drc --refill-zones --all-track-errors --severity-error -o default.drc donor_default.kicad_pcb
 ```
+
+## CE1–CE10 seated aluminium cans
+
+**The current CE land pattern blocks manufacturing release.** [Layout](layout/passives.omg) retains all twenty rectangular 1.20 × 1.20 mm pads at ±2.00 mm and the existing netlist. Pin 1 faces positive board Y. CE1–8 serve V12_AV and CE9–10 serve VDD33. The marked cathode faces ground. Each 0.65 × 0.15 mm terminal bears across 1.20 mm of copper, giving 0.780 mm² of gross overlap and 0.275 mm side margin. The proposed case drawings leave metal unsupported at both ends.
+
+| Design group | Case Ø × H | Carrier | Heel–toe radii | Unsupported heel / toe | Reference pad length × width and pitch |
+| --- | --- | --- | --- | --- | --- |
+| CE3–6, CE8, 33 µF | 5 × 5.4 | 5.30 square | 0.75–3.25 | 0.65 / 0.65 | 3.0 × 1.6 on 4.4 |
+| CE1–2, CE7, CE9–10, 100 µF | 6.3 × 7.7 | 6.60 square | 0.90–3.90 | 0.50 / 1.30 | 3.5 × 1.6 on 5.4 |
+
+Sixteen terminals have Ø0.30 routing vias at their centres. After deducting the drill area, each has 0.709314 mm² of bearing. Only the four CE3 and CE4 terminals retain the full 0.780 mm². These are area checks before finish and solder, independent of the display. The tab spans each bore. Specify a qualified fill-and-cap process or move the vias clear of paste to avoid solder loss.
+
+All dimensions are millimetres. The two Nichicon case families come from KiCad's [5 × 5.4](https://github.com/KiCad/kicad-footprints/blob/7ebfa6b23cc292a56f751b7b5f4a0e12eeef69dd/Capacitor_SMD.pretty/CP_Elec_5x5.4.kicad_mod) and [6.3 × 7.7](https://github.com/KiCad/kicad-footprints/blob/7ebfa6b23cc292a56f751b7b5f4a0e12eeef69dd/Capacitor_SMD.pretty/CP_Elec_6.3x7.7.kicad_mod) roundrect footprints with R0.25 corners. [Small STEP](https://github.com/KiCad/kicad-packages3D/blob/b8b3cfdfad88ba66f21002b3de51dc6f7d55ba5a/Capacitor_SMD.3dshapes/CP_Elec_5x5.4.step) and [large STEP](https://github.com/KiCad/kicad-packages3D/blob/b8b3cfdfad88ba66f21002b3de51dc6f7d55ba5a/Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.step) are © 2018 KiCad StepUp, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) with its electronic-design exception. Only measurements enter the new section model.
+
+- In both files compare vertices 22, 24, 66 and 639 for the heel roll and bead. The bead centres lie 1.800 and 2.248 above the seating plane. Vertex 1238 fixes the lid and polarity chord. Vertices 283, 293, 412 and 422 bound the shaped carrier.
+- Vertices 720, 815, 955, 1090, 1112 and 1122 and surfaces 1077 and 1159 bound the terminals. The measured inner end is the half-round centre minus R0.325. The mesh uses a rectangular heel envelope. Bearing excludes the entire half-round.
+- Add 0.035 copper to the STEP heights for the board-relative stack. The 7.5 and 10.5 placement heights are retained limits. The [assembly test](layout/packages_test.omg) checks projected case and terminal boxes against top-side footprint bodies, including other carriers. It does not establish trace, hole, shielding or case clearances. The display simplifies small carrier corner radii and omits the 0.2/0.5 high corner ears above the flat 0.65 carrier seat.
+
+As a cross-check, [OpeN64 C28](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64.kicad_pcb#L1230) specifies 33 µF / 25 V with another case and 1.75 × 3.25 pads on 5.09 pitch. This comparison does not establish interchangeability. Choose orderable parts for ripple, temperature, life and rail derating, then revise and reroute lands using the selected manufacturer drawings. Repeat copper, mask, stencil, height and seating checks before release.
