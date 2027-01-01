@@ -590,7 +590,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 479 with `--gameplay`.
+output directory. It writes ten input files by default or 487 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
@@ -604,6 +604,8 @@ press to `brawl` to leave a pause or inventory screen.
 For [mission entry and steering](compatibility.md#mission-entry-and-steering),
 compare `patrol-plane` with `skyline` to isolate a single Start press
 in Exo Squad. Use `squad` to check flight after resuming.
+For [Pringles stage selection](compatibility.md#pringles-stage-selection)
+compare the three `chips` pairs before the longer `crunch` run.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg

@@ -6052,6 +6052,34 @@ and six stop early. Another 16 inputs remain outside the candidate set.
 Earlier comparisons include menus and demos. These counts measure
 responses to the selected inputs and cannot establish full playability.
 
+## Pringles stage selection
+
+Two local paths contain the same game bytes. Start at 335 brings up
+stage selection. To isolate the next button, hold it for nine fields
+at 431. Leave all other inputs fixed and compare the two directions
+at 825 on export NTSC, sampling every 30 fields through 1800.
+
+| Pair | At 540 | First different picture | Different pictures |
+| --- | --- | ---: | ---: |
+| `chips-b` | Opening logo | None | 0 of 60 |
+| `chips-a` | Onion stage | 840 | 33 of 60 |
+| `chips-c` | Onion stage | 840 | 33 of 60 |
+
+The A and C runs gave identical picture sequences for each direction.
+At 990 Left scored four and Right scored nine. Right returned to stage
+selection before Left. Some of the later differences are in that menu.
+
+On both paths the 3000-field `crunch` pair confirms with C at 431 and
+changes direction at 650. The character bounces between different stacks
+and the scores diverge. The first different picture is at 660, with 52
+of 100 different in total. PCM varies through 2825 on Left and 2839 on
+Right. Both runs return to stage selection. Longer play remains open.
+
+Counting this response once per path moves the [rolling comparison](#selected-results-after-detune)
+to 1560 differing paths (1521 distinct payloads), 121 matching paths
+(116 payloads), six early stops and 16 inputs outside the candidate set.
+The totals still include menu and demo responses.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
