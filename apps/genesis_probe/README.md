@@ -573,7 +573,7 @@ for the Mode control and menu sequences.
 Use `--menacer BUTTONS AIM` in place of `--tape` for a frame, series
 or audio capture. The first file contains ordinary P1 input and the
 Menacer buttons in the P2 byte. Use the pad masks for A (trigger),
-B, C and Start. The [receiver](../../consoles/genesis/core/menacer.omg)
+B, C and Start. The [receiver](../../consoles/genesis/core/lightgun.omg)
 drives the four input bits active high. P2 direction bits have no effect.
 
 The second file gives the falling TH edge for each field, as two bytes.
@@ -599,6 +599,29 @@ build/replays/omega-program --review 60 build/routes/tomatoes-early-3000.pad bui
 See [Menacer results](compatibility.md#menacer-receiver) for the
 corresponding Body Count and T2 controls.
 
+### Replay a Justifier
+
+Use `--justifier BUTTONS AIM` for a frame, series or audio capture.
+Port 1 keeps its pad. The second button byte drives the blue gun on
+port 2 with A (64) for the trigger and Start (128). Leave both bits
+clear to release the buttons. The [port](../../consoles/genesis/core/lightgun.omg)
+converts them to active-low inputs. The probe leaves the optional
+pink gun disconnected.
+
+Use the same [fraction and scanline format](#replay-a-menacer-receiver)
+as the Menacer. A scanline of 255 suppresses the sensor edge while
+leaving the trigger available for offscreen shots. The paired command
+compares two aim files with identical buttons. Use the same aim files
+in the review. `early` and `late` refer to the time within a line.
+
+~~~sh
+build/genesis/omega-program --justifier-pairs 30 build/routes/patrol-shots-3000.pad build/routes/door-early-3000.pad build/routes/door-late-3000.pad build/bank lethal-enforcers.zip
+build/replays/omega-program --review 30 build/routes/door-early-3000.pad build/routes/door-late-3000.pad build/bank 1
+~~~
+
+See the [Lethal Enforcers results](compatibility.md#konami-justifier)
+for the sequel's recordings and the score checks.
+
 ### Replay four J-Cart controllers
 
 Use `--jcart <system.pad> <cartridge.pad>` in place of `--tape <file>` in
@@ -621,7 +644,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 497 with `--gameplay`.
+output directory. It writes ten input files by default or 503 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
