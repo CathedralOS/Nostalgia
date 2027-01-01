@@ -74,6 +74,18 @@ H2 and H7 locate the board independently on two short pins from the lower half. 
 
 Each post root samples the original wall through its center and 32 radial stations, then extends into the wall before union. Rotating the triangulation of consecutive cutters prevents coincident radial edges. The finished shells must pass axial and eight-sector probes for the shaft, bearing surface, pilot and shoulder. Each face control and the Pak connector must also have a clear centerline. The volume test applies to a whole batch. Inspect each relief separately when the cutter layout changes.
 
+## Controller Pak sleeve
+
+The [receiver](pak_bay.omg) shares the [NUS-004 insertion frame](../pak/README.md). Inspect the [empty sleeve in the rear view](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/5.jpg) for the flaring sides, finger opening and wall running into the cable seat. The cable itself was modified on that specimen. All sizes here are design proposals or measurements of our solids.
+
+In the lower shell at revision `24c2534a`, the rear depth at X = 24 changed from 73.30 to 71.18 mm between Y = 13.49 and 13.60. A straight socket ran into the sloping skin and left a shelf. To recover the shoulder, use the existing shell at Y = 16 as a guide. At X = 5.5, 15 and 24 its depths are 75.18, 74.69 and 72.46 mm. The [formed crown](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/sections/README.md) follows that section into a 63.8 mm wide root. The mouth steps down to 57.6 mm. The finished root must change less than 0.10 mm across the old shelf on each flank.
+
+The joint now reaches Y = 16.70. Cut the relief for the cord retainer on the cable centreline, 0.319 mm left of the connector. Fuse the receiver before boring the cord exit. The pocket behind the floor removes 9,890 mm³ before cutting the 38 × 9.2 mm J1 opening. The floor must measure 2.40 ± 0.02 mm at both probes. A conical cutter opens the finger grip through the rim. Check the centre and both cheeks on the finished shell.
+
+Read `PAK_BAY` during a controller build. The minimum signed exterior setback is about 0.127 mm over 5.8 mm, above the 1° target. The pocket also requires 1°. Before cutting the scoop, the entry lip and collar ledge measure at least 1.14 and 1.36 mm in their section planes. These checks cover discrete draw profiles. The straight internal guides, blend into the grip, cut surfaces, retained thickness near the cord and potential sinks still need process review.
+
+`PAK_INSERTION` compares swept sections against the completed lower shell. The carrier requires more than 0.25 mm and the tongue including contact plating requires more than 1 mm. Stop the collar 0.01 mm before seating and check for loss of clearance with 0.05 mm overtravel. Verify the stop plane independently on both sides. These checks cover a straight, aligned insertion into the sleeve. Check connector pressure, board registration and tolerance extremes separately.
+
 ## Optical stick and rear Z button
 
 The upper shell carries an annular boss under the 31.2 mm gate opening. A 27.0 mm throat lets the module barrel pass. The 30.6 mm skirt bears on the 1.4 mm thick ledge at Y = 34.8 mm.
