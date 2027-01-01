@@ -34,6 +34,8 @@ and rear shoulder, `ports` for the power switch, controller sockets and cartridg
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 
+For views from more than 30° below horizontal, the Fabrica turntable applies a half turn to the resolved assembly and camera together under fixed studio lights. It restores the original pose immediately after rendering. Projected positions, albedo and mechanical measurements stay unchanged.
+
 [Landmarks](landmarks.omg) pairs eight manually observed control centres
 with switch datums and estimated cap heights. The two 800 × 800 frames are
 [manette-n64.webp](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/manette-n64.webp)
