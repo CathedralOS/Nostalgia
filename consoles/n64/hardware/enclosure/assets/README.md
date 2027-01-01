@@ -16,6 +16,8 @@ The [EXT cover](base/n64_ext_cover_asset.omg) and [service recess](../../../../.
 
 The two [Joybus banks](joybus/) include a housing and six terminals per pair. Use the [assembly notes](../peripherals/joybus.md) and [compiler](../../../../../tools/n64_cad_compile/joybus/README.md) for axes, land placement and installed clearance.
 
+The [cartridge compiler](../../../../../tools/n64_cad_compile/cartridge/README.md) produces the [label half](cartridge/n64_cart_front_asset.omg) and [screw half](cartridge/n64_cart_rear_asset.omg). Regenerate both whenever the PCB mounting pattern changes.
+
 The [Game Pak guide](cartridge/n64_guide_asset.omg) seats on J1 and carries two [hinged dust doors](../peripherals/nus01_door.omg). Their shared [leaf](cartridge/n64_dust_leaf_asset.omg) is exported once. The runtime uses the common solid builder for both instances.
 
 The [axial controls](buttons/) store local visibility separately from the triangle data. See [key datums](../controller/button_stack.omg) and [tooling](../../../../../tools/n64_cad_compile/controller/controls/README.md).
