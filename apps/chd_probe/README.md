@@ -95,7 +95,8 @@ steps profile chd_sha1 pc width height argb_sha256 filename.chd
 ```
 
 - Use a decimal budget from 1 through 4294967295. The probe checks the 40 hexadecimal digits of the SHA-1 stored in the CHD v5 header before opening the disc. This checks identity only. It does not verify the entire image.
-- All profiles use `--gdrom-g2apro-zero-pad-extended --with-flash`. Use `base` for those options alone, `sq` for zero-filled store queues, `font` for the synthetic ROM font vector or `both` for both additions. Use `ip` for the base options with `--ip-bin` or `pvr` for the base options with `--pvr-low-byte`. See the [board assumptions](../../consoles/dreamcast/README.md).
+- All profiles use `--gdrom-g2apro-zero-pad-extended --with-flash`. For direct entry use `base` for those options alone, `sq` for zero-filled store queues, `font` for the synthetic ROM font vector, `both` for both additions or `pvr` for `--pvr-low-byte`.
+- To run the disc bootstrap, use `ip` for `--ip-bin` or `ip-sq` for `--with-zero-sq --ip-bin`. The latter seeds the SH-4 store queues before the bootstrap starts. Both use [synthetic system initialization](../../consoles/dreamcast/README.md#optional-disc-bootstrap). The platform licensing screen alone does not establish a game boot.
 - A dash requests discovery. `Sweep observed` includes early guest faults and blank fields. A nonuniform field produces an ARGB SHA-256. Inspect the [field capture](#dreamcast-field-capture) for recognizable game content before using it as a reference.
 - For regression checks enter the stop PC as eight hexadecimal digits without a prefix, the width and height in decimal and the digest as 64 hexadecimal digits. `Sweep matched` requires a budget stop at that exact tick and PC, matching dimensions and identical nonuniform composed pixels. Opaque replay is unavailable in this mode.
 
