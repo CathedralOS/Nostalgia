@@ -30,6 +30,8 @@ The board origin is its front-left corner. Convert micrometres to console millim
 
 ## Front corner shoulders
 
+The [case joint](../../../../../tools/n64_cad_compile/console/apron/joint.omg) uses the same Fabrica stepped parting operation as the controller. Split at Y = 30.725 mm and machine two 1.00 mm returns with 0.20 mm lateral play, 0.24 mm axial clearance and 0.70 mm overlap. The compiler measures the remaining gaps on both finished shells, allowing planar contact only at the six screw seats. Thirteen front sections check for stock across the seam, including the center of the indicator. These nominal dimensions still need a tolerance stack for warp and molding shrinkage.
+
 The [pedestal profile](../../../../../tools/n64_cad_compile/console/shoulder.omg) sweeps around each front corner. It forms a shelf near Y = 35.6 mm, a neck inset by 5.8 mm and an overhanging hood. The mold reference uses 3.4 mm and 4 mm radii to offset a 2.2 mm web without turning the inside faces through each other. Tighter 0.85 mm and 1.15 mm exterior radii leave extra material on the exposed lips. This is a re-entrant profile. A production mold would need a parting and side-action review.
 
 The compiler checks corresponding triangle orientation before any cut and measures the finished section on both lobes. It rejects the old continuous ramp. The 27-ring loft uses 30° corner samples and omits two straight wall stations. Against a 32-ring trial, Fabrica’s sampled STL comparison reported at most 0.13 mm upper-shell displacement and less than 0.01 mm on the lower shell. This compares two tessellations of the same design, without establishing the accuracy of the design against an original unit.
