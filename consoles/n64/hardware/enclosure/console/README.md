@@ -21,13 +21,13 @@ The [material proposal](n64_console_details.omg) uses a single graphite ABS pigm
 | Game Pak | [cartridge.omg](../../board/layout/cartridge.omg), [nus01_board.omg](../peripherals/nus01_board.omg), [nus01_shield.omg](../peripherals/nus01_shield.omg), [n64_cartridge_mesh.omg](../peripherals/n64_cartridge_mesh.omg) | Board, guide, RF sheets and [two case halves](../../../../../tools/n64_cad_compile/cartridge/README.md) |
 | Game Pak guide and dust doors | [cartridge_guide.omg](../../../../../tools/n64_cad_compile/console/cartridge_guide.omg), [nus01_door.omg](../peripherals/nus01_door.omg) | Stepped nest on J1, through pins and hinged leaves |
 
-The board origin is its front-left corner. Convert micrometres to console millimetres with X = (board X − 109000) / 1000 and Z = (72500 − board Y) / 1000. Y points up. The 218 × 145 × 1.6 mm board rests at Y = 15.2. Scene vertices use centimetres. The compiler emits millimetre solids and the viewer scales them once.
+The board origin is its front-left corner. Convert micrometres to console millimetres with X = (board X − 109000) / 1000 and Z = (72500 − board Y) / 1000. Y points up. The board fits in a 218 × 145 × 1.6 mm envelope and rests at Y = 15.2. Two [rear cutbacks](../../board/nus_fabrica_pcb.omg) stop at Z = −52.50 and −64.50 under the connectors. Scene vertices use centimetres. The compiler emits millimetre solids and the viewer scales them once.
 
 ## Mounting design
 
-* Six 3.2 mm PCB holes register with 5.8 mm diameter supports. Proposed M2.5 × 8 screws enter 2.2 mm pilot bores 7.2 mm deep. With a 1.60 mm board they penetrate 6.4 mm and leave 0.8 mm to the blind end. Raising the floor would leave just 0.4 mm under the old 10 mm screw pilot. Keep the same six centres, stop the pilots at Y = 8.00 and require at least 2.20 mm below each. Check thread formation, tolerance, bottom clearance and pull-out on the chosen material.
+* Six 3.2 mm PCB holes register with 5.8 mm diameter supports. Proposed M2.5 × 8 screws enter 2.2 mm pilot bores 7.2 mm deep. With a 1.60 mm board they penetrate 6.4 mm and leave 0.8 mm to the blind end. Raising the floor would leave just 0.4 mm under the old 10 mm screw pilot. Use the [board hole centres](nus001_datums.omg), stop the pilots at Y = 8.00 and require at least 2.20 mm below each. Check thread formation, tolerance, bottom clearance and pull-out on the chosen material.
 * Six M3 × 30 case screws load separate towers outside the board perimeter. A 6.7 mm counterbore seats each head at Y = 8. A 3.6 mm passage reaches the joint at Y = 30.65. A 2.6 mm pilot ends at Y = 39, leaving 1 mm beyond the screw. The tower faces touch while the two returns retain their [axial and lateral clearances](#front-corner-shoulders).
-* The rear power-side tower moved from (−54.5, −72.8) to (−88.5, −75) in X,Z to clear the power header and removable brick. The front middle tower moved from (12, 75.7) to (12, 82.3) to clear the PCB edge and expansion recess. The minimum nominal gap between a tower and the PCB perimeter is 1.7 mm. These axes are specific to this design.
+* The rear power-side tower moved from (−88.5, −75) to (−94, −80) in X,Z to clear the power header and removable brick. The front middle tower moved from (12, 75.7) to (12, 82.3) to clear the PCB edge and expansion recess. These axes are specific to this design.
 * The preview represents a screw by its head, plain shank and thread root. Validate the tap, screw material, print shrinkage, counterbore access, post strength and tightening torque with the intended fabricator before use.
 
 ## Front corner shoulders
@@ -154,14 +154,14 @@ A second comparison uses the original fixed rays directly against both sets of t
 
 ### Rear connectors
 
-The [rear pocket cutters](../../../../../tools/n64_cad_compile/console/rear.omg) reserve a wall on both sides of the split before hollowing. A 2.20 mm web at each pocket floor has a smaller window for the plug nose. The jack face ends 0.60 mm inside the web so the PCB can drop into the open base vertically. The [board-mounted jacks and mating bodies](rear_io.omg) are fit envelopes. They do not yet include terminals, keys, latches or the power supply internals.
+The [pocket cutters](../../../../../tools/n64_cad_compile/console/rear.omg) reserve a 2.20 mm web before hollowing. The split follows each setback with two 1.00 mm lands separated by 0.20 mm. Leave 0.60 mm to the jack for board installation. The [assembly](rear_io.omg) uses the same insulating solids as the [rear CAD and fit tests](../../../../../tools/n64_cad_compile/console/rear/README.md) with [separate insert stock](rear_contacts.omg). Use only as an unpowered fit trial.
 
-| Connection | Pocket width × height | Floor Z | Window | Nose |
-|---|---|---|---|---|
-| Power brick | 94.40 × 27.40 | −76.80 | 14.00 × 8.00 | 12.50 × 6.50 |
-| A/V | 27.00 × 16.60 | −83.80 | 18.80 × 8.80 | 17.50 × 7.50 |
+| Opening | Width | Ceiling Y | Back wall Z | Window | Nose |
+|---|---:|---:|---:|---:|---:|
+| Power bay | 111.40 | 40.60 | −57.30 | 20.70 × 16.00 | 18.80 × 14.10 |
+| A/V | 40.40 | 37.50 | −74.30 | 19.80 × 10.00 | 17.10 × 6.00 |
 
-All dimensions are proposed millimetres. The plug enters the jack by 3 mm with 0.25 mm side clearance and 0.35 mm at the end. The compiler checks 28 sections through the finished shells, including the window edges, backing web and case rim. The insertion checks also account for the rounded cutter corners and the transverse board offset. A passing fit does not establish electrical compatibility or mains safety.
+Dimensions in mm. The window and nose exclude the raised A/V key. The A/V recess opens below the lower edge. Ten power guides end at Y = 35.75. The outer sill drops from Y = 8.00 to 4.00 at the centre. The stepped gauge runs 0.50 mm above it. Check the [evidence and limitations](../../../../../tools/n64_cad_compile/console/rear/README.md#evidence) before changing the package datums.
 
 ### Cooling slots and EXT cover
 
@@ -215,7 +215,7 @@ The 97.00 × 24.60 × 1.10 mm lid fits a 97.50 × 25.10 mm recess. Attach two re
 
 ### Cooling and shielding
 
-The [formed tray](../../../../../tools/n64_cad_compile/console/shields.omg) spans 221.00 mm in 0.50 mm stock with 0.60 mm inside bends. Its web runs 128.50 mm from Z = −68.00 to +60.50. Two integral side tabs extend to Z = −71.00 beside the rear corner posts, making the full length 131.50 mm. They extend 2.00 mm beyond the last side intake. Leaving the old tabs at −74.50 mm dropped the measured case clearance to 0.145 mm. The shortened flanges clear by 0.620 mm. Verify both ends at Y = 16.40 mm on sections 0.05 mm either side of the termination. Set the web at Y = 11.00 mm on four 10 × 10 × 3.20 mm compressed adhesive-backed insulating pads centered at X = ±74.50, Z = ±38. Three round reliefs clear the rear PCB bosses. A 74.80 × 13.50 mm punch clears the downward-facing EXT body. The folded sides rise to Y = 25.60, above the side openings and 1 mm clear of the PCB edges. Leave the ends open.
+The [formed tray](../../../../../tools/n64_cad_compile/console/shields.omg) spans 221.00 mm in 0.50 mm stock with 0.60 mm inside bends. Its web runs forward to Z = +60.50. The rear trim follows the power cutback at Z = −54.10, then steps between X = 35 and 38 to reach Z = −65.50 under A/V. Two integral side tabs extend to Z = −71.00 beside the rear corner posts, making the full length 131.50 mm. They extend 2.00 mm beyond the last side intake. Leaving the old tabs at −74.50 mm dropped the measured case clearance to 0.145 mm. The shortened flanges clear by 0.620 mm. Verify both ends at Y = 16.40 mm on sections 0.05 mm either side of the termination. Set the web at Y = 11.00 mm on four 10 × 10 × 3.20 mm compressed adhesive-backed insulating pads centered at X = ±74.50, Z = ±38. Three round reliefs clear the rear PCB bosses. A 74.80 × 13.50 mm punch clears the downward-facing EXT body. The folded sides rise to Y = 25.60, above the side openings and 1 mm clear of the PCB edges. Leave the ends open.
 
 The [package stacks](thermal_stock.omg) use fixed cuts for the aluminium blocks. U1 takes 19 × 19 × 12.50 mm, U2 takes 23 × 23 × 12.10 mm and U3 and U4 each take 9 × 15 × 13.10 mm, in X × Z × height order. Set the top face at Y = 32.70. Bond to the underside of the 0.60 mm steel bridge at Y = 32.80 with a 0.10 mm conductive adhesive film. Each package bears on a 1.20 mm insulating thermal pad compressed to 1.00 mm, cut to the same footprint as its block.
 
