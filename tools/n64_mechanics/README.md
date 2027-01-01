@@ -57,6 +57,8 @@ nor design dimensions are generated from them.
 
 Use `loaded` to inspect the populated console with a seated Game Pak and open doors at the angle of [N64-Console-Set](../n64_cad_compile/console/controls/README.md). Match the three unobstructed Joybus faces, two switch caps and the cartridge walls at the intersection with the deck. The initial 1600 × 859 fit had 9.37 px RMS and 15.40 px worst error. Cap centres and wall heights are estimates. Assess the perimeter, exhausts, badge, expansion lid and cartridge crown separately. This view also runs in `sealed`.
 
+The two images `loaded.png` and `loaded-on.png` use the same power operation as the workbench. Read `diffuser_samples` and mean `rgb` for the visible diffuser, measured before sample reduction. Both detents must show the same nonzero sample count. The unlit surface must remain neutral or cool and the powered diffuser must gain red and become predominantly red. The former inspection moved the switch alone and left identical lens samples. This checks state and visible response. It cannot measure optical efficiency.
+
 Use `fascia` to compare the P3/P4 contact wells and the right front seam. The seam camera crops around the return at the console reference elevation. It also runs with `ports` and in the closed survey. Compare `four-fascia` and `trace-fascia` for subpixel coverage and independent light paths.
 
 Run `connected` to repeat both power positions and then add a third image with a complete controller plugged into P1 at its bench pose. Compare the two empty and occupied socket views with the identical camera.
