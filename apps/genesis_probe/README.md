@@ -568,6 +568,37 @@ Use the extra tapes in the same order for `--review` and `--compare`.
 See the [combat checks](compatibility.md#checking-extra-buttons-during-combat)
 for the Mode control and menu sequences.
 
+### Replay a Menacer receiver
+
+Use `--menacer BUTTONS AIM` in place of `--tape` for a frame, series
+or audio capture. The first file contains ordinary P1 input and the
+Menacer buttons in the P2 byte. Use the pad masks for A (trigger),
+B, C and Start. The [receiver](../../consoles/genesis/core/menacer.omg)
+drives the four input bits active high. P2 direction bits have no effect.
+
+The second file gives the falling TH edge for each field, as two bytes.
+The first byte is a fraction of a scanline measured from the HINT edge.
+The second is a zero-based scanline. Use 255 for an offscreen shot.
+For a line of `period` master ticks, the edge occurs at
+`1 + floor(fraction * period / 256)` on that line. These are receiver
+timings. The [counter wraps](../../consoles/genesis/core/video/VDP.md#external-input)
+inside the line and games apply their own offsets, so a larger
+fraction can put the crosshair farther left.
+
+Generate the [gameplay recordings](#generate-the-regression-tapes) in
+`build/routes`. Use `--menacer-pairs` to vary the two aim recordings
+with a shared button file. Use the aim files for the review too.
+Here the review columns P1 and P2 refer to the first different
+fraction and scanline respectively.
+
+~~~sh
+build/genesis/omega-program --menacer-pairs 60 build/routes/tomatoes-fire-3000.pad build/routes/tomatoes-early-3000.pad build/routes/tomatoes-late-3000.pad build/range menacer.zip
+build/replays/omega-program --review 60 build/routes/tomatoes-early-3000.pad build/routes/tomatoes-late-3000.pad build/range 1
+~~~
+
+See [Menacer results](compatibility.md#menacer-receiver) for the
+corresponding Body Count and T2 controls.
+
 ### Replay four J-Cart controllers
 
 Use `--jcart <system.pad> <cartridge.pad>` in place of `--tape <file>` in
@@ -590,7 +621,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 487 with `--gameplay`.
+output directory. It writes ten input files by default or 497 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)

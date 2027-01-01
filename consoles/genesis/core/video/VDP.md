@@ -242,7 +242,31 @@ leaves the old sample intact. This follows the Genesis Plus GX
 [counter reads](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1407-L1446),
 [register 0 handler](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1598-L1619)
 and [mode changes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1804-L1850).
-External HL triggers and Mode 4 rendering remain unimplemented.
+An external HL edge can update the held Mode 5 sample while M3
+stays set. Mode 4 rendering remains unimplemented.
+
+### External input
+
+The [Menacer receiver](../menacer.omg) supplies one falling TH edge
+per field at a caller-specified time. The [port](../ports.omg) drives
+HL if control bit 7 is set and bit 6 selects input. The [bus](../memory.omg)
+limits a batch of instructions or a STOP wait to this edge. The VDP
+samples the beam at the requested tick even when the final instruction
+retires later. Register 0 bit 1 controls counter capture independently
+of the level 2 request. With M3 clear the handler reads the moving beam.
+
+Register 11 bit 3 enables the external interrupt. A pulse with that
+bit clear does not queue a request. An enabled request stays pending
+until acknowledged and ranks below levels 4 and 6. The [interrupt
+tests](../../tests/interrupts.omg) exercise priority, STOP, a field
+wrap, counter capture and the port's output mask.
+
+This follows the [port and counter observations in Sega Genesis
+Lightguns](https://gendev.spritesmind.net/mirrors/eke/gen_lightgun.pdf#page=2).
+These are software observations. Pulse duration is approximated as
+16 master ticks. The caller supplies the time after receiver delay.
+Brightness, pulse accumulation, IR reset timing and the optical path
+are outside this model.
 
 ## Interrupts
 
