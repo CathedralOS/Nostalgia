@@ -27,9 +27,9 @@ build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_wo
 
 ## Verification and performance
 
-The revised workbench uses the same FCAD files as the export CLI. The wider controller posts bring the mechanical assets to 92,780 triangles. The [qualification compiler](../../../tools/n64_cad_compile/qualification/README.md) runs separately from the viewer. The full bench also includes internals, attached peripherals, controls and furniture.
+The revised workbench uses the same FCAD files as the export CLI. The continuous control deck brings the nine mechanical assets to 94,736 triangles. The NUS-005.r3 module contains 4,021,388 WASM bytes. The [STL review](../../../tools/n64_cad_compile/review/README.md) checks the same coordinates independently of the viewer. The [qualification compiler](../../../tools/n64_cad_compile/qualification/README.md) runs separately from the viewer. The full bench also includes internals, attached peripherals, controls and furniture.
 
-The NUS-005.r2 bundle contains 3,983,461 WASM bytes, an increase of 1,869 over f61e05a0. The native full scene has 188,152 vertices and 187,182 triangles, an increase of 38 triangles. The timing measurements below cover the two earlier builds only.
+The earlier NUS-005.r2 bundle contained 3,983,461 WASM bytes, an increase of 1,869 over f61e05a0. Its native full scene had 188,152 vertices and 187,182 triangles, an increase of 38 triangles. The timing measurements below cover the two earlier builds only.
 
 | Cold Node 24.22.3 run | Previously bundled at 7a0afa0b | Prototype at f61e05a0 |
 | --- | ---: | ---: |

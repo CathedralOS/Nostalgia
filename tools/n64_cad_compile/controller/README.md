@@ -10,9 +10,15 @@ Run the [CAD compiler](../main.omg) with argument `controller` from the Nostalgi
 | [Pak datums](../../../consoles/n64/hardware/enclosure/controller/pak_datums.omg) | J1 tongue and socket positions, cartridge opening and cap. |
 | [Stick and trigger](../../../consoles/n64/hardware/enclosure/controller/stick_mount.omg) | Upper gate counterbore, gate support, rear aperture and switch axis. |
 | [D-pad](dpad.omg) | Directional rocker, thumb well and arrow tooling, swept travel bound and twelve final edge checks. |
-| [Panel sections](terraces.omg) | Left and right grip steps, raised spine, rolloff, matching inner surfaces and grip stations. |
+| [Panel sections](terraces.omg) | Continuous face, curved grip returns, raised spine, matching inner surfaces and grip stations. |
 | [Face wells](face_wells.omg) | Surface-following D-pad dish, START recess and interrupted C-key groove. |
 | [Feature checks](feature_checks.omg) | Require each cut or addition to change volume in the expected direction by more than 1 mm³. Check each batch against its expected Euler characteristic. |
+
+## Inspect the continuous deck
+
+The upper uses one 61-column by 13-row [formed panel](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/ops/solid_panel.omg) from the left shoulder, across the bridge behind the stick, to the right shoulder. Each end turns along the side and rolls into the rear shoulder beyond Z = −30.5 mm. The matching inner grid shifts the contour inward. Its nominal 2.0 mm plan offset and 2.05 mm height allowance are forming inputs. Local wall thickness varies with surface slope and the remaining cuts.
+
+The finished [surface checks](../qualification/deck.omg) trace a connected upward-facing patch between the side returns. Each deck-to-grip seam must travel continuously from the root to at least 75.85 mm from centre inside the front region with at least 18° of dihedral. A separate [trace](../review/README.md) measures the actual step from anonymous STL triangles, including holes and changes of slope between stations. The ordinary controller and all builds stop before writing new controller assets on failure. Qualification mode retains failed candidates and measurements for diagnosis.
 
 ## Shape constraints
 
@@ -26,7 +32,7 @@ The shoulder buttons have a 24.5 mm inner radius. An earlier 25.4 mm pocket radi
 
 The archived scan-derived FCAD upper at `ee3d767e:consoles/n64/hardware/enclosure/assets/n64_ctrl_upper_asset.omg` supplies section heights and break lines. Its header names `N64_Controller_front_mm.stl` from Thingiverse 5859650. The archive is a processed, approximate fit with left-right differences. Only section parameters and the editable cages enter the compiler. The grip profile is symmetrized. The inner ledges are authored around the board and switches. Check both sides of any donor independently.
 
-A smooth subdivision surface used alone spread a sharp height drop across the grips. A fixed tilted plane for the D-pad dish could skim a corner of the face, and the combined volume change from two cutters could hide a missing ring. The compiler now forms both sides of the panel before hollowing. It samples the actual upper skin for the control cutters. After the bores and final mesh cleanup it rechecks twelve diagonal recess depths against the same pre-cut positions. Eight sections test the grip ledges at X = ±36, ±48 and ±60 and both sides of the central spine. At X = ±48, the observed deck-to-grip drop is about 6.16 mm between Z = −6.65 and −2.65. This is a local shape regression check. It does not establish accuracy against tooling.
+A smooth subdivision surface used alone spread a sharp height drop across the grips. A fixed tilted plane for the D-pad dish could skim a corner of the face, and the combined volume change from two cutters could hide a missing ring. The compiler now forms both sides of the panel before hollowing. It samples the actual upper skin for the control cutters. After the bores and final mesh cleanup it rechecks twelve diagonal recess depths against the same pre-cut positions. Eight local sections test the grip ledges at X = ±36, ±48 and ±60 and both sides of the central spine. At X = ±48, the observed deck-to-grip drop is about 6.16 mm between Z = −6.65 and −2.65. These local sections pass on the obsolete NUS-005.r2 shell, which loses its ledges before the returns. Require the separate deck checks as well. Physical agreement with tooling is unverified.
 
 ## Prototype joints
 

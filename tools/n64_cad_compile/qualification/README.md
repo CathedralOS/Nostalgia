@@ -23,6 +23,7 @@ build/n64-compiler/n64_cad_compile verify
 | --- | --- | --- |
 | Reproduce a candidate | [run.omg](run.omg) | Exported files, hashes, exit conditions and outstanding requirements |
 | Check tool survival | [features.omg](features.omg) | Expected roles on finished faces after every operation |
+| Follow the finished face and its boundary | [Surface relationships](deck.omg), [independent STL regression](../review/README.md) |
 | Check the substrate | [board.omg](board.omg) | Reviewed KiCad and STEP bytes, stock and all ten NPTH positions |
 | Reconcile fit and strength | [Joint map](joints/README.md), [locator.omg](joints/locator.omg) | Feasible diameter range under process variation |
 | Bound moving surface clearance | [rocking.omg](joints/rocking.omg) | D-pad sweep with free and coupled plunge |
@@ -45,10 +46,14 @@ build/n64-compiler/n64_cad_compile verify
 | Feature 0, 1–7 | Whole part, screw axes in [fastener order](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) |
 | 10–15 | D-pad, stick, Pak, PCB, Z, START |
 | 16–21 | C up, down, left, right, A and B |
-| 22–24 | Left, right and centre grip sections, including terraces and spine on the upper |
+| 22–24 | Left and right inspection paths, central grip and spine. The two inspection paths lie on one continuous face. |
 | 25–28 | C groove, left and right shoulder, cable |
+| 29, 30 | Continuous exterior control deck and interior relief |
+| Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
 | Checks 4100–4201, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
 | 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8135 | Feature survival, gauge, screw wall, open scope, trial |
+
+For the patch witness, face and neighbor identify the right and left anchor faces on the same component. For each return seam they identify the two meeting surfaces at the outside anchor. The [form contract](deck.omg) uses independently declared regions, a face-normal limit, constrained paths and the [rail checks](deck_trace.omg). The limits describe design intent and do not establish an OEM manufacturing tolerance.
 
 ### Limits on interpretation
 
