@@ -12,7 +12,7 @@ Currently ships the **Nintendo GameCube `DOL-001` + 14" Broadcast CRT + Drag-and
 - **`consoles/gamecube`** (`nostalgia_console_gamecube`): owns the pure-Omega Gekko PowerPC + Flipper + GX + DSP emulation engine and Tier 1/Tier 2 superblock execution cache.
 - **`media/discs`** (`nostalgia_media_discs`): owns streaming `.iso`/`.gcm` and Zstd-compressed `.rvz` container readers.
 - **`host/web`** (`nostalgia_host_web`): owns shared RFC 4648 Base64 encoding and template subslice/append primitives.
-- **`../Fabrica`**: owns the 3D PBR mesh renderer, Studio chrome, 2D PCB viewer (`pcb_view.omg`), JLCPCB Gerber ZIP packager (`fab_pack.omg`), and WebGPU/WebGL 2 HTML host template (`wasm.html.in`).
+- **`../Fabrica`**: owns the 3D PBR mesh renderer, Studio chrome, 2D PCB viewer (`pcb_view.omg`), bare-board Gerber ZIP packager (`fab_pack.omg`), and WebGPU/WebGL 2 HTML host template (`wasm.html.in`).
 
 ## Room Layout
 

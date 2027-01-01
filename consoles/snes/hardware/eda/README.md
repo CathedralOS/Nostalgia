@@ -5,7 +5,7 @@ Standalone pure-Omega Fabrica manufacturing package inside `consoles/snes/hardwa
 ## Architecture & Module Map
 
 - [`build.omg`](build.omg) — Standalone package (`nostalgia_snes_hardware_eda`) depending only on `../../../Fabrica/source/{geometry,manufacturing,pcb,electrical}` and `{omega}`.
-- [`snes_pcb.omg`](snes_pcb.omg) — 4-layer `SHVC-CPU-01` motherboard, 2-layer `SHVC-1A0N` LoROM cartridge PCB, LCSC/MPN BOM metadata, 62-pin `verify_board_link` cross-board interconnect, Gerber X2 + Excellon verification, KiCad 8 lossless round-trip, and JLCPCB fab-pack ZIP export.
+- [`snes_pcb.omg`](snes_pcb.omg) — 4-layer `SHVC-CPU-01` motherboard, 2-layer `SHVC-1A0N` LoROM cartridge PCB, illustrative LCSC/MPN suggestions, 62-pin `verify_board_link` cross-board interconnect, Gerber X2 + Excellon verification, KiCad 8 lossless round-trip, and bare-board fab-pack ZIP export.
 - [`snes_cad.omg`](snes_cad.omg) — `SNS-001` console shell (`200 × 242 × 72 mm`) and `SNS-006` cartridge housing (`132 × 86 × 20 mm`) parametric CAD with FDM DFM verification, zero-protrusion checks, binary STL, Wavefront OBJ, and 6-part `.3mf` print-bed plate export.
 - [`snes_power.omg`](snes_power.omg) — `SNS-002` `10 V DC → fuse/1N4001 diode → LM7805 5.0 V` nodal power & thermal solver comparing Idle LoROM, Active Mode-7 LoROM, and Active Mode-7 + `GSU-2` Coprocessor workloads.
 - [`eda_test.omg`](eda_test.omg) — Comprehensive `--compare-tests` suite proving every physical gate identically on both the Psi interpreter and native `macos_arm64`.
@@ -14,8 +14,8 @@ Standalone pure-Omega Fabrica manufacturing package inside `consoles/snes/hardwa
 
 | Assembly | Revision | Dimensions | Layers / Stackup | Edge Pitch / Finish | Fab Pack |
 |---|---|---|---|---|---|
-| Motherboard | `SHVC-CPU-01` | `205 × 135 × 1.6 mm` | 4-layer (`F.Cu`, `In1.Cu` GND, `In2.Cu` `+5 V`, `B.Cu`) | `2.50 mm` 62-pin cart socket (`J1`), 6× M3 holes | 14-file JLCPCB ZIP |
-| Cartridge PCB | `SHVC-1A0N` | `92 × 58 × 1.6 mm` | 2-layer (`F.Cu`, `B.Cu`) | `2.50 mm` 62-pin ENIG gold fingers (`J1`), 2× M3 holes | 12-file JLCPCB ZIP |
+| Motherboard | `SHVC-CPU-01` | `205 × 135 × 1.6 mm` | 4-layer (`F.Cu`, `In1.Cu` GND, `In2.Cu` `+5 V`, `B.Cu`) | `2.50 mm` 62-pin cart socket (`J1`), 6× M3 holes | 11-file bare-board ZIP |
+| Cartridge PCB | `SHVC-1A0N` | `92 × 58 × 1.6 mm` | 2-layer (`F.Cu`, `B.Cu`) | `2.50 mm` 62-pin ENIG gold fingers (`J1`), 2× M3 holes | 9-file bare-board ZIP |
 | Console Shell | `SNS-001` | `200 × 242 × 72 mm` | `2.5 mm` wall (`36 mm` lower + `36 mm` upper), 6 M3 bosses | `136 × 26 mm` cart aperture, zero PCB protrusion | STL, OBJ, 6-part `.3mf` |
 | Cartridge Shell | `SNS-006` | `132 × 86 × 20 mm` | `2.0 mm` wall (`10 mm` front + `10 mm` rear) | `98 × 64 mm` internal PCB pocket, zero protrusion | Included on `.3mf` plate |
 

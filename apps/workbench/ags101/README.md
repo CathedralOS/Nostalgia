@@ -21,5 +21,5 @@ Museum-grade, spec-accurate, manufacturing-ready **Nintendo Game Boy Advance SP 
 - **Unit Tests (`Psi == Native`)**: `omega build --compare-tests --target macos_x86_64 --build-dir build/ags101/model_tests apps/ags101/build.omg`
 - **Native Desktop (`Metal` / `CPU`)**: `build/ags101-desktop [--rom FILE.gba|FILE.zip]`
 - **Standalone WebGPU / Wasm Workbench**: `build/ags101.html` (supports drag-and-drop `.gba` & `.zip` ROMs)
-- **Manufacturing Pack CLI**: `build/ags101-export build/ags101_mfg` (watertight `.3mf`/`.stl`/`.obj`/print-plate + 4-layer JLCPCB Gerbers/BOM/CPL + `.kicad_pcb`)
+- **Manufacturing Pack CLI**: `build/ags101-export build/ags101_mfg` (watertight `.3mf`/`.stl`/`.obj`/print-plate + 4-layer bare-board Gerbers + `.kicad_pcb`)
 - **Headless 10-View Verifier**: `build/ags101-view-check`

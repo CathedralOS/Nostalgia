@@ -12,6 +12,7 @@ Start with the [physical rig](n64_rig.omg) for simulation or the [assembly](encl
 | Regenerate and verify parts | [CAD compiler and pinned toolchain](../../../tools/n64_cad_compile/README.md), [compiled assets](enclosure/assets/README.md), [mechanics tests](../../../tools/n64_mechanics/README.md) |
 | Test controller PCB fit | [Board revision, gauge and audit](board/controller_reference.md), [electrical blockers](board/reference/electrical.md) |
 | Trace board and Game Pak signals | [Switches and indicator](board/supply.md), [console and cartridge layouts](board/nus_fabrica_pcb.omg), [controller simulation](board/nus_ctrl_pcb.omg), [power tree](electrical/power_tree.omg), [cable paths](electrical/cables.omg) |
+| Review bare boards | [Gerbers and site inventories](manufacturing/exports.omg) list geometry only. The motherboard ZIP has eleven files and the Game Pak ZIP has nine. Neither includes assembly selections. |
 | Inspect or export the assembly | [Scene](enclosure/n64_mesh.omg), [part manifest](manufacturing/parts.omg), [print geometry](manufacturing/nus_cad.omg), [export CLI](../../../apps/workbench/nus001/export_cli.omg) |
 | Follow a live reading | [Inventory](inventory/catalog.omg), [telemetry](inventory/readings.omg), [rig tests](tests.omg), [hardware audits](tests_audit.omg) |
 
