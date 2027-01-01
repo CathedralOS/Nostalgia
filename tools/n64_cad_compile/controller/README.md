@@ -88,9 +88,73 @@ The larger straight cartridge needs more depth than that archive. At X = 22, Y =
 
 The joint now reaches Y = 16.70. Cut the relief for the [cord retainer](controls/README.md#controller-cord-capture) on the cable centreline, 0.319 mm left of the connector. Its rear limit follows the boot’s inner stop. Fuse the receiver before boring the cord exit. The pocket behind the floor removes 9,890 mm³ before cutting the 38 × 9.2 mm J1 opening. The floor must measure 2.40 ± 0.02 mm at both probes. A conical cutter opens the finger grip through the rim. Check the centre and both cheeks on the finished shell.
 
-Read `PAK_BAY` during a controller build. The minimum signed exterior setback is about 0.127 mm over 5.8 mm, above the 1° target. For an inclined run the draft test uses the largest endpoint separation over the projected profiles, with a further allowance for the sloping plane. The pocket also requires 1°. Before cutting the scoop, the entry lip and collar ledge measure at least 1.14 and 1.36 mm in their section planes. These checks cover discrete draw profiles. The straight internal guides, blend into the grip, cut surfaces, retained thickness near the cord and potential sinks still need process review. In the paired-shell draw survey the incline reduced low-draft area from 9,547 to 9,365 mm², while projected blocked area increased from 269.9 to 274.3 mm². The lower still has 3,406 blocked face samples.
+Read `PAK_BAY` during a controller build. The minimum signed exterior setback is about 0.127 mm over 5.8 mm, above the 1° target. For an inclined run the draft test uses the largest endpoint separation over the projected profiles, with a further allowance for the sloping plane. The pocket also requires 1°. Before cutting the scoop, the entry lip and collar ledge measure at least 1.14 and 1.36 mm in their section planes. These checks cover discrete draw profiles. The straight internal guides, blend into the grip, cut surfaces, retained thickness near the cord and potential sinks still need process review. In the paired-shell draw survey the incline reduced low-draft area from 9,547 to 9,365 mm², while projected blocked area increased from 269.9 to 274.3 mm². The lower had 3,406 blocked face samples in that survey.
 
 `PAK_INSERTION` compares swept sections against the completed lower shell. The carrier requires more than 0.25 mm and the tongue including contact plating requires more than 1 mm. Stop the collar 0.01 mm before seating and check for loss of clearance with 0.05 mm overtravel. Verify the stop plane independently on both sides. These checks cover a straight, aligned insertion into the sleeve. Check connector pressure, board registration and tolerance extremes separately.
+
+### Where the sleeve meets the shoulder
+
+Compare both halves of the joint. The flared outside of the receiver
+opens toward −Y. Its continuation *inside* the shell must release
+toward +Y. In the former design the continuation grew wider inside
+the shell. At X = −31.301, Z = −49.391 the finished lower had two
+separate bands of stock at Y = 11.497–13.410 and 16.250–16.700 mm.
+The intervening 2.840 mm is the height of a trapped air gap. The
+overhang only spanned about 0.20 mm in X.
+
+This was already present before the grip update. The 96 equal-area
+strata in [Fabrica](https://github.com/CathedralOS/Fabrica/blob/main/source/design/process/surface.omg)
+moved with the triangulation. Replaying all seven blocked columns
+from `59bef6f1` and `413a1993` in both STLs gave the same crossings
+to 0.001 mm. Both had 177 blocked face centers and 15.39 mm² of
+projected blockage on feature 12, despite three versus four blocked
+rays in the lower shell. Other trapped columns include the shoulder
+return, rear legend recess and cord bore.
+
+[Trim each flank](pak_bay.omg) before joining the receiver to the
+shell. The tools narrow by 0.27 mm per side over 10 mm of travel.
+Their inside edges follow the change in shoulder height along Z.
+Keep both 1° tool checks. Splitting the entire profile on one inclined
+plane instead cleared the two side bands but raised total lower projected
+blockage to 278.70 mm², adding an obstruction around the rear corner.
+
+Run [controller qualification](../qualification/README.md) and look for
+`PAK_FLANK filled_columns=450`. At Z = −47.2 through −55.2 in 1 mm
+steps, sample both sides at 30.83 through 32.03 mm from X = 0.319
+every 0.05 mm. On each column the first material interval must reach
+both surface extrema within 0.005 mm. Check for the top of the sleeve
+at the inboard end and the exposed shoulder floor at the outboard end.
+The old lower splits 87 of these columns. To repeat the negative
+control, restore the old build of the sleeve in `pak_bay.omg` while
+retaining `junction` and its caller. The first failure is at
+X = −31.211, Z = −47.200. The revised lower clears all 450.
+
+The finished [draw report](../qualification/README.md) still blocks
+straight pull. Feature 12 has 164 blocked face centers and 10.42 mm² of
+projected blockage. On the whole lower shell the projected area falls
+from 260.50 to 253.53 mm². Four orientations remain uncertain. A longer
+cut brought projected blockage to 253.26 mm² but removed material beside
+screw 6 and added a fifth uncertain orientation there.
+
+Keep both qualification checks. The 96-stratum test now reports 6 of
+84 oriented rays blocked, up from 4 of 81. All six columns already
+showed trapped intervals in the prior shell. For a fixed-location
+comparison cast along +Y from below each STL at these X,Z coordinates
+in mm, rounded to 0.001. Record all entry and exit crossings.
+
+| Region | X | Z |
+| --- | ---: | ---: |
+| Shoulder | 72.033 | −36.149 |
+| Grip root | 51.804 | 2.917 |
+| Flank | 75.777 | −11.315 |
+| Center grip | 13.314 | 46.042 |
+| Rear marking | 10.224 | −73.231 |
+| Cord exit | 3.725 | −75.114 |
+
+The grip returns still require a separate parting and offset study.
+For the rear marking, assess a tool opening toward the rear. For the
+cord exit, check a joint through the bore axis or a transverse core
+against the grommet seat. Neither tool action has been qualified.
 
 ## Optical stick and rear Z button
 
