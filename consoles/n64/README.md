@@ -16,6 +16,11 @@ The completed step counts against the grant before any poll repeats.
 
 ## RDP commands
 
+For GPU synchronization start at [the bridge](core/gpu_bridge.omg). The
+[packet scan](core/gpu/drawn_buffers.omg) records color targets shared by
+replay and the console. The [upload planner](core/gpu/uploads.omg) merges
+dirty RDRAM ranges and protects GPU-owned buffers at chunk boundaries.
+
 Start at [rdp.omg](core/rdp/rdp.omg) for DP register writes, command execution and packet APIs.
 
 - [CPU execution](core/rdp/commands/execute.omg) waits for whole commands before dispatching triangles, rectangles and TMEM loads.
