@@ -4,15 +4,15 @@ Interactive 3D Fabrica hardware workbenches (WebGPU/Wasm + Desktop) composing do
 
 ## Room Layout
 
-Every console workbench follows the same structure:
+Start with the model's local README. The workbenches use two layouts.
+For example, [DOL-001](dol001/README.md) has a [package](dol001/build.omg)
+and a [Wasm host](dol001/wasm/build.omg). [AGB-001](agb001/README.md)
+keeps the [Wasm](agb001/wasm_build.omg) and [desktop](agb001/desktop_build.omg)
+plans beside each other. Check the plan for the selected host before moving
+an entry point.
 
-```text
-apps/workbench/<model>/
-├── build.omg        # Shared workbench state & view package
-├── workbench.omg    # Main workbench controller
-├── wasm/            # Wasm32 entry & exports (`build.omg`, `wasm_main.omg`)
-└── desktop/         # Optional native desktop runner (`build.omg`, `desktop_main.omg`)
-```
+For the GameCube runtime shared with the Wii, follow
+[gc_emu.omg](dol001/gc_emu.omg) into [its subsystem guide](dol001/README.md#room-layout).
 
 All single-file offline HTML studio pages are bundled via the shared bundler at [apps/workbench/common/studio_bundler/build.omg](common/studio_bundler/build.omg) (`nostalgia_studio_bundler <console_id> <input.wasm> <output.html>`).
 

@@ -1,0 +1,239 @@
+// The DOL-001 and RVL-001 hosts share these layouts through gc_emu.omg.
+// Keep buffer capacities, byte-copy bounds and boot phases together.
+use {omega}/language/core/collections/slice.omg;
+use {nostalgia_media_discs}/rvz.omg;
+use {nostalgia_media_discs}/zstd.omg;
+use {nostalgia_console_gamecube}/console.omg as gc_console;
+use {nostalgia_console_gamecube}/core/dol_loader.omg;
+use {nostalgia_console_gamecube}/core/ppc_cache.omg;
+
+public const CRT_W: u32 = 320u32;
+public const CRT_H: u32 = 240u32;
+public const CRT_PIXELS: u64 = 76_800u64;
+public const CRT_BYTES: u64 = 153_600u64;
+
+public const ROM_STAGING_CAP: u64 = 8_388_608u64; // 8 MiB transfer window
+public const GC_MEM1_BYTES: u64 = 25_165_824u64; // 24 MiB 1T-SRAM
+public const GC_ARAM_BYTES: u64 = 16_777_216u64; // 16 MiB ARAM
+public const GC_EFB_BYTES: u64 = 2_457_600u64; // Flipper EFB raw
+public const RVZ_RAW_CAP: u64 = 32_768u64;
+public const RVZ_GROUP_CAP: u64 = 655_360u64; // 640 KiB (covers 32 KiB..256 KiB RVZ chunks)
+public const RVZ_CHUNK_CAP: u64 = 262_144u64; // 256 KiB chunk workspace
+
+// Loaded media format constants.
+public const MEDIA_NONE: u32 = 0u32;
+public const MEDIA_DOL: u32 = 1u32;
+public const MEDIA_ISO: u32 = 2u32;
+public const MEDIA_RVZ: u32 = 3u32;
+
+// Unified async host-slice boot & runtime DVDRead state machine phases.
+public const PHASE_IDLE: u32 = 0u32;
+public const PHASE_PROBE_HEADER: u32 = 1u32;
+public const PHASE_ISO_DOL_HEADER: u32 = 2u32;
+public const PHASE_ISO_DOL_IMAGE: u32 = 3u32;
+public const PHASE_ISO_FST: u32 = 4u32;
+public const PHASE_RVZ_RAW_TABLE: u32 = 5u32;
+public const PHASE_RVZ_GROUP_TABLE: u32 = 6u32;
+public const PHASE_RVZ_LOGICAL_READ: u32 = 7u32;
+public const PHASE_RUNNING: u32 = 8u32;
+public const PHASE_RUNTIME_ISO_READ: u32 = 9u32;
+public const PHASE_RUNTIME_RVZ_READ: u32 = 10u32;
+public const PHASE_ERROR: u32 = 11u32;
+
+// RVZ logical-read continuation stages during boot.
+public const RVZ_STAGE_DISC_HEADER_BI2: u32 = 1u32;
+public const RVZ_STAGE_DOL_HEADER: u32 = 2u32;
+public const RVZ_STAGE_DOL_IMAGE: u32 = 3u32;
+public const RVZ_STAGE_FST: u32 = 4u32;
+public const RVZ_STAGE_RUNTIME_DMA: u32 = 5u32;
+
+public data GcEmuBuffers {
+    console: |gc_console|::GameCubeConsole;
+    ppc_cache: |ppc_cache|::PpcExecutionCache;
+    mem1: [u8; GC_MEM1_BYTES];
+    aram: [u8; GC_ARAM_BYTES];
+    efb_raw: [u8; GC_EFB_BYTES];
+    ipl_stub: [u8; 256];
+    efb_color: [u32; 307_200];
+    efb_z: [u32; 307_200];
+    xfb_rgbx: [u32; CRT_PIXELS];
+    crt_bgr555: [u16; CRT_PIXELS];
+    rom_buf: [u8; ROM_STAGING_CAP];
+    bi2_staging: [u8; 8_192];
+    rvz_raw_table: [u8; RVZ_RAW_CAP];
+    rvz_group_table: [u8; RVZ_GROUP_CAP];
+    rvz_packed: [u8; RVZ_CHUNK_CAP];
+    rvz_chunk: [u8; RVZ_CHUNK_CAP];
+    rvz_lit: [u8; RVZ_CHUNK_CAP];
+    zstd_state: |zstd|::ZstdDecoderState;
+    tier2_regs: [u32; 48];
+    tier2_fprs: [f64; 64];
+    tier2_ops: [u32; 256];
+    tier2_code_bitmap: [u32; 192];
+    tier2_read_bitmap: [u32; 192];
+}
+
+public data GcEmuState {
+    media_kind: u32;
+    boot_phase: u32;
+    mem1_dirty: bool8;
+    host_burst_mode: bool8;
+    stream_file_size: u64;
+    req_pending: bool8;
+    req_file_offset: u64;
+    req_byte_length: u32;
+
+    // Sandboxed Wasm32 Tier 2 superblock handoff state (SMC-guarded).
+    tier2_pending: bool8;
+    tier2_needs_compile: bool8;
+    tier2_skip_once: bool8;
+    tier2_prev_dec_msb: bool8;
+    tier2_req_slot: u32;
+    tier2_req_entry_pc: u32;
+    tier2_req_op_count: u32;
+    tier2_epoch: u32;
+    tier2_seen_flushes: u64;
+    tier2_seen_smc: u64;
+    tier2_seen_lifted: u64;
+    tier2_seen_mi_sig: u64;
+    tier2_has_read_guard: bool8;
+    tier2_dispatches: u64;
+    tier2_cycles: u64;
+    tier2_slot_state: [u8; 512];
+
+    // Parsed disc metadata & boot parameters.
+    disc_header: |dol_loader|::GcDiscHeader;
+    dol_size: u64;
+    fst_size: u64;
+    has_bi2: bool8;
+    game_id: [u8; 6];
+    title: [u8; 64];
+    title_len: u64;
+
+    // RVZ container tables & single-chunk cache.
+    rvz_file_hdr: |rvz|::WiaFileHeader;
+    rvz_disc_hdr: |rvz|::WiaDiscHeader;
+    rvz_raw_len: u64;
+    rvz_group_len: u64;
+    rvz_cached_valid: bool8;
+    rvz_cached_file_off: u64;
+    rvz_cached_chunk_size: u64;
+
+    // Active logical multi-chunk read cursor (used by RVZ boot & runtime DMA).
+    rvz_stage: u32;
+    rvz_cur_disc_off: u64;
+    rvz_cur_written: u64;
+    rvz_cur_total: u64;
+    rvz_cur_mem1_off: u64;
+    rvz_pending_group: |rvz|::RvzGroupEntry;
+    rvz_pending_group_data_off: u64;
+    rvz_pending_off_in_chunk: u64;
+    rvz_pending_chunk_size: u64;
+    rvz_pending_avail: u64;
+
+    // Active runtime ISO DMA tracking.
+    dma_disc_offset: u64;
+    dma_mem1_offset: u64;
+    dma_total_bytes: u64;
+    dma_filled_bytes: u64;
+
+    // Live execution & video telemetry.
+    anim_tick: u64;
+    frames_run: u64;
+    total_cycles: u64;
+    dvd_reads: u64;
+    dvd_bytes: u64;
+    dvd_led_hold: u32;
+    xfb_has_image: bool8;
+    last_presented_vi_frame: u64;
+    last_presented_xfb_copies: u64;
+    last_presented_tfbl: u32;
+    last_presented_anim_tick: u64;
+    fault_caught: bool8;
+    error_code: u32;
+
+    // Port 1 controller state (keyboard + Web Gamepad API).
+    pad_buttons: u32;
+    pad_stick_x: u8;
+    pad_stick_y: u8;
+    pad_c_x: u8;
+    pad_c_y: u8;
+    pad_trig_l: u8;
+    pad_trig_r: u8;
+    key_mask: u32;
+}
+
+public machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine copy_bytes_safe(
+    source: @[u8],
+    src_offset: u64,
+    destination: @mutable [u8],
+    dst_offset: u64,
+    byte_count: u64
+) -> u64
+    reaches none
+{
+    let src_avail: u64 = source.length -| src_offset;
+    let dst_avail: u64 = destination.length -| dst_offset;
+    let count: u64 = min_u64(byte_count, min_u64(src_avail, dst_avail));
+    _ = |slice|::copy_range::<u8>(source, destination, src_offset, dst_offset, count);
+    count
+}
+
+public machine zero_slice_fast(
+    target: @mutable [u8],
+    byte_count: u64
+)
+    reaches none
+{
+    let limit: u64 = min_u64(byte_count, target.length);
+    mutable zero_page: [u8; 4096];
+    zero_chunks(@zero_page[..], target, 0u64, limit)
+
+    machine zero_chunks(
+        zeros: @[u8],
+        target: @mutable [u8],
+        pos: u64,
+        limit: u64
+    )
+        requires zeros.length == 4096u64 && limit <= target.length && pos <= limit
+        terminates by limit - pos
+        reaches none
+    {
+        transition pos < limit {
+            false -> {},
+            true -> copy_zero_chunk(zeros, target, pos, limit)
+        }
+    }
+
+    machine copy_zero_chunk(
+        zeros: @[u8],
+        target: @mutable [u8],
+        pos: u64,
+        limit: u64
+    )
+        requires zeros.length == 4096u64 && limit <= target.length && pos < limit
+        terminates by limit - pos
+        reaches none
+    {
+        let remaining: u64 = limit - pos;
+        let chunk: u64 = match remaining <= 4096u64 {
+            true -> remaining,
+            false -> 4096u64
+        };
+        _ = |slice|::copy_range::<u8>(zeros, target, 0u64, pos, chunk);
+        zero_chunks(zeros, target, pos + chunk, limit);
+    }
+}

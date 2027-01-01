@@ -1,0 +1,694 @@
+// gc_emu.omg posts the initial read and calls accept_chunk when the host supplies it.
+// Follow advance_rvz_logical_read for reads spanning compressed groups.
+use {nostalgia_media_discs}/iso.omg;
+use {nostalgia_media_discs}/rvz.omg;
+use {nostalgia_console_gamecube}/console.omg as gc_console;
+use {nostalgia_console_gamecube}/core/dol_loader.omg;
+use {nostalgia_console_gamecube}/core/ppc_cache.omg;
+use emulation/buffers.omg;
+
+machine store_title_from_disc_header(
+    state: @mutable |buffers|::GcEmuState,
+    header: @|dol_loader|::GcDiscHeader
+)
+    reaches none
+{
+    _ = |buffers|::copy_bytes_safe(@header.game_id[..], 0u64, @mutable state.game_id[..], 0u64, 6u64);
+    let safe_len: u64 = |buffers|::min_u64(header.title_length, 64u64);
+    state.title_len = |buffers|::copy_bytes_safe(@header.title[..], 0u64, @mutable state.title[..], 0u64, safe_len);
+}
+
+public machine seed_standalone_dol_bs2(
+    mem1: @mutable [u8]
+)
+    reaches none
+{
+    mutable fake_hdr: |dol_loader|::GcDiscHeader = |dol_loader|::GcDiscHeader {
+        game_id: [0x47u8, 0x44u8, 0x4Fu8, 0x45u8, 0x30u8, 0x31u8], // GDOE01 (NTSC)
+        magic: |dol_loader|::GC_DISC_MAGIC,
+        ..
+    };
+    |dol_loader|::seed_bs2_low_memory(mem1, @fake_hdr);
+}
+
+// --- Unified Streamed Disc Loader (`.iso`, `.gcm`, `.rvz` up to 1.46+ GB) ---
+
+public machine post_host_read(
+    state: @mutable |buffers|::GcEmuState,
+    file_offset: u64,
+    byte_length: u64
+)
+    reaches none
+{
+    let clamped: u64 = |buffers|::min_u64(byte_length, |buffers|::ROM_STAGING_CAP);
+    state.req_pending = true;
+    state.req_file_offset = file_offset;
+    state.req_byte_length = clamped as u32;
+    state.dvd_led_hold = 12u32;
+}
+
+// Start or continue a multi-chunk logical read from an opened RVZ container.
+// Uses a clean single-loop tail recursion so total termination is statically proven.
+public machine advance_rvz_logical_read(
+    state: @mutable |buffers|::GcEmuState,
+    bufs: @mutable |buffers|::GcEmuBuffers,
+    step_budget: u32
+)
+    terminates by step_budget
+    reaches none
+{
+    transition step_budget == 0u32 {
+        true -> {},
+        false -> run_one_rvz_step(state, bufs, step_budget)
+    }
+
+    machine run_one_rvz_step(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        step_budget: u32
+    )
+        requires step_budget > 0u32
+        terminates by step_budget
+        reaches none
+    {
+        let keep_going: bool8 = match state.rvz_cur_written >= state.rvz_cur_total {
+            true -> finish_rvz_logical_stage(state, bufs),
+            false -> locate_next_rvz_span(state, bufs)
+        };
+        transition keep_going {
+            false -> {},
+            true -> advance_rvz_logical_read(state, bufs, step_budget - 1u32)
+        }
+    }
+
+    machine locate_next_rvz_span(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let raw_len: u64 = |buffers|::min_u64(state.rvz_raw_len, |buffers|::RVZ_RAW_CAP);
+        let grp_len: u64 = |buffers|::min_u64(state.rvz_group_len, |buffers|::RVZ_GROUP_CAP);
+        let loc: |rvz|::RvzChunkLocation = |rvz|::rvz_locate_raw_chunk(
+            @state.rvz_file_hdr,
+            @state.rvz_disc_hdr,
+            @bufs.rvz_raw_table[0..raw_len],
+            @bufs.rvz_group_table[0..grp_len],
+            state.rvz_cur_disc_off
+        );
+        let cont: bool8 = match loc {
+            |rvz|::RvzChunkLocation::OutOfRange -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 30u32;
+                state.req_pending = false;
+                false
+            },
+            |rvz|::RvzChunkLocation::InDiscHeader { header_offset, available_bytes } -> {
+                let remaining: u64 = state.rvz_cur_total -| state.rvz_cur_written;
+                let take: u64 = |buffers|::min_u64(available_bytes, remaining);
+                copy_disc_hdr_into_target(state, bufs, header_offset, take);
+                state.rvz_cur_disc_off = state.rvz_cur_disc_off +% take;
+                state.rvz_cur_written = state.rvz_cur_written +% take;
+                take > 0u64
+            },
+            |rvz|::RvzChunkLocation::InGroupChunk { group, group_offset_in_data, offset_in_chunk, chunk_decompressed_size, available_bytes } ->
+                handle_rvz_group_span(state, bufs, group, group_offset_in_data, offset_in_chunk, chunk_decompressed_size, available_bytes)
+        };
+        cont
+    }
+
+    machine handle_rvz_group_span(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        group: |rvz|::RvzGroupEntry,
+        group_offset_in_data: u64,
+        offset_in_chunk: u64,
+        chunk_decompressed_size: u64,
+        available_bytes: u64
+    ) -> bool8
+        reaches none
+    {
+        let hit_cache: bool8 = state.rvz_cached_valid && (state.rvz_cached_file_off == group.data_file_offset) && (state.rvz_cached_chunk_size == chunk_decompressed_size);
+        let zero_chunk: bool8 = group.data_size == 0u32;
+        let cont: bool8 = match {
+            hit_cache -> {
+                let remaining: u64 = state.rvz_cur_total -| state.rvz_cur_written;
+                let take: u64 = |buffers|::min_u64(available_bytes, remaining);
+                copy_rvz_chunk_into_target(state, bufs, offset_in_chunk, take);
+                state.rvz_cur_disc_off = state.rvz_cur_disc_off +% take;
+                state.rvz_cur_written = state.rvz_cur_written +% take;
+                take > 0u64
+            },
+            zero_chunk -> {
+                let safe_sz: u64 = |buffers|::min_u64(chunk_decompressed_size, |buffers|::RVZ_CHUNK_CAP);
+                |buffers|::zero_slice_fast(@mutable bufs.rvz_chunk[..], safe_sz);
+                state.rvz_cached_valid = true;
+                state.rvz_cached_file_off = group.data_file_offset;
+                state.rvz_cached_chunk_size = safe_sz;
+                let remaining: u64 = state.rvz_cur_total -| state.rvz_cur_written;
+                let take: u64 = |buffers|::min_u64(available_bytes, remaining);
+                copy_rvz_chunk_into_target(state, bufs, offset_in_chunk, take);
+                state.rvz_cur_disc_off = state.rvz_cur_disc_off +% take;
+                state.rvz_cur_written = state.rvz_cur_written +% take;
+                take > 0u64
+            },
+            _ -> {
+                state.rvz_pending_group = group;
+                state.rvz_pending_group_data_off = group_offset_in_data;
+                state.rvz_pending_off_in_chunk = offset_in_chunk;
+                state.rvz_pending_chunk_size = chunk_decompressed_size;
+                state.rvz_pending_avail = available_bytes;
+                post_host_read(state, group.data_file_offset, group.data_size as u64);
+                false
+            }
+        };
+        cont
+    }
+
+    machine copy_disc_hdr_into_target(
+        state: @|buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        src_offset: u64,
+        take: u64
+    )
+        reaches none
+    {
+        match state.rvz_stage {
+            5u32 -> {
+                let dst_off: u64 = state.rvz_cur_mem1_off +% state.rvz_cur_written;
+                _ = |buffers|::copy_bytes_safe(@state.rvz_disc_hdr.disc_header[..], src_offset, @mutable bufs.mem1[..], dst_off, take);
+            },
+            1u32 -> {
+                let dst_off: u64 = 0x0040_0000u64 +% state.rvz_cur_written;
+                _ = |buffers|::copy_bytes_safe(@state.rvz_disc_hdr.disc_header[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            },
+            _ -> {
+                let dst_off: u64 = 0x0020_0000u64 +% state.rvz_cur_written;
+                _ = |buffers|::copy_bytes_safe(@state.rvz_disc_hdr.disc_header[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            }
+        };
+    }
+
+    machine copy_rvz_chunk_into_target(
+        state: @|buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        src_offset: u64,
+        take: u64
+    )
+        reaches none
+    {
+        match state.rvz_stage {
+            5u32 -> {
+                let dst_off: u64 = state.rvz_cur_mem1_off +% state.rvz_cur_written;
+                _ = |buffers|::copy_bytes_safe(@bufs.rvz_chunk[..], src_offset, @mutable bufs.mem1[..], dst_off, take);
+            },
+            1u32 -> {
+                let dst_off: u64 = 0x0040_0000u64 +% state.rvz_cur_written;
+                _ = |buffers|::copy_bytes_safe(@bufs.rvz_chunk[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            },
+            _ -> {
+                let dst_off: u64 = 0x0020_0000u64 +% state.rvz_cur_written;
+                _ = |buffers|::copy_bytes_safe(@bufs.rvz_chunk[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            }
+        };
+    }
+
+    machine finish_rvz_logical_stage(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        state.req_pending = false;
+        let cont: bool8 = match state.rvz_stage {
+            1u32 -> finish_rvz_header_bi2(state, bufs),
+            2u32 -> finish_rvz_dol_header(state, bufs),
+            3u32 -> finish_rvz_dol_image(state, bufs),
+            4u32 -> {
+                finish_rvz_fst(state, bufs);
+                false
+            },
+            5u32 -> {
+                finish_rvz_runtime_dma(state, bufs);
+                false
+            },
+            _ -> false
+        };
+        cont
+    }
+
+    machine finish_rvz_header_bi2(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = 0x0040_0000u64;
+        let parsed: |dol_loader|::DiscHeaderParseResult = |dol_loader|::parse_disc_header(@bufs.rom_buf[base..(base + 0x0440u64)]);
+        let cont: bool8 = match parsed {
+            |dol_loader|::DiscHeaderParseResult::Ok { header } -> {
+                state.disc_header = header;
+                store_title_from_disc_header(state, @header);
+                _ = |buffers|::copy_bytes_safe(@bufs.rom_buf[..], base + 0x0440u64, @mutable bufs.bi2_staging[..], 0u64, 0x2000u64);
+                state.has_bi2 = true;
+                state.rvz_stage = |buffers|::RVZ_STAGE_DOL_HEADER;
+                state.rvz_cur_disc_off = header.dol_offset as u64;
+                state.rvz_cur_written = 0u64;
+                state.rvz_cur_total = |dol_loader|::DOL_HEADER_SIZE;
+                true
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 31u32;
+                false
+            }
+        };
+        cont
+    }
+
+    machine finish_rvz_dol_header(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = 0x0020_0000u64;
+        let parsed: |dol_loader|::DolParseResult = |dol_loader|::parse_dol_header(@bufs.rom_buf[base..(base + |dol_loader|::DOL_HEADER_SIZE)]);
+        let cont: bool8 = match parsed {
+            |dol_loader|::DolParseResult::Ok { header } -> {
+                let sz: u64 = |buffers|::min_u64(|dol_loader|::compute_dol_image_size(@header), 0x0060_0000u64);
+                state.dol_size = sz;
+                state.rvz_stage = |buffers|::RVZ_STAGE_DOL_IMAGE;
+                state.rvz_cur_disc_off = state.disc_header.dol_offset as u64;
+                state.rvz_cur_written = 0u64;
+                state.rvz_cur_total = sz;
+                true
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 32u32;
+                false
+            }
+        };
+        cont
+    }
+
+    machine finish_rvz_dol_image(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = 0x0020_0000u64;
+        let span: u64 = |buffers|::min_u64(state.dol_size, 0x0060_0000u64);
+        let end: u64 = base + span;
+        |dol_loader|::seed_bs2_low_memory(@mutable bufs.mem1[..], @state.disc_header);
+        let outcome: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(@mutable bufs.console, @mutable bufs.mem1[..], @bufs.rom_buf[base..end]);
+        let cont: bool8 = match outcome {
+            |dol_loader|::DolLoadOutcome::Loaded { .. } -> {
+                let fst_sz: u64 = |buffers|::min_u64(state.disc_header.fst_size as u64, 0x0060_0000u64);
+                state.fst_size = fst_sz;
+                match fst_sz > 0u64 {
+                    true -> {
+                        state.rvz_stage = |buffers|::RVZ_STAGE_FST;
+                        state.rvz_cur_disc_off = state.disc_header.fst_offset as u64;
+                        state.rvz_cur_written = 0u64;
+                        state.rvz_cur_total = fst_sz;
+                        true
+                    },
+                    false -> {
+                        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.bi2_staging[0..0]);
+                        state.boot_phase = |buffers|::PHASE_RUNNING;
+                        false
+                    }
+                }
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 33u32;
+                false
+            }
+        };
+        cont
+    }
+
+    machine finish_rvz_fst(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    )
+        reaches none
+    {
+        let base: u64 = 0x0020_0000u64;
+        let span: u64 = |buffers|::min_u64(state.fst_size, 0x0060_0000u64);
+        let end: u64 = base + span;
+        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.rom_buf[base..end]);
+        state.boot_phase = |buffers|::PHASE_RUNNING;
+    }
+
+    machine finish_rvz_runtime_dma(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers
+    )
+        reaches none
+    {
+        let xfer: u64 = |buffers|::min_u64(state.rvz_cur_total, |buffers|::GC_MEM1_BYTES);
+        |ppc_cache|::invalidate_ppc_mem1_range(@mutable bufs.ppc_cache, state.rvz_cur_mem1_off, xfer);
+        |gc_console|::complete_external_disc_read(@mutable bufs.console, xfer as u32);
+        state.dvd_reads = state.dvd_reads +| 1u64;
+        state.dvd_bytes = state.dvd_bytes +| xfer;
+        state.boot_phase = |buffers|::PHASE_RUNNING;
+    }
+}
+
+// gc_emu.fulfill_host_disc_read validates the length and releases the pending request.
+public machine accept_chunk(
+    state: @mutable |buffers|::GcEmuState,
+    bufs: @mutable |buffers|::GcEmuBuffers,
+    safe_len: u64
+)
+    requires safe_len <= |buffers|::ROM_STAGING_CAP
+    reaches none
+{
+    match state.boot_phase {
+        1u32 -> on_probe_header(state, bufs, safe_len),
+        2u32 -> on_iso_dol_header(state, bufs, safe_len),
+        3u32 -> on_iso_dol_image(state, bufs, safe_len),
+        4u32 -> on_iso_fst(state, bufs, safe_len),
+        5u32 -> on_rvz_raw_table(state, bufs, safe_len),
+        6u32 -> on_rvz_group_table(state, bufs, safe_len),
+        7u32 -> on_rvz_chunk_supplied(state, bufs, safe_len),
+        9u32 -> on_runtime_iso_chunk(state, bufs, safe_len),
+        10u32 -> on_rvz_chunk_supplied(state, bufs, safe_len),
+        _ -> {}
+    };
+
+    machine on_probe_header(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let magic0: u32 = match safe_len >= 4u64 {
+            true -> |iso|::read_be_u32(@bufs.rom_buf[0..safe_len], 0u64),
+            false -> 0u32
+        };
+        let is_rvz_or_wia: bool8 = (magic0 == |rvz|::RVZ_MAGIC) || (magic0 == |rvz|::WIA_MAGIC);
+        match is_rvz_or_wia {
+            true -> start_rvz_boot(state, bufs, safe_len),
+            false -> start_iso_or_dol_boot(state, bufs, safe_len)
+        };
+    }
+
+    machine start_rvz_boot(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let h1_res: |rvz|::RvzHeader1Result = |rvz|::parse_rvz_header_1(@bufs.rom_buf[0..safe_len], false);
+        match h1_res {
+            |rvz|::RvzHeader1Result::Ok { header as h1 } -> {
+                let h2_off: u64 = |rvz|::WIA_HEADER_1_SIZE;
+                let h2_ok: bool8 = safe_len > h2_off;
+                match h2_ok {
+                    false -> {
+                        state.boot_phase = |buffers|::PHASE_ERROR;
+                        state.error_code = 20u32;
+                    },
+                    true -> {
+                        let h2_res: |rvz|::RvzHeader2Result = |rvz|::parse_rvz_header_2(@h1, @bufs.rom_buf[h2_off..safe_len], false);
+                        match h2_res {
+                            |rvz|::RvzHeader2Result::Ok { header as h2 } -> {
+                                state.media_kind = |buffers|::MEDIA_RVZ;
+                                state.rvz_file_hdr = h1;
+                                state.rvz_disc_hdr = h2;
+                                state.boot_phase = |buffers|::PHASE_RVZ_RAW_TABLE;
+                                post_host_read(state, h2.raw_data_entries_offset, h2.raw_data_entries_size as u64);
+                            },
+                            _ -> {
+                                state.boot_phase = |buffers|::PHASE_ERROR;
+                                state.error_code = 21u32;
+                            }
+                        };
+                    }
+                };
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 22u32;
+            }
+        };
+    }
+
+    machine start_iso_or_dol_boot(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let parsed: |dol_loader|::DiscHeaderParseResult = |dol_loader|::parse_disc_header(@bufs.rom_buf[0..safe_len]);
+        match parsed {
+            |dol_loader|::DiscHeaderParseResult::Ok { header } -> {
+                state.media_kind = |buffers|::MEDIA_ISO;
+                state.disc_header = header;
+                store_title_from_disc_header(state, @header);
+                match safe_len >= 0x2440u64 {
+                    true -> {
+                        _ = |buffers|::copy_bytes_safe(@bufs.rom_buf[..], 0x0440u64, @mutable bufs.bi2_staging[..], 0u64, 0x2000u64);
+                        state.has_bi2 = true;
+                    },
+                    false -> {}
+                };
+                state.boot_phase = |buffers|::PHASE_ISO_DOL_HEADER;
+                post_host_read(state, header.dol_offset as u64, |dol_loader|::DOL_HEADER_SIZE);
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 10u32;
+            }
+        };
+    }
+
+    machine on_iso_dol_header(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let parsed: |dol_loader|::DolParseResult = |dol_loader|::parse_dol_header(@bufs.rom_buf[0..safe_len]);
+        match parsed {
+            |dol_loader|::DolParseResult::Ok { header } -> {
+                let sz: u64 = |buffers|::min_u64(|dol_loader|::compute_dol_image_size(@header), |buffers|::ROM_STAGING_CAP);
+                state.dol_size = sz;
+                state.boot_phase = |buffers|::PHASE_ISO_DOL_IMAGE;
+                post_host_read(state, state.disc_header.dol_offset as u64, sz);
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 11u32;
+            }
+        };
+    }
+
+    machine on_iso_dol_image(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        |dol_loader|::seed_bs2_low_memory(@mutable bufs.mem1[..], @state.disc_header);
+        let outcome: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(@mutable bufs.console, @mutable bufs.mem1[..], @bufs.rom_buf[0..safe_len]);
+        match outcome {
+            |dol_loader|::DolLoadOutcome::Loaded { .. } -> {
+                let fst_sz: u64 = |buffers|::min_u64(state.disc_header.fst_size as u64, |buffers|::ROM_STAGING_CAP);
+                state.fst_size = fst_sz;
+                match fst_sz > 0u64 {
+                    true -> {
+                        state.boot_phase = |buffers|::PHASE_ISO_FST;
+                        post_host_read(state, state.disc_header.fst_offset as u64, fst_sz);
+                    },
+                    false -> {
+                        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.bi2_staging[0..0]);
+                        state.boot_phase = |buffers|::PHASE_RUNNING;
+                    }
+                };
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 12u32;
+            }
+        };
+    }
+
+    machine on_iso_fst(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.rom_buf[0..safe_len]);
+        state.boot_phase = |buffers|::PHASE_RUNNING;
+    }
+
+    machine on_rvz_raw_table(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let expected: u64 = (state.rvz_disc_hdr.number_of_raw_data_entries as u64) *| |rvz|::WIA_RAW_DATA_ENTRY_SIZE;
+        let fits: bool8 = expected <= |buffers|::RVZ_RAW_CAP;
+        match fits {
+            false -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 23u32;
+            },
+            true -> {
+                let dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+                    @bufs.rom_buf[0..safe_len],
+                    state.rvz_disc_hdr.compression,
+                    expected,
+                    @mutable bufs.rvz_raw_table[0..expected],
+                    @mutable bufs.rvz_lit[..],
+                    @mutable bufs.zstd_state
+                );
+                match dec {
+                    |rvz|::RvzDecodeResult::Ok { .. } -> {
+                        state.rvz_raw_len = expected;
+                        state.boot_phase = |buffers|::PHASE_RVZ_GROUP_TABLE;
+                        post_host_read(state, state.rvz_disc_hdr.group_entries_offset, state.rvz_disc_hdr.group_entries_size as u64);
+                    },
+                    _ -> {
+                        state.boot_phase = |buffers|::PHASE_ERROR;
+                        state.error_code = 24u32;
+                    }
+                };
+            }
+        };
+    }
+
+    machine on_rvz_group_table(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let entry_sz: u64 = match state.rvz_file_hdr.is_rvz {
+            true -> |rvz|::RVZ_GROUP_ENTRY_SIZE,
+            false -> |rvz|::WIA_GROUP_ENTRY_SIZE
+        };
+        let expected: u64 = (state.rvz_disc_hdr.number_of_group_entries as u64) *| entry_sz;
+        let fits: bool8 = expected <= |buffers|::RVZ_GROUP_CAP;
+        match fits {
+            false -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 25u32;
+            },
+            true -> {
+                let dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+                    @bufs.rom_buf[0..safe_len],
+                    state.rvz_disc_hdr.compression,
+                    expected,
+                    @mutable bufs.rvz_group_table[0..expected],
+                    @mutable bufs.rvz_lit[..],
+                    @mutable bufs.zstd_state
+                );
+                match dec {
+                    |rvz|::RvzDecodeResult::Ok { .. } -> {
+                        state.rvz_group_len = expected;
+                        state.boot_phase = |buffers|::PHASE_RVZ_LOGICAL_READ;
+                        state.rvz_stage = |buffers|::RVZ_STAGE_DISC_HEADER_BI2;
+                        state.rvz_cur_disc_off = 0u64;
+                        state.rvz_cur_written = 0u64;
+                        state.rvz_cur_total = 0x2440u64;
+                        advance_rvz_logical_read(state, bufs, 256u32);
+                    },
+                    _ -> {
+                        state.boot_phase = |buffers|::PHASE_ERROR;
+                        state.error_code = 26u32;
+                    }
+                };
+            }
+        };
+    }
+
+    machine on_rvz_chunk_supplied(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let out_sz: u64 = |buffers|::min_u64(state.rvz_pending_chunk_size, |buffers|::RVZ_CHUNK_CAP);
+        let dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decode_raw_chunk(
+            @bufs.rom_buf[0..safe_len],
+            @state.rvz_pending_group,
+            state.rvz_disc_hdr.compression,
+            state.rvz_pending_group_data_off,
+            out_sz,
+            @mutable bufs.rvz_chunk[0..out_sz],
+            @mutable bufs.rvz_packed[..],
+            @mutable bufs.rvz_lit[..],
+            @mutable bufs.zstd_state
+        );
+        match dec {
+            |rvz|::RvzDecodeResult::Ok { .. } -> {
+                state.rvz_cached_valid = true;
+                state.rvz_cached_file_off = state.rvz_pending_group.data_file_offset;
+                state.rvz_cached_chunk_size = out_sz;
+                advance_rvz_logical_read(state, bufs, 256u32);
+            },
+            _ -> {
+                state.boot_phase = |buffers|::PHASE_ERROR;
+                state.error_code = 27u32;
+            }
+        };
+    }
+
+    machine on_runtime_iso_chunk(
+        state: @mutable |buffers|::GcEmuState,
+        bufs: @mutable |buffers|::GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= |buffers|::ROM_STAGING_CAP
+        reaches none
+    {
+        let remaining: u64 = state.dma_total_bytes -| state.dma_filled_bytes;
+        let take: u64 = |buffers|::min_u64(safe_len, remaining);
+        let dst_off: u64 = state.dma_mem1_offset +% state.dma_filled_bytes;
+        _ = |buffers|::copy_bytes_safe(@bufs.rom_buf[..], 0u64, @mutable bufs.mem1[..], dst_off, take);
+        state.dma_filled_bytes = state.dma_filled_bytes +% take;
+        match state.dma_filled_bytes < state.dma_total_bytes && take > 0u64 {
+            true -> {
+                let next_rem: u64 = state.dma_total_bytes -| state.dma_filled_bytes;
+                let next_chunk: u64 = |buffers|::min_u64(next_rem, 0x0020_0000u64);
+                post_host_read(state, state.dma_disc_offset +% state.dma_filled_bytes, next_chunk);
+            },
+            false -> {
+                let xfer: u64 = |buffers|::min_u64(state.dma_filled_bytes, |buffers|::GC_MEM1_BYTES);
+                |ppc_cache|::invalidate_ppc_mem1_range(@mutable bufs.ppc_cache, state.dma_mem1_offset, xfer);
+                |gc_console|::complete_external_disc_read(@mutable bufs.console, xfer as u32);
+                state.dvd_reads = state.dvd_reads +| 1u64;
+                state.dvd_bytes = state.dvd_bytes +| xfer;
+                state.boot_phase = |buffers|::PHASE_RUNNING;
+            }
+        };
+    }
+}
