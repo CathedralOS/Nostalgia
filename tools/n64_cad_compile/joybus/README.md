@@ -56,4 +56,4 @@ build/n64-compiler/n64_cad_compile harness
 
 ### Inspect assembled contacts
 
-Each six-pin FCAD export keeps isolated exposure and exposure measured in the corresponding housing, using the same 64 directions and 11 mm range. Both parts move under the same transform. The runtime selects the isolated plane for X-ray and cutaway modes. Only the viewing data changes. The individual STEP files and grouped STLs still contain the terminal solids alone.
+Each six-pin FCAD export keeps isolated exposure and exposure measured in the corresponding housing, using the same 64 directions and 11 mm range. Within 6 mm a hit blocks the direction completely. This covers the close side walls without imposing a hard cut at the far side of the barrel. Compare `n64_inspect fascia` with `trace-fascia`. The direct study casts separate rays to each lamp. Local sky visibility cannot reproduce this directional shadow. Both parts move under the same transform. The runtime selects the isolated plane for X-ray and cutaway modes. Only the viewing data changes. The individual STEP files and grouped STLs still contain the terminal solids alone.
