@@ -1,0 +1,495 @@
+// Execute one request from main.omg or batch.omg. The live WebGPU crop
+// is the comparison target even when the native RDP supplies the reference.
+use metrics.omg;
+use {fabrica_headless}/media/png.omg as png;
+use {nostalgia_media_cartridges}/n64_header.omg as n64_hdr;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/network_authority.omg as net_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg as clock;
+use http_server.omg as server;
+use buffers.omg;
+use capture/report.omg;
+use capture/reference.omg;
+use script.omg;
+use pixels.omg;
+
+const CRT_X0: u32 = 0u32;
+const CRT_Y0: u32 = 0u32;
+public machine run_one_audit(
+    label: @[u8],
+    rom_path: @[u8],
+    script: @[u8],
+    out_png_path: @[u8],
+    scale: u32,
+    port: u16,
+    native_only: bool8,
+    det_passes: u32,
+    live_pacing: bool8,
+    burst_steps: u32,
+    html_buf: @[u8],
+    html_len: u64,
+    rom_buf: @mutable [u8],
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    sram: @mutable [u8],
+    png_buf: @mutable [u8],
+    idat_buf: @mutable [u8],
+    raw_buf: @mutable [u8],
+    full_wgpu: @mutable [u8],
+    full_gl2: @mutable [u8],
+    crop_ref: @mutable [u8],
+    crop_wgpu: @mutable [u8],
+    trip_rgba: @mutable [u8],
+    rec: @mutable |report|::AuditRecord
+)
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost
+          + |proc_auth|::StandardOutput
+          + |launch_auth|::ProgramLaunch
+          + |fs_auth|::FilesystemContentRead
+          + |fs_auth|::FilesystemContentWrite
+          + |fs_auth|::FilesystemMetadataMutation
+          + |fs_auth|::FilesystemNamespaceMutation
+          + |net_auth|::Network
+          + |net_auth|::NetworkServe
+          + |net_auth|::NetworkSend
+          + |net_auth|::NetworkReceive
+{
+    rec.label_len = |buffers|::copy_fixed(@mutable rec.label[..], label);
+    rec.ok = false;
+    rec.flagged = true;
+    rec.flag_code = 1u32;
+
+    let rlen: u64 = blocks? |buffers|::read_file_all(rom_path, rom_buf);
+    let sc: |script|::AuditScript = |script|::parse_audit_script(script);
+    let brave: @[u8] = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser";
+    let valid_in: bool8 = (rlen >= 4096u64) && (sc.stop_frame > 0u32);
+
+    match !valid_in {
+        true -> {
+            |console|::Console::write("[ERR ] Could not read ROM or invalid script: ");
+            |console|::Console::write_line(rom_path);
+        },
+        false -> {
+            let rlen_c: u64 = match rlen <= rom_buf.length { true -> rlen, false -> rom_buf.length };
+            _ = |n64_hdr|::normalize_n64_rom_to_z64_in_place(@mutable rom_buf[0u64..rlen_c]);
+            mutable tmp_wgpu: [u8; 64];
+            mutable tp1: u64 = 0u64;
+            append_tmp(@mutable tmp_wgpu[..], @mutable tp1, "/tmp/n64_audit_wgpu_", port);
+            let tp1_c: u64 = match tp1 <= 64u64 { true -> tp1, false -> 64u64 };
+
+            // 1. Live WebGPU capture on real `site/nus001.html` (optional `b<N>:` live-pacing burst prefix)
+            mutable wgpu_sc_buf: [u8; 512];
+            let wgpu_sc_len: u64 = build_wgpu_script(script, live_pacing, burst_steps, @mutable wgpu_sc_buf[..]);
+            let wgpu_sc_c: u64 = match wgpu_sc_len <= 512u64 { true -> wgpu_sc_len, false -> 512u64 };
+            let c_wgpu: |server|::BrowserCaptureResult = blocks? |server|::capture_browser_run(
+                brave, port, html_buf, html_len, @rom_buf[..], rlen, @wgpu_sc_buf[..wgpu_sc_c], sc.stop_frame, scale, false,
+                @tmp_wgpu[..tp1_c], png_buf, idat_buf, raw_buf, full_wgpu
+            );
+            let cr_w: bool8 = c_wgpu.ok && |pixels|::crop_rgba(@full_wgpu[..], c_wgpu.width, c_wgpu.height, CRT_X0, CRT_Y0, |reference|::CRT_W, |reference|::CRT_H, crop_wgpu);
+
+            // 1b. Optional multi-pass live WebGPU determinism check (`--det-passes N`, N >= 2).
+            // Compares pure CRT content region [y=64..416) pixel-for-pixel across independent WebGPU runs!
+            mutable det_diffs: u64 = 0u64;
+            mutable det_checks: u32 = 0u32;
+            let extra_det: u32 = match (det_passes > 1u32) && cr_w {
+                true -> match det_passes <= 8u32 { true -> det_passes - 1u32, false -> 7u32 },
+                false -> 0u32
+            };
+            blocks? run_wgpu_det_loop(
+                0u32, extra_det, brave, port, html_buf, html_len, @rom_buf[..], rlen,
+                @wgpu_sc_buf[..wgpu_sc_c], sc.stop_frame, scale,
+                png_buf, idat_buf, raw_buf, full_gl2, @crop_wgpu[..], @mutable det_diffs, @mutable det_checks
+            );
+
+            // 2. Canonical CPU RDP reference:
+            //    - Default: WebGL2 canonical CPU RDP in exact same 3D CRT framing (0px distortion!)
+            //    - `--native-only`: fast Native `consoles/n64/core` CPU RDP + auto-WebGL2 confirm if flagged!
+            mutable used_gl2: bool8 = false;
+            mutable cr_r: bool8 = false;
+            mutable ref_tris: u32 = 0u32;
+            mutable best_st: |metrics|::AuditDiffStats = |metrics|::AuditDiffStats { flagged: true, flag_code: 1u32, .. };
+            mutable best_phase: u32 = 0u32;
+            match native_only {
+                true -> {
+                    cr_r = |reference|::run_native_cpu_ref(
+                        @rom_buf[..], rlen, @sc, rdram, hidden, sram, raw_buf,
+                        @crop_wgpu[..], idat_buf, crop_ref, @mutable ref_tris, @mutable best_st, @mutable best_phase
+                    );
+                    let real_outlier: bool8 = !cr_r
+                        || (best_st.ssim < 0.72)
+                        || (best_st.rgb_skew > 18.0)
+                        || ((best_st.white_pct > 70.0) && (best_st.edge_ref > 8.0))
+                        || ((best_st.black_pct > 97.0) && (best_st.edge_ref > 5.0));
+                    // Auto-confirm genuine outliers using exact 3D-CRT WebGL2 canonical CPU RDP!
+                    match real_outlier && cr_w {
+                        true -> {
+                            mutable tmp_gl2: [u8; 64];
+                            mutable tp2: u64 = 0u64;
+                            append_tmp(@mutable tmp_gl2[..], @mutable tp2, "/tmp/n64_audit_gl2_", port);
+                            let tp2_c: u64 = match tp2 <= 64u64 { true -> tp2, false -> 64u64 };
+                            let c_gl2: |server|::BrowserCaptureResult = blocks? |server|::capture_browser_run(
+                                brave, port, html_buf, html_len, @rom_buf[..], rlen, script, sc.stop_frame, 1u32, true,
+                                @tmp_gl2[..tp2_c], png_buf, idat_buf, raw_buf, full_gl2
+                            );
+                            let ok_g: bool8 = c_gl2.ok && |pixels|::crop_rgba(@full_gl2[..], c_gl2.width, c_gl2.height, CRT_X0, CRT_Y0, |reference|::CRT_W, |reference|::CRT_H, crop_ref);
+                            match ok_g {
+                                true -> {
+                                    cr_r = true;
+                                    used_gl2 = true;
+                                    ref_tris = c_gl2.tris;
+                                    best_phase = 0u32;
+                                    best_st = |metrics|::compute_diff_stats(@crop_ref[..], @crop_wgpu[..], |reference|::CRT_W, |reference|::CRT_H);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    mutable tmp_gl2: [u8; 64];
+                    mutable tp2: u64 = 0u64;
+                    append_tmp(@mutable tmp_gl2[..], @mutable tp2, "/tmp/n64_audit_gl2_", port);
+                    let tp2_c: u64 = match tp2 <= 64u64 { true -> tp2, false -> 64u64 };
+                    let c_gl2: |server|::BrowserCaptureResult = blocks? |server|::capture_browser_run(
+                        brave, port, html_buf, html_len, @rom_buf[..], rlen, script, sc.stop_frame, 1u32, true,
+                        @tmp_gl2[..tp2_c], png_buf, idat_buf, raw_buf, full_gl2
+                    );
+                    cr_r = c_gl2.ok && |pixels|::crop_rgba(@full_gl2[..], c_gl2.width, c_gl2.height, CRT_X0, CRT_Y0, |reference|::CRT_W, |reference|::CRT_H, crop_ref);
+                    ref_tris = c_gl2.tris;
+                    used_gl2 = true;
+                    best_st = match cr_r && cr_w {
+                        true -> |metrics|::compute_diff_stats(@crop_ref[..], @crop_wgpu[..], |reference|::CRT_W, |reference|::CRT_H),
+                        false -> |metrics|::AuditDiffStats { flagged: true, flag_code: 1u32, .. }
+                    };
+                }
+            };
+
+            // For explicit WebGL2 ref mode, check +1/+2 VI frames if motion-shifted without color/blowout distortion.
+            let try_phase: bool8 = used_gl2 && !native_only && cr_r && cr_w && best_st.flagged && (best_st.rgb_skew < 14.0) && (best_st.white_pct < 70.0) && (best_st.black_pct < 95.0);
+            match try_phase {
+                true -> {
+                    blocks? try_shifted_ref(
+                        1u32, brave, port, html_buf, html_len, @rom_buf[..], rlen, script, sc.stop_frame,
+                        used_gl2, rdram, hidden, sram, png_buf, idat_buf, raw_buf, full_gl2,
+                        crop_wgpu, crop_ref, @mutable best_st, @mutable best_phase
+                    );
+                    match best_st.flagged {
+                        true -> blocks? try_shifted_ref(
+                            2u32, brave, port, html_buf, html_len, @rom_buf[..], rlen, script, sc.stop_frame,
+                            used_gl2, rdram, hidden, sram, png_buf, idat_buf, raw_buf, full_gl2,
+                            crop_wgpu, crop_ref, @mutable best_st, @mutable best_phase
+                        ),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+
+            let tot_errs: u32 = c_wgpu.errs +| (match c_wgpu.stderr_err { true -> 1u32, false -> 0u32 });
+            let missing_telem: bool8 = !c_wgpu.got_telemetry || (c_wgpu.frame < sc.stop_frame);
+            let final_fc: u32 = best_st.flag_code
+                | (match missing_telem { true -> 64u32, false -> 0u32 })
+                | (match det_diffs > 0u64 { true -> 128u32, false -> 0u32 });
+            rec.ok = cr_r && cr_w && !missing_telem;
+            rec.flagged = best_st.flagged || !rec.ok || (tot_errs > 0u32) || (final_fc != 0u32);
+            rec.flag_code = final_fc;
+            rec.ssim = best_st.ssim;
+            rec.psnr = best_st.psnr;
+            rec.mae = best_st.mae;
+            rec.worst_row_mae = best_st.worst_row_mae;
+            rec.worst_row_y = best_st.worst_row_y;
+            rec.rgb_skew = best_st.rgb_skew;
+            rec.white_pct = best_st.white_pct;
+            rec.black_pct = best_st.black_pct;
+            rec.rb_cd = c_wgpu.rb_cd;
+            rec.fps_x10 = c_wgpu.fps_x10;
+            rec.errs = tot_errs;
+            rec.vi_w = c_wgpu.vi_w;
+            rec.frame = c_wgpu.frame;
+            rec.l2_active = c_wgpu.l2_active;
+            rec.tris = c_wgpu.tris;
+            rec.ref_tris = ref_tris;
+            rec.cmds = c_wgpu.cmds;
+            rec.phase = best_phase;
+            rec.used_gl2 = used_gl2;
+            rec.det_diffs = det_diffs;
+            rec.det_checks = det_checks;
+
+            // 3. Emit 1920x480 side-by-side triptych PNG (`[Ref | Live WebGPU | 4x Diff Heatmap]`)
+            match (out_png_path.length > 0u64) && cr_r && cr_w {
+                true -> {
+                    _ = |pixels|::compose_triptych_rgba(@crop_ref[..], @crop_wgpu[..], |reference|::CRT_W, |reference|::CRT_H, trip_rgba);
+                    let plen: u64 = |png|::encode_rgba(@trip_rgba[..], |reference|::CRT_W * 3u32, |reference|::CRT_H, png_buf);
+                    match plen > 0u64 {
+                        true -> { _ = blocks? |buffers|::write_file_all(out_png_path, @png_buf[..], plen); },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    |report|::print_record_line(@$rec);
+
+    machine build_wgpu_script(orig: @[u8], live_pacing: bool8, burst_steps: u32, dst: @mutable [u8]) -> u64 reaches none {
+        let already_b: bool8 = (orig.length > 0u64) && (|buffers|::read_byte(orig, 0u64) == 98u8);
+        let add_b: bool8 = live_pacing && !already_b && (burst_steps > 1u32) && (burst_steps <= 8u32);
+        transition add_b {
+            false -> |buffers|::copy_fixed(dst, orig),
+            true -> emit_burst_prefix(orig, burst_steps, dst)
+        }
+        machine emit_burst_prefix(orig: @[u8], burst_steps: u32, dst: @mutable [u8]) -> u64
+            requires burst_steps <= 8u32
+            reaches none
+        {
+            |buffers|::write_byte(dst, 0u64, 98u8); // 'b'
+            |buffers|::write_byte(dst, 1u64, (burst_steps as u8) + 48u8);
+            |buffers|::write_byte(dst, 2u64, 58u8); // ':'
+            let rem_cap: u64 = match dst.length >= 3u64 { true -> dst.length - 3u64, false -> 0u64 };
+            let copy_count: u64 = match orig.length <= rem_cap { true -> orig.length, false -> rem_cap };
+            copy_suffix(dst, orig, 0u64, copy_count);
+            3u64 +| copy_count
+        }
+        machine copy_suffix(destination: @mutable [u8], source: @[u8], index: u64, copy_count: u64) requires index <= copy_count terminates by copy_count - index reaches none {
+            transition index < copy_count { false -> {}, true -> copy_suffix_byte(destination, source, index, copy_count) }
+        }
+        machine copy_suffix_byte(destination: @mutable [u8], source: @[u8], index: u64, copy_count: u64) requires index < copy_count terminates by copy_count - index reaches none {
+            |buffers|::write_byte(destination, index +| 3u64, |buffers|::read_byte(source, index));
+            copy_suffix(destination, source, index + 1u64, copy_count);
+        }
+    }
+
+    machine run_wgpu_det_loop(
+        idx: u32,
+        lim: u32,
+        brave: @[u8],
+        port: u16,
+        html_buf: @[u8],
+        html_len: u64,
+        rom_buf: @[u8],
+        rlen: u64,
+        wgpu_sc: @[u8],
+        stop_frame: u32,
+        scale: u32,
+        png_buf: @mutable [u8],
+        idat_buf: @mutable [u8],
+        raw_buf: @mutable [u8],
+        full_tmp: @mutable [u8],
+        crop_wgpu_ref: @[u8],
+        det_diffs: @mutable u64,
+        det_checks: @mutable u32
+    )
+        blocks?
+        terminates?
+        requires idx <= lim && lim <= 7u32
+        reaches |clock|::TimeHost
+              + |launch_auth|::ProgramLaunch
+              + |fs_auth|::FilesystemContentRead
+              + |fs_auth|::FilesystemContentWrite
+              + |fs_auth|::FilesystemMetadataMutation
+              + |fs_auth|::FilesystemNamespaceMutation
+              + |net_auth|::Network
+              + |net_auth|::NetworkServe
+              + |net_auth|::NetworkSend
+              + |net_auth|::NetworkReceive
+    {
+        transition idx < lim {
+            false -> {},
+            true -> blocks? step_det(idx, lim, brave, port, html_buf, html_len, rom_buf, rlen, wgpu_sc, stop_frame, scale, png_buf, idat_buf, raw_buf, full_tmp, crop_wgpu_ref, det_diffs, det_checks)
+        }
+        machine step_det(
+            idx: u32,
+            lim: u32,
+            brave: @[u8],
+            port: u16,
+            html_buf: @[u8],
+            html_len: u64,
+            rom_buf: @[u8],
+            rlen: u64,
+            wgpu_sc: @[u8],
+            stop_frame: u32,
+            scale: u32,
+            png_buf: @mutable [u8],
+            idat_buf: @mutable [u8],
+            raw_buf: @mutable [u8],
+            full_tmp: @mutable [u8],
+            crop_wgpu_ref: @[u8],
+            det_diffs: @mutable u64,
+            det_checks: @mutable u32
+        )
+            blocks?
+            terminates?
+            requires idx < lim && lim <= 7u32
+            reaches |clock|::TimeHost
+                  + |launch_auth|::ProgramLaunch
+                  + |fs_auth|::FilesystemContentRead
+                  + |fs_auth|::FilesystemContentWrite
+                  + |fs_auth|::FilesystemMetadataMutation
+                  + |fs_auth|::FilesystemNamespaceMutation
+                  + |net_auth|::Network
+                  + |net_auth|::NetworkServe
+                  + |net_auth|::NetworkSend
+                  + |net_auth|::NetworkReceive
+        {
+            mutable tmp_det: [u8; 64];
+            mutable tpd: u64 = 0u64;
+            append_tmp(@mutable tmp_det[..], @mutable tpd, "/tmp/n64_audit_det_", port);
+            let tpd_c: u64 = match tpd <= 64u64 { true -> tpd, false -> 64u64 };
+            let cd: |server|::BrowserCaptureResult = blocks? |server|::capture_browser_run(
+                brave, port, html_buf, html_len, rom_buf, rlen, wgpu_sc, stop_frame, scale, false,
+                @tmp_det[..tpd_c], png_buf, idat_buf, raw_buf, full_tmp
+            );
+            let ok_d: bool8 = cd.ok && |pixels|::crop_rgba(@full_tmp[..], cd.width, cd.height, CRT_X0, CRT_Y0, |reference|::CRT_W, |reference|::CRT_H, idat_buf);
+            $det_checks = $det_checks +| 1u32;
+            match ok_d {
+                true -> {
+                    let px_d: u64 = |pixels|::count_rgba_diffs_region(crop_wgpu_ref, @idat_buf[..], |reference|::CRT_W, |reference|::CRT_H, 64u32, 416u32);
+                    $det_diffs = $det_diffs +| px_d;
+                },
+                false -> {
+                    $det_diffs = $det_diffs +| 1u64;
+                }
+            };
+            blocks? run_wgpu_det_loop(idx + 1u32, lim, brave, port, html_buf, html_len, rom_buf, rlen, wgpu_sc, stop_frame, scale, png_buf, idat_buf, raw_buf, full_tmp, crop_wgpu_ref, det_diffs, det_checks);
+        }
+    }
+
+    machine try_shifted_ref(
+        delta: u32,
+        brave: @[u8],
+        port: u16,
+        html_buf: @[u8],
+        html_len: u64,
+        rom_buf: @[u8],
+        rlen: u64,
+        script: @[u8],
+        stop_frame: u32,
+        use_gl2: bool8,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        sram: @mutable [u8],
+        png_buf: @mutable [u8],
+        idat_buf: @mutable [u8],
+        raw_buf: @mutable [u8],
+        full_gl2: @mutable [u8],
+        crop_wgpu: @[u8],
+        crop_ref: @mutable [u8],
+        best_st: @mutable |metrics|::AuditDiffStats,
+        best_phase: @mutable u32
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost
+              + |launch_auth|::ProgramLaunch
+              + |fs_auth|::FilesystemContentRead
+              + |fs_auth|::FilesystemContentWrite
+              + |fs_auth|::FilesystemMetadataMutation
+              + |fs_auth|::FilesystemNamespaceMutation
+              + |net_auth|::Network
+              + |net_auth|::NetworkServe
+              + |net_auth|::NetworkSend
+              + |net_auth|::NetworkReceive
+    {
+        mutable sh_sc: [u8; 512];
+        let sh_len: u64 = build_shifted_script(script, stop_frame +% delta, @mutable sh_sc[..]);
+        let sh_c: u64 = match sh_len <= 512u64 { true -> sh_len, false -> 512u64 };
+        mutable tmp_gl2: [u8; 64];
+        mutable tp2: u64 = 0u64;
+        append_tmp(@mutable tmp_gl2[..], @mutable tp2, "/tmp/n64_audit_sh_", port);
+        let tp2_c: u64 = match tp2 <= 64u64 { true -> tp2, false -> 64u64 };
+        // Capture shifted candidate into `idat_buf` (8 MiB >= 1.2 MiB crop!) so we only overwrite `crop_ref` if better!
+        let got: bool8 = match use_gl2 {
+            true -> {
+                let cg: |server|::BrowserCaptureResult = blocks? |server|::capture_browser_run(
+                    brave, port, html_buf, html_len, rom_buf, rlen, @sh_sc[..sh_c], stop_frame +% delta, 1u32, true,
+                    @tmp_gl2[..tp2_c], png_buf, idat_buf, raw_buf, full_gl2
+                );
+                cg.ok && |pixels|::crop_rgba(@full_gl2[..], cg.width, cg.height, CRT_X0, CRT_Y0, |reference|::CRT_W, |reference|::CRT_H, idat_buf)
+            },
+            false -> false
+        };
+        match got {
+            true -> {
+                let cand: |metrics|::AuditDiffStats = |metrics|::compute_diff_stats(@idat_buf[..], crop_wgpu, |reference|::CRT_W, |reference|::CRT_H);
+                match cand.ssim > best_st.ssim {
+                    true -> {
+                        $best_st = cand;
+                        $best_phase = delta;
+                        _ = |buffers|::copy_fixed(crop_ref, @idat_buf[..]);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+
+        machine build_shifted_script(orig: @[u8], new_stop: u32, dst: @mutable [u8]) -> u64 reaches none {
+            mutable written: u64 = 0u64;
+            put_dec(dst, @mutable written, new_stop as u64);
+            let colon: u64 = skip_digits(orig, 0u64);
+            |buffers|::append_from(dst, @mutable written, orig, colon);
+            written
+
+            machine skip_digits(source: @[u8], index: u64) -> u64 requires index <= source.length ensures result <= source.length terminates by source.length - index reaches none {
+                transition index < source.length { false -> index, true -> skip_digit(source, index) }
+            }
+            machine skip_digit(source: @[u8], index: u64) -> u64 requires index < source.length ensures result <= source.length terminates by source.length - index reaches none {
+                let ch: u8 = source[index];
+                transition (ch >= 48u8) && (ch <= 57u8) { true -> skip_digits(source, index + 1u64), false -> index }
+            }
+            machine put_dec(destination: @mutable [u8], pos: @mutable u64, value: u64) reaches none {
+                mutable digits: [u8; 16];
+                mutable digit_count: u64 = 0u64;
+                match value == 0u64 {
+                    true -> { let offset: u64 = $pos; |buffers|::write_byte(destination, offset, 48u8); match offset < destination.length { true -> { $pos = offset + 1u64; }, false -> {} }; },
+                    false -> {
+                        extract_digits(value, @mutable digits, @mutable digit_count, 0u32);
+                        let cn: u64 = match digit_count <= 16u64 { true -> digit_count, false -> 16u64 };
+                        emit_digits(destination, pos, @digits, cn);
+                    }
+                };
+                machine extract_digits(rem: u64, digits: @mutable [u8; 16], digit_count: @mutable u64, position: u32) requires position <= 16u32 terminates by 16u32 - position reaches none {
+                    transition (rem > 0u64) && (position < 16u32) { false -> {}, true -> extract_digit(rem, digits, digit_count, position) }
+                }
+                machine extract_digit(rem: u64, digits: @mutable [u8; 16], digit_count: @mutable u64, position: u32) requires position < 16u32 terminates by 16u32 - position reaches none {
+                    let offset: u64 = position as u64;
+                    digits[offset] = ((rem % 10u64) as u8) + 48u8;
+                    $digit_count = offset + 1u64;
+                    extract_digits(rem / 10u64, digits, digit_count, position + 1u32);
+                }
+                machine emit_digits(destination: @mutable [u8], pos: @mutable u64, digits: @[u8; 16], rem: u64) requires rem <= 16u64 terminates by rem reaches none {
+                    transition rem > 0u64 { false -> {}, true -> emit_digit(destination, pos, digits, rem - 1u64) }
+                }
+                machine emit_digit(destination: @mutable [u8], pos: @mutable u64, digits: @[u8; 16], idx: u64) requires idx < 16u64 terminates by idx + 1u64 reaches none {
+                    let offset: u64 = $pos;
+                    |buffers|::write_byte(destination, offset, digits[idx]);
+                    match offset < destination.length { true -> { $pos = offset + 1u64; }, false -> {} };
+                    emit_digits(destination, pos, digits, idx);
+                }
+            }
+        }
+    }
+
+    machine append_tmp(dst: @mutable [u8], pos: @mutable u64, pfx: @[u8], port: u16) reaches none {
+        |buffers|::append_from(dst, pos, pfx, 0u64);
+        let port_number: u64 = port as u64;
+        write_digit(dst, pos, (port_number / 10000u64) % 10u64);
+        write_digit(dst, pos, (port_number / 1000u64) % 10u64);
+        write_digit(dst, pos, (port_number / 100u64) % 10u64);
+        write_digit(dst, pos, (port_number / 10u64) % 10u64);
+        write_digit(dst, pos, port_number % 10u64);
+        |buffers|::append_from(dst, pos, ".png", 0u64);
+
+        machine write_digit(destination: @mutable [u8], pos: @mutable u64, digit: u64) reaches none {
+            let offset: u64 = $pos;
+            |buffers|::write_byte(destination, offset, ((digit % 10u64) as u8) + 48u8);
+            match offset < destination.length { true -> { $pos = offset + 1u64; }, false -> {} };
+        }
+    }
+}
