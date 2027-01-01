@@ -25,12 +25,15 @@ The [sort engine](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/s
 
 Silicon owns [voice registers](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/voices.omg), [PCM and ADPCM](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/playback.omg), [DSP bus state](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/dsp_bus.omg), [interrupts and timers](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/irq.omg). The [board](core/devices/aica_ports.omg) supplies the 2 MiB wave mask and derives each sample tick from the SH-4 clock. It connects the main interrupt to Holly's external bit 1. Both CPUs see the same register state and [optional reserved-write capture](core/devices/aica_padding.omg). Save the diagnostic capture in `padding` separately from the chip's `output` state.
 
+[Silicon's ARM7DI interface](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/arm/sound_cpu.omg) samples reset and FIQ, issues instructions and tracks pending cycles. The [local ARM bus](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/arm/arm_bus.omg) selects wave memory or registers. The [board](core/devices/aica.omg) supplies the clock ratio, wave address mask and optional capture. The connector sense pins stay with the board. The shared [control latch](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/arm/control.omg) owns the reset and mode lanes. Set `arm_disabled` on the console for the disabled launch profile.
+
+The main bus and sound bus use the same [little-endian RAM accesses](https://github.com/CathedralOS/Silicon/blob/main/memory/little_endian.omg). Keep the decoded offsets, mirrors and physical windows in the board. The board checks quadword permissions and guest alignment before requesting a two-word transfer.
+
 ## Other devices still on the board
 
 | Area | Hardware to isolate or reuse | Board responsibility |
 | --- | --- | --- |
 | [Channel 2](core/bus/direct_dma.omg) | Check length and count agreement at the Holly and SH-4 handshake | Select the RAM mirror, route the selected endpoint and acknowledge the SH-4 after success |
-| [AICA ARM interface](core/devices/aica.omg) | ARM bus decoding, reset, interrupt sampling and instruction cycle debt around the Silicon ARM7DI | Drive clock edges and cable pins, provide wave RAM and select launch assumptions |
 | [G1 and drive](core/gdrom/gdrom.omg) | Controller registers, packet phases, drive status, transfer handshakes and DMA completion | Resolve inserted media, read sectors and provide [firmware calls](core/gdrom/gd_service.omg) |
 | [Maple](core/maple/maple.omg) | Controller registers, command frames, DMA, response and error timing | Attach peripherals and sample player input |
 | [RTC](core/devices/rtc.omg) and [modem](core/devices/modem.omg) | Identify actual clock, register and pin behavior separately from unimplemented probes | Select initial time and installed peripherals |
