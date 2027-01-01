@@ -11,7 +11,7 @@
 | What happens to remote contacts? | [position.omg](position.omg) projects loose seating and rotation onto SW1–SW11. [Tests](position_test.omg) include a printable pair that seats and loses registration. |
 | Does the whole board clear both shells? | [perimeter.omg](perimeter.omg) sweeps the closed profile between the stock faces and repeats with assembly tolerances. |
 | What limits closure around the full PCB population? | [population_fit.omg](population_fit.omg) sweeps the [assembly envelopes](#populated-board) against both halves. |
-| Where must the copper clear posts and rocker? | Supply [seats.omg](../../../../consoles/n64/hardware/board/layout/seats.omg) to the router and repeat the bearing checks after routing. |
+| Where must the copper clear posts and rocker? | Supply [seats.omg](../../../../consoles/n64/hardware/board/layout/controller/seats.omg) to the router and repeat the bearing checks after routing. |
 | How can the spacing be checked on a physical part? | [fixture.omg](fixture.omg) emits the GO and NO-GO gauge. |
 | Does the D-pad avoid the shell as it moves? | [rocking.omg](rocking.omg) checks the finished pair over the tilt and plunge envelope, the routed seating area and all four switch webs. |
 
