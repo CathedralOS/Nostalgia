@@ -15,7 +15,7 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 
 ## Construction
 
-One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror the exterior across X = 0. Evaluate the two interior cutter envelopes independently. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations, 24 on the free palm, and 16 cavity stations per meridian. Both profiles use 29 storage slots. The upper comes from this connected surface before drilling the controls and attaching the posts.
+One half follows the original tangent ring from rear center at station 0 to center grip tip at 80. Mirror the exterior across X = 0. Evaluate the two interior cutter envelopes independently. Each meridian starts on the axis, crosses an intermediate guide and reaches the crown boundary at point 12. Over the wings the roll ends at 17, the finger grip reaches its knuckle at 24, and the flank returns to the existing tangent ring at 28. The rear wall and the center grip have separate continuous spans. Each end of the axis collapses to a pole. The loft uses 21 exterior stations, 26 on the free palm, and 16 cavity stations per meridian. Both profiles use 31 storage slots. The upper comes from this connected surface before drilling the controls and attaching the posts.
 
 Fabrica's [section tools](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/sections) interpolate each fitted curve and height field, trace cubic spans and bridge the indexed meridians. Opening the old cover requires a single closed boundary. The replacement must have consistent winding, no open edges, positive volume and Euler characteristic 2. Opposing-wall distances and non-neighbor crossings need the separate checks on the finished part.
 
@@ -551,8 +551,10 @@ knuckle alone left the original tangent ring protruding near the rim.
 The [upper cage](../upper_cage.omg) moves its three end guides on each
 wing by −0.85 mm in Y and −0.40 mm in Z. Keep the common split guides.
 [The web](section.omg) carries a fuller crown along the outer side.
-At the tip the exterior roll has constant vertical speed and linearly
-decreasing plan speed, so it steepens smoothly into that ring.
+At the tip the exterior roll has constant vertical speed. Initially
+the plan speed decreased linearly from 1.4 to 0.6 chord lengths per
+unit parameter. The [subsequent refinement](#following-the-roll-past-the-parting-line)
+changes the release and adds a station near the tangent ring.
 
 `WING_TIPS_OK` measures each side separately. Use the same archived
 upper and mirror averages as the grip depth survey. The drop is
@@ -935,9 +937,10 @@ second flat near |X| = 67 mm on the outer grips.
 
 Adjust the X,Z coordinates of the paired rim and both tangent rows
 together. Keep X symmetry, the board frame, the Y profiles and the
-arch landing probes. [tips.omg](tips.omg) uses [four-point interpolation](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/sections/refine.omg)
+arch landing probes. The first pass in
+[tips.omg](tips.omg) used [four-point interpolation](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/sections/refine.omg)
 on ten angular edges at each grip on four rows around the parting cut.
-The inserted 120 points bring the shared master from 7,936 to 8,176
+The inserted 120 points brought the shared master from 7,936 to 8,176
 triangles. The same surface drives the cavity and both sides of the lap.
 The tangent loops retain their indices. Verify both offsets and the
 final joint after changing these rows.
@@ -986,3 +989,52 @@ peaking at 0.615 mm at |X| = 47 mm. Retain all 17 gap probes and review
 the arch from below. A closer arch outline in a separate trial increased
 the lower return's inward reversal near Z = 0. These are local shape
 comparisons. They do not establish positive draft or tool release.
+
+### Following the roll past the parting line
+
+A smooth parting section can still leave large planar faces a few
+millimetres to either side. Across the three grip ends, carry the same
+ten angular subdivisions through rows 1–11. Include six spans at each
+rear shoulder and six on the center palm floor. These 528 interpolated
+vertices bring the common master to 8,992 triangles. Row 0 of each
+strip is on the original upper tangent loop. Stop before the lower
+corner where two directions of refinement would meet in the same cell.
+Do not continue across the arches without revisiting the offset.
+An eight-row trial there folded eight cavity triangles and left seven
+unresolved lower shell pairs.
+
+On the two outer grips use the flank's 0.42 plan release all the way
+around the end. Sample the final roll at 40% and 75% on the free palm.
+Neither the tangent ring nor the knuckle position moves. Verify the
+longitudinal drop and bow with `WING_TIPS_OK` and check the cavity
+before inspecting the [assembled view](../../../n64_mechanics/README.md).
+
+The table compares finished solids before export at `59bef6f1` and
+after these changes. Select shared edges between two plain outer faces
+by edge midpoint. Use the [common section rise](https://github.com/CathedralOS/Fabrica/blob/main/source/design/lint/visual_lint.omg)
+at turns between 12.05° and 40.05°. All distances are in millimetres.
+The maxima describe local faceting. Physical dimensional accuracy
+needs independent measurements.
+
+| Region | Midpoint test | Prior upper | Revised upper | Prior lower | Revised lower |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Center tip | abs(X) < 16, Z ≥ 61 | 0.354 | 0.083 | 0.364 | 0.288 |
+| Outer tips | abs(X) ≥ 52, Z ≥ 30 | 0.266 | 0.125 | 0.289 | 0.254 |
+| Rear shoulders | abs(X) > 55, Z < −25 | 0.834 | 0.656 | 0.871 | 0.519 |
+| Center floor | abs(X) < 17, 20 ≤ Z < 61 | — | — | 0.716 | 0.203 |
+
+On the full scene replay the two controller shell meshes gain 1,824
+triangles and 1,043 welded asset vertices together. The strict packet count
+drops from 29,515 to 29,261. The raw upper and lower part counts include
+the controls and metalwork. Their largest common rises still belong to
+the interior near the arches. Keep those warnings and inspect the
+actual face pair before changing the exterior. The separate raw G13
+screen rose from 20,375 to 20,409 pairs.
+
+Run [qualification](../../qualification/README.md) and read both draw
+reports. None of the 506 results changed status. The estimated upper
+projected blocked area fell from 309.74 to 305.70 mm² and the lower
+rose from 256.95 to 260.50 mm². The lower sampled pull failures rose
+from three to four. Both shells remain blocked for straight pull.
+The shoulder sweep bound at part 7 remains above 0.100 mm at 0.1006 mm.
+The sampled lower PCB edge clearance bound remains above 1.09 mm.
