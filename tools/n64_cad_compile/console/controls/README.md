@@ -5,8 +5,10 @@ The [mechanical compiler](../../README.md) generates the case, actuators and [me
 | Tool | Responsibility |
 | --- | --- |
 | [Guides](guides.omg) | Sample the roof, join the two wells, cut the cap and stem profiles, and verify the stepped seats |
-| [Finger relief](relief.omg) | Refine shared edges of the roof before offsetting and section each finished approach |
+| [Finger relief](relief.omg) | Sample and retile the roof, then section each finished approach |
+| [Facet departure](departure.omg) | Check face inclination and height on both uncut recesses |
 | [Actuators](actuators.omg) | Loft the cap and link, form the thumb ridge, engrave the cap, and check the moving envelope |
+| [RESET pad](reset_crown.omg) | Set the continuous crown and check its sections before and after engraving |
 | [Legends](legends.omg) | Place drafted cuts in the shell, caps and memory cover, then probe the actual finished letter strokes |
 
 ## Reference and design choices
@@ -40,14 +42,44 @@ The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/
 
 The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 3.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The assembled blank retains at least 1.86 mm of stock in the separation check.
 
-Refinement uses midpoint errors on the blank. After checking the paired offset, run two additional 0.012 mm midpoint passes on the exposed approach. This preserves the inside profile. Then check separation before cutting the cavities and opening the guides. The independent checks use finished Y sections at 41 lateral positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.075 mm departure from the continuous field at each of the 656 samples per control. The following values are measured on the generated shape.
+## Recess sampling and acceptance
 
-| Control | Max departure, mm | Min Y span, mm | Max cross slope | Max turn per 0.50 mm |
-| --- | --- | --- | --- | --- |
-| POWER | 0.041 | 2.197 | 25.26° | 17.36° |
-| RESET | 0.047 | 2.198 | 25.09° | 18.73° |
+The interior and exterior share sample positions through the offset check. Refine the exterior alone in four passes, inserting a vertex on the design field where an edge midpoint misses it by more than 0.012 mm. Include the straight flanks as well as the rear arch. After each pass, [Fabrica](https://github.com/CathedralOS/Fabrica/blob/8a154919ee39186166555e2803e83450388cc0dd/source/geometry/solid_kernel/sections/subdivide.omg) can exchange a diagonal to improve projected triangle shape. Limit each exchange to 0.025 mm vertical change and retain only pairs of selected roof faces. This is a per-exchange limit. Check the resulting surface independently before cutting the wells.
 
-Slope and change of slope describe the recess after subtracting the camber of the deck. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
+Run `n64_cad_compile console` and inspect the following records for **both** controls. Coordinates in mm use the canted housing frame, with U transverse and V rearward. All tolerances compare the solid to the proposed design.
+
+- `relief` checks every upper face whose centroid is within |U| ≤ 10.50 and V = 0…28. Require height error below 0.075 mm and inclination error at most 8.5° against the local field gradient. This rounds down the angle of a 0.075 mm rise over a 0.50 mm chord. Evaluate the gradient by centred differences at ±0.005 mm. A centroid sample cannot bound departure everywhere inside a face.
+- `ramp` measures finished Y sections at 41 transverse positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.075 mm departure at each of the 656 samples per control.
+- `lip` makes the same height and stock checks at 176 additional finished sites per control. Take |U| = 8.25, 8.75, 9.25 and 9.75 on both sides of the aperture and V = 2.25…18 in 0.75 mm steps. Compare 132 transverse chord angles with the corresponding angles of the design. The maximum difference must be below atan(0.075 / 0.50).
+
+| Control | Peak blank angle | Peak rear error | Min rear Y span | Peak lip error | Min lip Y span | Peak lip angle error |
+| --- | --- | --- | --- | --- | --- | --- |
+| POWER | 5.31° | 0.012 mm | 2.197 mm | 0.017 mm | 2.213 mm | 2.56° |
+| RESET | 7.52° | 0.011 mm | 2.198 mm | 0.021 mm | 2.222 mm | 2.35° |
+
+Slope and change of slope describe the recess after subtracting deck camber. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
+
+The [earlier two rear passes](https://github.com/CathedralOS/Nostalgia/blob/e66270c9/tools/n64_cad_compile/console/controls/relief.omg) passed the ramp probes at 0.041 and 0.047 mm. They left the blank 16.80° and 18.93° off the intended normal at the worst centroids. In a second trial, extending both passes over the full approach and adding two more at 0.009 mm reduced the peak blank height errors to 0.071 and 0.048 mm. Without exchanging diagonals the worst normal errors grew to 58.71° and 49.47°. Long thin triangles crossed the roll even where neighbouring height samples looked good. The inclination check rejects both trials.
+
+## RESET crown
+
+The earlier ring loft filled the centre with a fan and left one chord spanning each straight side. Even on sections designed to be symmetrical, the straight chords missed the deck camber. At V = 0 the cap stood 0.660 mm above the nominal deck at U = −7 mm and 0.580 mm above it at U = +7 mm.
+
+Keep the 0.56 mm height where the roll meets the pad and the 0.89 mm centre height above the nominal deck. The proposed [crown](reset_crown.omg) tapers smoothly with squared distance from the stadium centreline and has zero additional slope on the boundary. The weaker longitudinal curvature is a design choice. Preserve the 48 angular stations of the slot and [split each straight chord](https://github.com/CathedralOS/Fabrica/blob/0bbcaded3aa3755525aa11536f608f0eb3c48e3e/source/geometry/solid_kernel/ops/solid_csg_builder.omg) into nine intervals to follow the deck. Use five cosine-spaced intervals from rim to centre, concentrating stations at the shoulder. This retains the planar footprint and the mating post. The surface is a proposed fit pending physical measurement.
+
+Run `n64_cad_compile controls` and inspect both crown reports. Probe the pad on a 0.50 mm grid through the centre, to within 0.35 mm of the roll. Check 1,225 heights and 2,372 horizontal and longitudinal chords before engraving. Repeat after reduction on 1,099 heights and 2,093 chords outside the lettering envelope. The separate die probes verify the cuts. Require 1.50 mm of stock in Y, height error below 0.025 mm (5% of the roll radius) and chord inclination error below atan(0.025 / 0.50), or 2.86°. Compare angles after subtracting nominal deck camber.
+
+| Loft | Peak error | Peak chord error |
+| --- | --- | --- |
+| [Original blank](https://github.com/CathedralOS/Nostalgia/blob/e66270c9/tools/n64_cad_compile/console/controls/actuators.omg) | 0.127 mm | 4.49° |
+| Rebuilt blank | 0.017 mm | 1.42° |
+| Finished RESET | 0.017 mm | 1.42° |
+
+## Previewing engraved controls
+
+The [compiler](../../main.omg) measures ambient access on each moving cap with [Fabrica’s triangle sampler](https://github.com/CathedralOS/Fabrica/blob/0bbcaded3aa3755525aa11536f608f0eb3c48e3e/source/platform/headless/solid/README.md). Use 24 hemisphere directions per corner with a 2.8 mm falloff, matching the controller keys. Each finger rib or letter occludes its own surface. The case stays outside this calculation because its relation to the cap changes during travel.
+
+Compare `reset.png`, `rise.png` and `power.png` from `n64_inspect fascia` against the same geometry exported without the visibility plane. Inspect the stroke floors from above. A low angle can conceal a missing floor shadow behind the drafted sidewalls. FCAD v3 carries one additional byte per welded vertex. The STL and STEP outputs are unchanged.
 
 ## Verification
 

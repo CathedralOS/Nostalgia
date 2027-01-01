@@ -6,6 +6,7 @@
 | Change ink paths, layer order or substrate size | [jewel.omg](../../../../consoles/n64/hardware/manufacturing/jewel.omg) owns the print and film outlines. |
 | Review stock or make separations | [transfer.omg](transfer.omg) finishes each connected stroke at 0.001 mm and tests all layers together for unresolved face pairs. |
 | Trace the indicator from D1 to the apron | [light_pipe.omg](light_pipe.omg) makes the clear elbow and diffuser. [optical_fit.omg](optical_fit.omg) tests both finished solids against the [board](../../../../consoles/n64/hardware/board/supply.md) and two shell halves. |
+| Check both ends of the stepped shelf | [returns.omg](returns.omg) refines continuous windows of the original perimeter grid and reports the steepest fold on the exposed return. Use [survey.omg](survey.omg) to detect a groove above either ledge on the finished solid or exported STL. See the [reference dimensions](../../../../consoles/n64/hardware/enclosure/console/README.md#inner-end-of-the-shelf). |
 | Change the case interlock | [joint.omg](joint.omg) sets the gap and edge break. See the [closure and sightline budgets](../../../../consoles/n64/hardware/enclosure/console/README.md#front-corner-shoulders). |
 | Locate the installed parts | [n64_console_details.omg](../../../../consoles/n64/hardware/enclosure/console/n64_console_details.omg) uses the compiled solids in their assembly coordinates. |
 
