@@ -5899,6 +5899,105 @@ completed pairs, 1607 had varying PCM on both sides after the split,
 and 27 had none. Differences can include menus
 or demos. These totals do not establish playability or audio fidelity.
 
+## Holding Start on a three-button pad
+
+Maximum Carnage and Separation Anxiety both read Start correctly in
+the earlier six-field runs. A trace of the first poll during a press
+showed four sets of `$7F` and `$13` at P1. Both programs decoded
+`$80`, moved Start into bit 4 of a second word and incremented a
+hold counter. The first count left Start clear in the input word
+seen by the game. This suggested changing the press length.
+
+Run [the gameplay generator](README.md#generate-the-regression-tapes)
+and use export NTSC, `--pairs 60` and `--review 60`. Each pair starts
+31 presses at fields 120, 175 and every 55 fields through 1770.
+For each 5400-field run, the directions and B and C inputs are fixed
+across durations. The Left and Right branches first differ at 2990.
+The table shows the first different picture and how many of the
+90 samples differed.
+
+| Pair | Start fields per press | Maximum Carnage | Separation Anxiety |
+| --- | ---: | --- | --- |
+| `brawl-seven` | 7 | None | None |
+| `brawl-eight` | 8 | 3000 (41) | 3000 (41) |
+| `brawl` | 11 | 3120 (39) | 3000 (41) |
+
+A six-field trial also stayed in the introductions or demos. Nine
+and ten fields both worked. With eight, Maximum Carnage reached
+New York Street. At 3000 the two jumps went in opposite directions.
+The Right branch lost a life earlier. In Separation Anxiety, the
+fighter moved away from the wall on Left and stayed near it on
+Right. The attack and knockdown sequences diverged.
+
+Both games had varying PCM at 5400 even in the seven-field runs.
+Those runs had no active DAC samples. With eight fields, the
+[probe](README.md) counted 42,270 and 41,530 DAC writes in Maximum
+Carnage and 26,217 and 49,123 in Separation Anxiety. All four
+branches had nonzero FM and DAC output and varying PCM at 5400.
+This distinguishes sound during play from the earlier
+[intro checks](#fm-modulation-checks). Audio fidelity is still open.
+
+### Later movement and six-button controls
+
+Compare the `melee` directions through 7800 at interval 60. They
+use eleven-field presses and the same attacks and movement until
+5110. The fighters in both games change position and take hits at
+different times. All 45 pictures from 5160 through 7800 differ in
+each game. Both branches have varying PCM through the last field.
+
+The `melee-brief` pair shortens only the Start presses to seven
+fields. To change pad types, use `--six-pairs 60` with
+`melee-brief-left-7800.pad` as the common tape. Compare
+`melee-idle-7800.pad` with `melee-x-7800.pad`, then
+`melee-mode-7800.pad` with `melee-mode-x-7800.pad`. Use the two
+extra-button tapes as the inputs to `--review 60`.
+
+On the default three-button pads, `melee-brief` produces no
+picture differences. The six-button pad gets into combat with these shorter presses.
+Holding Mode on P1 at power-on brings back the cast sequence and
+title in Maximum Carnage and the demo cycle in Separation Anxiety.
+P2 is still a six-button pad in this Mode test. Separation Anxiety
+has different instruction counts and pictures from the default run.
+Pulsing X from 4560 changes the instruction counts only with the
+six-button pad active. Neither game shows a picture change from X
+alone in these runs.
+
+### Leaving pause and inventory screens
+
+Repeat `brawl` at interval 90. The `escape` files add a single
+eleven-field Start press at 2000. The first direction change is still
+at 2990. All counts below are out of 60 pictures.
+
+| Game | Pair | Different | Observation |
+| --- | --- | ---: | --- |
+| Mega Man The Wily Wars (Genesis Mini) | `brawl` | 27 | In Cut Man’s stage Left moves away from the ladder. Right fires near the blocks. The extra Start opens the weapon menu. |
+| Zero Tolerance (Rev A) | `brawl` | 27 | The two views turn in opposite directions, moving the window and planet across the viewport. Forward progress through the level remains open. |
+| Flashback | `escape` | 27 | Left crosses to the next screen and reaches the bridge. Right stays near the ledge. Without the press, 12 changes came from inventory selection. |
+| No Escape | `escape` | 26 | Play resumes in the jungle. The two routes through the pits reach the inventory at different times. |
+| Hurricanes | `escape` | 27 | The forest brightens and the player moves between platforms. Left and Right lose lives at different times. |
+| Judge Dredd (World beta) | `escape` | 27 | Left returns toward the parked vehicle. Right stays among the barrels. |
+| Toys | `escape` | 27 | The camera status screen clears. Left passes the statue again while Right moves into open space. |
+
+All seven pairs first differ at 3060. The extra press restores
+varying PCM after 2990 on both branches in No Escape, Hurricanes,
+the Judge Dredd beta and Toys. With `brawl` their last variation
+came between 1771 and 1789. In Zero Tolerance that press opens
+the map and stops audio activity at 2006.
+
+Keep five other cases open. Exo Squad was still showing the story.
+Coffee Crisis showed a fight but the direction change had no
+visible effect. Pocahontas stopped at a tutorial prompt, Thomas
+the Tank Engine returned to the title and Red Zone stayed on the
+first mission briefing.
+
+Nine formerly matching paths now differ during play, including one
+beta. In the [rolling comparison](#selected-results-after-detune),
+1543 paths differ (1505 distinct payloads), 138 match (132 payloads)
+and six stop early. Another 16 inputs remain outside the candidate
+set. The [audio totals](#three-button-pad-release) are unchanged.
+This comparison includes menu and demo differences from earlier runs.
+It cannot establish how many games are fully functional.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

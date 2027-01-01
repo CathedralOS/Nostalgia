@@ -590,13 +590,17 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 437 with `--gameplay`.
+output directory. It writes ten input files by default or 453 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings. The
 [team selection and live play checks](compatibility.md#team-selection-and-live-play)
 cover controller assignments, kick returns, later downs and faceoffs.
 The [three-button pad checks](compatibility.md#three-button-pad-release)
 use the 6000-field `ravine` and `sortie` pairs to separate Start from C during play.
+For games that count how long Start is held, compare the [seven- and
+eight-field presses](compatibility.md#holding-start-on-a-three-button-pad)
+in `brawl-seven` and `brawl-eight`. The `escape` pair adds a later Start
+press to `brawl` to leave a pause or inventory screen.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
