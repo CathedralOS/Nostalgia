@@ -12,11 +12,35 @@ The pivot locations, angles and dimensions are a proposed mechanism. Each pin tu
 
 At X = 40 mm the previous lower skin ended at D = 60.18 mm while the key started at D = 62.14 mm. The 1.96 mm gap in plan exposed the underside of the PCB. Compare sections 0.025 mm below the nominal tapered sill and 0.01 mm above the key bottom. [Four cage rows](../shoulders.omg) now carry the lower skin to D = 64.09 mm at that station. The nominal 0.32 mm axial gap remains. Moving only the lower tangent row folded the offset surface.
 
-The [pocket](solid.omg) opens the actuator window through Y = 21.50 mm, then returns to the normal key envelope by Y = 22.05 mm. The [return](return.omg) reserves stock from Y = 22.15 mm across the opening and down beside each lever tip. Its inner edge follows the [donor outline](../../../../consoles/n64/hardware/board/controller_profile.omg) at 1.20 mm setback along D. These are proposed fit dimensions. Check the pad, guides, board and both keys together.
+The [pocket](solid.omg) opens the actuator window through Y = 21.50 mm, then returns to the normal key envelope by Y = 22.05 mm. The [return](return.omg) reserves stock from Y = 22.15 mm across the opening and down beside each lever tip. The [donor outline](../../../../consoles/n64/hardware/board/controller_profile.omg) locates the inside wall. These are proposed fit dimensions. Check the pad, guides, board and both keys together.
 
-The pocket removes the ordinary parting lip. Route the same joint around the outer end of each return. Starting at |X| = 66.18 mm leaves stock around the swept tip. Extending this step farther inboard left a thin wall. `SHOULDER_RETURN_OK` checks both leaves of the finished joint at X = ±66.4 mm and D = 47.4 and 48.7 mm. Require nominal axial clearance within 0.005 mm and at least 0.35 mm of vertical overlap between the lower outer leaf and upper inner leaf. A plain split met the axial gap target but failed the overlap test on both sides.
+The pocket removes the ordinary parting lip. The return follows the donor bevel at 1.20 mm setback along D at board height. The revised lower course adds 1.00 mm of material in the centre of the return and tapers back to the original bevel between Y = 21.10 and 21.92 mm. The lowest position of the board clearance gauge is 22.15 mm. Increasing stock through the whole height failed the board check. The 31.30 mm blade keeps the original curvature, switch station and pivot. Recheck erosion of either wall whenever the swept tip moves.
 
-Use both side views in [the assembled inspection](../../../n64_mechanics/README.md). A 34.25 mm arc met the rear checks, yet left 2 pixels on the left and 3 on the right looking down the split into J1. A 32.10 mm blade with the same curvature leaves room for the turn at the end wall. Keep the window registered to the upright PCB guide when trimming the free tip. Positioning it by a fraction of the blade length left only 0.92 mm of local saddle wall. Extending the relief out to the saddle edge blocked closure in a separate trial. Keep the wall, travel, closure and visibility checks independent.
+## Check the joint
+
+Run `n64_inspect joints` and `n64_inspect trace-joints` in separate directories using [the assembled inspector](../../../n64_mechanics/README.md). Check both shoulder recesses at rest and pressed. The older 34.25 mm blade let both side cameras see through the split. A 32.10 mm blade and overlap starting at |X| = 66.18 mm passed those views and the original two stations. The mirrored oblique camera still saw 9 pixels of the board at rest, 8 pressed, at the left end wall. The first sightline ran through the 0.18 mm parting gap near X = −64.17, D = 47.56 mm.
+
+Start the step at |X| = 62.15 mm. [Finished measurements](return.omg) retain X = ±66.4, D = 47.4 and 48.7 mm, and add 39 stations on each return parallel to the actual board bevel at 0.10 mm pitch. Each of the 80 pairs must meet both clearance targets within 0.005 mm and give at least 0.35 mm positive vertical overlap. Restoring the old start and 32.10 mm blade to this build fails `SHOULDER_RETURN_FAILED`. The geometry checks and the camera views are independent. They sample the joint and do not establish closure from every possible angle.
+
+### Check the lateral path as well
+
+The extended lip cleared the rear camera but created an open path along the joint. At rest the left and right views then showed 5 and 13 board pixels. A short perpendicular turn in the return left the side path open. A diagonal turn thinned the tongue below the 1 mm stock limit after allowance.
+
+[Both halves](../../controller_compile.omg) now split on a shared ramp under the actuator. [Its height field](return.omg) falls by 2.08 mm at |X| = 59.375, at depths 45.00 through 56.25. It returns to the previous surface at the adjacent grid stations, 11.875 mm away along X and 11.25 along D. The nominal joint gap and lever stroke stay unchanged.
+
+The [Fabrica fan](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/parting.omg) tests 17 outside stations per side from D = 48.92 to 50.92 at |X| = 68.35. Each looks inwards 2.70 mm with five offsets up to ±0.432 along the depth axis. Allow a vertical slope of ±0.01 along each sightline. Require at least 0.10 mm remaining overlap and both 0.18 mm axial gaps within ±0.005. This is a geometric reserve. Assess shrink, warpage and registration separately.
+
+To reproduce the previous failure, keep the extended lip and set the ramp height to zero. The first paths have signed reserves of −0.181 and −0.204 mm. A 1.28 mm fall cleared the original cameras with only 0.029 mm on the right. At 1.76 mm that reserve rose to 0.139. At 2.08 mm the left and right minima are 0.292 and 0.211. Read both indexed minima on the `SHOULDER_FAN` line.
+
+### Inspect the hinge end
+
+A four-sample inspection caught a path missed by all the earlier views. One sample in each left paddle pose crossed the 0.18 mm split near |X| = 30.5, D = 62.87 and Y = 18.27. The ray continued to the main board. The distal ramp and rear overlap tests both passed.
+
+The [saddle](solid.omg) now carries 1.18 mm more stock on the inboard side. It narrows between Y = 20.25 and 21.30, clearing the registered PCB. The [joint](return.omg) turns along |X| = 30.20 from D = 59.30. Keeping the extra stock at full height would violate 5171. Earlier straight roots with small or zero extensions left only 0.84 and 0.42 mm of local lower wall respectively after allowance.
+
+Read `HINGE_FAN` after `SHOULDER_FAN`. Each end has 17 outer stations spanning D = 62.50–66.50, with five yaw choices travelling 1.10 mm inward, advancing 1.925 ± 0.40 mm toward the board. Bound both signs of pitch up to a tangent of 0.115 and require at least 0.100 mm nominal reserve. The opposite-side rays measure the actual upper leaf and lower floor. Two rays from above would hit a disconnected skin about 8 mm higher.
+
+The tapered build measured 0.109 and 0.112 mm. Retaining the new saddle but removing only the hinge step gives −0.584 and −0.588 mm at the first paths and fails `SHOULDER_RETURN_FAILED`. Restoring the earlier straight saddle as well misses the inner leaf entirely. This samples nominal geometry. Check assembled warp, drift and fit before release.
 
 ## Checks
 
