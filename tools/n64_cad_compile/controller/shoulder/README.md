@@ -6,7 +6,62 @@ Run the [CAD compiler](../../README.md) with `controller`. [Shared dimensions](.
 
 The [controller teardown](https://github.com/SaifSabban/N64-WirelessControllerMod/blob/a16913c54285d93179c4f2024222964697c1a0a0/Extra/Images/9.jpg) shows inboard hinges and upright contact boards. The [open housing](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/4.jpg) and [rear view](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/5.jpg) also show the supports, labels and taper. These modified units provide qualitative evidence only. J3 and J4 on the [reference board](../../../../consoles/n64/hardware/board/controller_reference.md) locate lead terminations. A switch centre cannot be inferred from the hole pair alone.
 
-The pivot locations, angles and dimensions are a proposed mechanism. Each pin turns about Y. The left and right keys rotate +0.032 and −0.032 rad respectively. Fit both pins to the lower shell before closing the upper half. Each key stays in both journals through the nominal stroke. The finger surface has a 0.90 mm edge round and [recessed legend](legend.omg). The rear return rises above the board top while the separate arm sits inboard of the return. The tapered underside follows the grip. [Both tools](solid.omg) use the same swinging profile. A relief below the PCB opens the actuator side of the key toward the switch. Omitting that relief left a thin film across the slot.
+The pivot locations, angles and dimensions are a proposed mechanism. Each pin turns about Y. The left and right keys rotate +0.032 and −0.032 rad respectively. Fit both pins to the lower shell before closing the upper half. Each key stays in both journals through the nominal stroke. The finger surface has a 0.90 mm edge round and [recessed legend](legend.omg). The rear return rises above the board top while the separate arm sits inboard of the return. The tapered underside follows the grip. [The slot and the key](solid.omg) share the hinge and actuator datums. A relief below the PCB opens the actuator side of the key toward the switch. Omitting that relief left a thin film across the slot.
+
+## Finger face and free-end travel
+
+At rest the original 3.90 mm bar sat about 2 mm proud of the bare
+upper between |X| = 39 and 43, but fell behind it near the free end.
+It passed the hinge and PCB clearances. Check whether a finger can
+still reach the moving surface at the end of the stroke.
+
+[The layout](../../../../consoles/n64/hardware/enclosure/controller/shoulder/layout.omg)
+retains the pivot, switch station and contact arc. The
+[Fabrica facing](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/enclosure/swing_cap.omg)
+changes thickness from 2.85 mm inboard to 5.20 mm at the tip. The
+transition follows cubic easing along the finger face. Use its normal
+for the bevel rings and the engraving die. The opposite rail retains
+the switch contact. The 3.35 mm web finishes under the finger surface.
+
+Keep 31.30 mm for the original slot arc. The free-end radius and its
+centre shift each add 0.65 mm towards the finger. Keeping a 31.30 mm
+bar too caused interference at |X| = 65.86 below and 64.97 above.
+The 30.20 mm bar restores the original 64.98 mm lateral reach. The
+slot alone cannot bound the new face. Test the final laminate and
+both shells through the stroke. The minimum nominal shell bounds were
+0.066 and 0.067 mm on L and 0.064 and 0.062 mm on R. The PCB reserves
+were 0.527 and 0.560 mm. These are design choices and nominal clearances.
+
+Read `SHOULDER_PROJECTION` during `controller`. The [probe](interface.omg)
+compares rearward reach against the upper wall at Y = 25.00 mm. Cast
+from behind into the key at Y = 23.30 mm, above the engraving. Sample
+|X| = 40…60 at 0.50 mm pitch at rest and fully pressed. Transform the
+ray into the rest frame for the pressed measurement. At each station
+the finger face must project beyond the wall. An independent ray 1.50 mm
+along the arc must find the bridge covered within 0.05 mm of the nominal
+face. These samples do not establish comfort, or a continuous bound on
+access to the tip.
+
+| Minimum projection, mm | Rest | Pressed |
+| --- | ---: | ---: |
+| Straight thickness, 31.30 mm | −0.244 | −1.069 |
+| Taper, 30.20 mm | 1.080 | 0.285 |
+
+For the negative control set both additions to zero, set `ARC_MM` to
+31.30 and restore the 4.75 mm arm. The left shell clearance bounds
+still pass. The projection screen rejects the key at |X| = 60.
+
+Use the same [held-out camera columns](../deck/README.md#plan-turn-above-l-and-r)
+with the revised shells in both runs. Compare the shell and both
+released paddles together. The blue cord occludes much of the right
+cheek. These pixel errors are photograph comparisons only.
+
+| Camera and columns | Prior RMS, px | Revised RMS, px |
+| --- | ---: | ---: |
+| Grey 230…390 | 4.36 | 3.94 |
+| Grey 570…690 | 6.20 | 5.21 |
+| Blue 125…288 | 8.50 | 7.73 |
+| Blue 640…675 | 12.08 | 8.62 |
 
 ## Shell around the slot
 
@@ -14,7 +69,36 @@ At X = 40 mm the previous lower skin ended at D = 60.18 mm while the key started
 
 The [pocket](solid.omg) opens the actuator window through Y = 21.50 mm, then returns to the normal key envelope by Y = 22.05 mm. The [return](return.omg) reserves stock from Y = 22.15 mm across the opening and down beside each lever tip. The [donor outline](../../../../consoles/n64/hardware/board/controller_profile.omg) locates the inside wall. These are proposed fit dimensions. Check the pad, guides, board and both keys together.
 
-The pocket removes the ordinary parting lip. The return follows the donor bevel at 1.20 mm setback along D at board height. The revised lower course adds 1.00 mm of material in the centre of the return and tapers back to the original bevel between Y = 21.10 and 21.92 mm. The lowest position of the board clearance gauge is 22.15 mm. Increasing stock through the whole height failed the board check. The 31.30 mm blade keeps the original curvature, switch station and pivot. Recheck erosion of either wall whenever the swept tip moves.
+The pocket removes the ordinary parting lip. The return follows the donor bevel at 1.20 mm setback along D at board height. The revised lower course adds 1.00 mm of material in the centre of the return and tapers back to the original bevel between Y = 21.10 and 21.92 mm. The lowest position of the board clearance gauge is 22.15 mm. Increasing stock through the whole height failed the board check. The 31.30 mm pocket retains the original curvature, switch station and pivot. Recheck erosion of either wall whenever the swept tip moves.
+
+### Check both ends of the pocket
+
+A cutter extended across the root tangent cleared the web above the journal.
+It grazed the upper shell beside the free end. On the revised brow, 4228
+found raw local sections of 0.016 and 0.002 mm near |X| = 65.0, Y = 24.0,
+D = 55.3. Motion tests alone passed. Extend the cutter out to free air
+where it crosses either the root at rest or the tip at mid-stroke.
+Both opening passes use the same offset rule. Recheck 4228 on both halves
+and the complete stroke when changing the arc or the shell shoulder.
+
+### Brace the inboard guide
+
+The inboard lip of each [switch guide](socket.omg) now continues along
+the lower shell towards the journal. The 7.50 mm brace is 1.60 mm thick
+along N. Its inboard end steps back 0.60 mm towards the card along N to
+follow the working stroke. Keep the card lip at its original normal
+coordinate and use the same floor anchorage for all corners. Carrying
+the slope through the lip reduced the local section to 0.947 mm.
+Omitting the setback reduced the swept clearance bound to 0.013 mm.
+
+Check with `n64_inspect pak` and `n64_inspect four-pak` in separate
+directories. The gap below the old key and guide let the rear view see
+the main board in 83 pixels. A 6 mm extension left 7 pixels, or 49
+four-sample rays. Extending the journal *above* the joint instead
+interfered with shell closure at 2.479 mm. The 0.32 mm play, seating
+and board position stay unchanged. The open mouth intentionally
+exposes internals. Pair the installed view with the section and motion
+tests before assessing tolerance, assembly and cable routing on a prototype.
 
 ## Check the joint
 
