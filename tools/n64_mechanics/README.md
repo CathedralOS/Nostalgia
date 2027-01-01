@@ -88,6 +88,10 @@ Individual switch sections look along −X with the cord to the right. Each plan
 
 For both materials use the same origin at the centre of the laminate's upper face under the key, +Z toward the presser, +Y toward the cord. Use millimetres for the binary STL. Both STEP exports are faceted. Joining the web and disk at Z = 0.790 mm leaves the disk 0.455 mm above 0.035 mm copper. Keep the two imported parts in registration. Their surfaces match the resting workbench mesh. These coupons omit the carrier, counterface plating process, adhesive and tooling allowance. Measure the force, assembled height, resistance and return under the intended service conditions. An exported coupon does not qualify the controller for production.
 
+## Compare the Game Pak fixture with donor hardware
+
+Run `../inspect/n64_inspect mating` from the review directory. It projects the fixture blades onto the dual-row card and checks measured drill strokes against the trial CPU routing. Read the [position map, voltage conflicts and survey limits](edge/README.md) before any fit trial. Keep both designs unpowered.
+
 ## Inspect J1 and the Pak
 
 Run `../inspect/n64_inspect socket` from the review directory. The [mating study](../../consoles/n64/hardware/enclosure/controller/socket/README.md) explains the force estimate, guide offsets and manufacturing limits. The command verifies the 44 openings in the assembled substrate and reports contact registration over a 6 mm withdrawal. It is also included in `all`.

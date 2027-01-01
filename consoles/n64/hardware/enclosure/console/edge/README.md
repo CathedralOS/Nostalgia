@@ -10,6 +10,8 @@ Use this eight-position prototype only for an **unpowered fit trial**. It exerci
 | Create the outer guide | [Guide compiler](../../../../../../tools/n64_cad_compile/console/cartridge_guide.omg) |
 | Run the fault tests | [GamePakContactTests](../../../../../../tools/n64_mechanics/README.md) |
 
+**Never power this fixture with a donor card.** The supply blade projects onto front pad 2, a ground position. Run [`n64_inspect mating`](../../../../../../tools/n64_mechanics/edge/README.md) for the independent card and drill survey.
+
 ## Evidence and limits
 
 The [NUS-CPU-03 schematic](https://github.com/RWeick/NUS-CPU-03-Nintendo-64-Motherboard/blob/168bb78b04a02e3ef8f32dfca7e18a22c5853a91/NUS-CPU-03.kicad_sch#L55110) names the cartridge slot P5 and gives no mechanical datasheet. The community [OpeN64 footprint](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.pretty/OpeN64_P5_Cartridge_Slot.kicad_mod) uses two rows of 25 through holes, approximately 2.50 mm pitch, 1.10 mm drills. The [RCP Flex Suite author](https://github.com/CrazyGadgetMods/N64-RCP-Flex-Suite/blob/c022f9510d3a986e71016d55987d8ba7ad561991/README.md#L17) identifies a footprint error in the replacement receiver, so it supplied no dimensions here.
