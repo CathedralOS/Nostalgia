@@ -34,6 +34,33 @@ build/trace/n64_deck_trace "$old" build/n64_ctrl_upper.stl
 
 Two files select regression mode. The first must match SHA-256 `097d8102787d27d37c5b156ff50652f4d00dc37cf6074acaf1192df6398cf9c7`. The program requires that its ledge pass 60 mm on each side, then fail before reaching the rim. Both returns must also fail the drop and change-in-slope requirements. The second file must pass all four traces. With only one argument the program checks that file as a candidate. Consequently the historical file alone must exit 1. A malformed input, a different control digest or an invalid evaluation exits 2. The capacity is 65,536 triangles.
 
+## Check the complete form
+
+Use the [sampled screen](../qualification/shape/front.omg) on the same anonymous triangles. The two negative controls deliberately have different reach outcomes. Keep `old` from above and supply the r5 STL, or rebuild r5 in a second directory.
+
+```sh
+base5=$(mktemp -d)
+mkdir "$base5/Nostalgia" "$base5/Fabrica"
+git archive 4459a73b -- tools/n64_cad_compile consoles/n64/core consoles/n64/hardware | tar -x -C "$base5/Nostalgia"
+git -C ../Fabrica archive 07ebe4b -- source | tar -x -C "$base5/Fabrica"
+ln -s "$PWD/../Silicon" "$base5/Silicon"
+(
+  cd "$base5/Nostalgia" &&
+  omega build --offline --build-dir build/compiler tools/n64_cad_compile/build.omg &&
+  build/compiler/n64_cad_compile controller
+)
+r5="$base5/Nostalgia/build/n64_ctrl_upper.stl"
+
+trace=build/trace/n64_deck_trace
+"$trace" --reject-r2 "$old" &&
+"$trace" --reject-r5 "$r5" &&
+"$trace" --form build/n64_ctrl_upper.stl
+```
+
+The negative tests pin the original file digests, including SHA-256 `b4d2e5798b2c5be763746b5231c26240160bd70642616c0c8cb4a230a630d462` for r5. Both require peak and arch failures on **each** side. r2 must also lose both ledges and both returns. r5 must keep all four. Invalid or missing measurements cannot satisfy a negative test.
+
+`--form` requires reach and shape. It exits 1 on either negative control. It also rejects the connected section loft in Nostalgia `8fca3c17`, which passes the lip profile but still has bowed arch walls. Exit 2 indicates invalid input or an incomplete measurement. The bare one- and two-path commands retain the reach-only behaviour.
+
 ## Front ledges
 
 The [Fabrica inspector](https://github.com/CathedralOS/Fabrica/blob/main/source/design/metrology/README.md#continuous-step-reach) measures the continuous vertical drop between two rails 4 mm apart in Z, from |X| = 36 to 74.25 mm. Both follow the bend, with the deck toward the cord and foot toward the player. The minimum drop tapers from 3.00 to 0.11 mm as the deck turns. At Z = −24 mm the outermost side can lie at most 4.00 mm beyond the uninterrupted reach. These engineering limits allow a corner radius. They require independent physical validation.
@@ -49,9 +76,9 @@ For the labelled counterexample, use Nostalgia `656974ed` with only `controller/
 
 The historical solid satisfied the local height checks at 36, 48 and 60 mm. Its outer drop reverses sign before the end. Keep the [geometry checks](../controller/README.md) and full qualification alongside this review. The rail test alone cannot establish a connected sharp edge or physical fidelity.
 
-## Advisory section shape
+## Section shape
 
-`SCOPE reach only` identifies what a passing exit status establishes. Each `ADVISORY` row reports the shape across one fixed X section on the left or right. These measurements have no pass threshold and do not affect exit status or qualification. All distances are in millimetres.
+`SCOPE reach only` identifies what a passing exit status establishes. Each `ADVISORY` row reports the shape across one fixed X section on the left or right. In that mode the readings do not affect exit status. In `--form` mode and the production compiler these sections screen out a cliff. No 0.5 mm interval may carry more than half the 4 mm drop. All distances are in millimetres.
 
 The driver takes the greatest Y on the finished mesh every 0.125 mm along Z from `center_z − 2` to `center_z + 2`. The four centers lie on that sampling grid near the front break. [Fabrica](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/reference/README.md#measure-a-local-drop) compares the initial and final heights (`drop_4mm`) to the largest fall across any four intervals (`peak_0.5mm`). The output includes the midpoint of that steepest span and its share of the full drop. A missing or invalid section has no measurement. A nonpositive total has no percentage.
 
@@ -65,6 +92,22 @@ The driver takes the greatest Y on the finished mesh every 0.125 mm along Z from
 The r5 return passes the reach regression. Its front lip remains almost as abrupt as r2. At X = ±52 the r5 shell drops 5.55 mm in total, including 4.35 mm in one 0.5 mm span. A separate comparison to the [historical upper](../controller/README.md) at `ee3d767e` found total drops of 5.40 and 5.34 mm with local peaks of 1.44 and 1.50 mm. The endpoint drops alone hide that difference.
 
 For that experiment the archive was aligned in X and Z by a least-squares rigid fit of the eight projected openings for the D-pad, Start, A, B and four C buttons. Opening centroids used a 0.5 mm X by 0.125 mm Z grid, with an RMS fit residual of 0.253 mm. This alignment applies only to that comparison. The CLI uses the supplied coordinates directly. The archive is uncalibrated, the two sides differ and the sample grid can miss narrow features. Measure independent donor sections before specifying tolerances.
+
+## Front arch
+
+The sharp return at the grip and the near-straight front wall between the grips are different joins. An earlier 18° crease requirement all the way to X = ±35 mm encouraged a second visible ridge on the wall. In a registered section at X = 40 the archival front edge runs from about Z = −2.0 at Y = 28 to −3.1 at Y = 34. The r5 wall spans about −1.1 to −3.7 there. The revised tagged crease test starts where each wing joins that wall at |X| = 47–49. The uninterrupted drop check still begins at 36.
+
+At |X| = 33, 37.5 and 41.5, take the largest Z at 0.5 mm steps from Y = 28 through 34. Measure the backward lean of the end-to-end chord from vertical, and the largest absolute difference in Z from that chord. All six profiles must be present. The design calls for 5–18° of lean and at most 0.25 mm of bow. These are shape choices. They do not estimate a process tolerance or bound unsampled structure.
+
+| Surface | Lean across both sides | Maximum bow |
+| --- | ---: | ---: |
+| Registered historic upper, no Y correction | 9.78–11.15° | 0.027 mm |
+| r2 | 18.74–27.15° | 1.071 mm |
+| r5 | 18.72–27.14° | 1.072 mm |
+| Section loft at `8fca3c17` | 14.44–18.06° | 0.475 mm |
+| First loft with a straight front wall | 7.89–13.07° | 0.137 mm |
+
+The historical fit has a left-to-right height bias. Repeating the experiment after shifting the Y windows by approximately −0.024 X gives 9.88–11.15° lean and 0.037 mm maximum bow. Both are comparisons to a processed, uncalibrated archive.
 
 ## Side returns
 
@@ -93,4 +136,4 @@ The SHA-256 prefix identifies the reviewed STL. The revised upper also reaches 7
 
 For the five stations, measure the archived upper as in [metrology.omg](../qualification/shape/metrology.omg). At each fixed Z take the largest outward X over all Y, separately for the left and right. Preserve the original asymmetry. The historical scan derivative supplied some design inputs and has no calibrated uncertainty.
 
-The standalone exit code covers the front and return traces. It prints the archived rim residuals separately. Full qualification records them under code 6307 with a 0.65 mm regression limit. The revised upper still exceeds that limit by a wide margin. At Z = −27 the left and right rims project 2.387 and 2.466 mm farther out than the archived profiles. Verify these widths and corner sections on independently registered hardware.
+The default standalone exit code covers the front and return traces. It prints the archived rim residuals separately. Full qualification records them under code 6307 with a 0.65 mm regression limit. The revised upper still exceeds that limit by a wide margin. At Z = −27 the left and right rims project 2.387 and 2.466 mm farther out than the archived profiles. Verify these widths and corner sections on independently registered hardware.
