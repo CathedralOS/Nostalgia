@@ -31,9 +31,17 @@ The [export CLI](export_cli.omg) writes individual STL files, a `parts.json` man
 
 The underside carries a 70 × 23 mm prototype tag and a 41 × 14.4 mm model tag. [Identification stock](../../../consoles/n64/hardware/manufacturing/identification.omg) supplies both the printable `nus001_prototype.svg` and `nus001_model.svg` and the assembled faces. Print at actual size. The model identifier is basic Code 39 with X = 0.24 mm, 3∶1 bars and 3.34 mm clear margins. It is shared by every unit. No serial or electrical rating is assigned.
 
-The proposed laminate with adhesive totals 0.20 mm. It sits on the Y = 1.60 mm floor. The coded piece is centred on (X, Z) = (−39.5, 64.5) mm. The rear piece is centred on (5, −65.5) mm. Positive Z points to the top of the artwork. Verify adhesion, placement tolerances, overprint contrast and scanner readback on the chosen material.
+The proposed laminate with adhesive totals 0.20 mm. The coded piece sits on the Y = 5.60 mm floor at (X, Z) = (−39.5, 64.5) mm. The rear piece sits on the Y = 1.60 mm plinth at (5, −65.5) mm. The [shell audit](../../../consoles/n64/hardware/tests_audit.omg) sections the delivered mesh at both centres, both front rubber seats and both integral rear feet. Positive Z points to the top of the artwork. Verify adhesion, placement tolerances, overprint contrast and scanner readback on the chosen material.
 
 **Simulation Gerbers** include the [routed controller prototype](../../../tools/n64_routing/README.md) and simplified console and cartridge circuits. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
+
+## Scene and plate capacity
+
+Read `BOOT_DIAG`, `SCENE_FREE` and `BROWSER_3MF` from [the native check](view_check.omg) after regenerating shells. The [live pool](../../../consoles/n64/hardware/enclosure/n64_primitives.omg) must fit split vertices **before** each compaction. Free counts describe the completed packet. Opaque and X-ray index ranges fill independently while [the offline tracer](https://github.com/CathedralOS/Fabrica/tree/main/source/rendering/studio) indexes their visible triangles together. The GPU backends upload only used ranges.
+
+The [plate exporter](../../../consoles/n64/hardware/manufacturing/nus_cad.omg) welds the lower console shell before appending the upper shell. Budget for welded lower plus split upper vertices and **both** index streams. The browser borrows the upper [decode arrays](../../../consoles/n64/hardware/enclosure/mesh_capacity.omg) and a power-of-two prefix of the lower index array for the weld hash. The CLI uses the same plate limits. The native check validates the browser archive, model entry and unchanged mesh generation. A failed export reports an error in the workbench.
+
+On [the #986 assembly](https://github.com/CathedralOS/Nostalgia/commit/210e72cd), the two shells already needed 151,278 indices, exceeding the previous browser scratch of 131,072. The revised browser and CLI emitted identical 3,318,097-byte plates. The WASM session grew by 2,048,000 bytes to 149,481,928. The packed vertices and indices were byte-identical before and after the change.
 
 ## Render packet reuse
 
