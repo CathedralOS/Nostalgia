@@ -2,6 +2,8 @@
 
 Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_cad_compile/README.md) to regenerate these FCAD assets. Edit the authoring inputs in the [console](../console/README.md) and [controller](../controller/README.md) guides. Each Omega module embeds a compact binary mesh as Base64, with floating-point millimetre coordinates and encoded shading normals.
 
+Use the same Fabrica revision for the compiler and renderer. The NUS-001 case halves use [FCAD v4](https://github.com/CathedralOS/Fabrica/tree/main/source/platform/headless/solid#local-visibility-for-real-time-views) to store visibility with and without the opposite half. Register both pairs in [the pose builder](../n64_mesh.omg) before solving kinematics. Render a split view after regenerating to check that interior surfaces become visible. Compare STL positions to verify geometry separately.
+
 | Part | Lower or power | Upper or reset |
 | --- | --- | --- |
 | NUS-001 case | [Lower](n64_console_bottom_asset.omg) | [Upper](n64_console_top_asset.omg) |

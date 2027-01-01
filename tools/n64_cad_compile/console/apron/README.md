@@ -10,6 +10,20 @@
 
 Run [the compiler](../../README.md) in `console` mode for the shell and the print stock. The compiler checks the uncut stock and the finished rebate at its centre and 48 outline stations. The test uses the original shell coordinates along Z and requires more than 1.20 mm of sampled wall. An independent surface separation checks the proposed 0.150 mm bond allowance on the final meshes. The proposed plate stock is 1.10 mm, with 0.25 mm nominal clearance around the outside and a rolled outer edge.
 
+### Panel and registration
+
+The central [apron](../shoulder.omg) follows a continuous draft between the P2 and P3 axes. The same plane shapes the blank and the outside. Its Z coordinate falls 0.110 mm per millimetre of rise, with 0.68 mm reserved along Z for the rebate. Carrying the earlier step through the centre would leave too little stock under a taller plate. The new plate is 43.80 mm wide at nominal midspan, with 6.80 mm of total flare, 24.80 mm nominal height and a 1.80 mm top bow. Machine the floor through X = 0, Y = 46.95, Z = 89.57 with the same slope as the panel.
+
+The [seven-landmark camera](../../../n64_mechanics/landmarks.omg) excludes the plate. The previous 39.80 × 19.40 mm profile left much larger borders than the reference view, especially at the bottom. Camera residuals of about 9 px RMS and the lack of a clean recess on the archived surface preclude using either as calibrated tooling data. These dimensions describe the replacement design.
+
+| Console diagnostic | What it checks |
+|---|---|
+| `BADGE_STOCK` | 97 additional normal sections on the finished shell. Trace the centre, all corners of a profile 0.03 mm inside the cutter allowance, and the midpoints. The first continuous wall must exceed 1.20 mm. The measured minimum was 1.524 mm. |
+| `JOYBUS badge` | Screen each finished two-port housing against the plate. The [plug tests](../../joybus/inspection.omg) also reserve 0.35 mm outside its X extent along all four extraction paths. |
+| `TRANSFER_FACE` | Require every finished stroke to lie at least 2.00 mm inside the flat face. Check its contact plane and 0.08 mm dry height within 0.001 mm. The measured minimum inset was 3.869 mm. |
+
+### Print stock
+
 Use `transfer` to regenerate the five film meshes and `build/nus001_jewel.svg` alone. Each path in the SVG represents one colour with even-odd fill for the counters. Preserve the 44 × 22 mm canvas at 1:1. Align the sheet centre with the centre datum of the plate, viewed from the front. Transfer the artwork onto the flat face. The SVG is the print deliverable in the fit export. Only the plate is an STL. The film solids use 0.08 mm dry thickness, an estimate pending measurement. Validate registration, minimum printable details, bond preparation, shrinkage and cure on stock before assembly.
 
 The tests cover nominal geometry. They cannot select an adhesive or prove environmental durability.
