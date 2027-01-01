@@ -6,7 +6,7 @@ See [hardware ownership](hardware-ownership.md) before changing a chip, its bus 
 
 - For sector requests follow [G1 wiring](core/gdrom/gdrom.omg) or the [installed service](core/gdrom/gd_service.omg). The former uses [packet state](https://github.com/CathedralOS/Silicon/blob/main/storage/gdrom/gd_spi.omg). The latter uses [stream windows](core/gdrom/gd_stream.omg).
 - Follow [PowerVR setup](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/pvr.omg) into [tile input](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/ta/ta.omg), [rendering](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/render.omg) and [scanout](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/display/scanout.omg).
-- [Maple](core/maple/maple.omg) owns controllers. [G2](core/devices/g2.omg) connects sound memory. [Boot services](core/services/) use checked guest memory.
+- [Maple](core/maple/maple.omg) attaches controllers. [G2](core/devices/g2.omg) connects sound memory. [Boot services](core/services/) use checked guest memory.
 
 The `nostalgia_console_dreamcast` package executes a caller-provided little-endian SH-4 image from system RAM. It uses the [Silicon SH-4 interpreter](https://github.com/CathedralOS/Silicon/tree/main/processors/sh4) and the static Silicon hardware bus. All state and memory remain under caller control.
 
@@ -190,9 +190,9 @@ Unsupported packets, missing sector data and mismatched lengths fault without a 
 
 ## Maple controllers
 
-[Maple](core/maple/maple.omg) exposes four ports in `dc.maple.ports`. Port A starts with a neutral [controller](core/maple/controller.omg). Set another port to `|controller|::neutral()` to connect it. A load retains the pad values and resets the DMA registers. Before an instruction slice, update `pressed` (1 = held), `left` and `right` (trigger levels), and `x` and `y` (128 = center). Use bits 1, 2, 3, 4–7, 9 and 10 for B, A, Start, Up/Down/Left/Right, Y and X respectively. Reapply input at the same retirement boundaries on replay.
+[Maple](core/maple/maple.omg) exposes four ports in `dc.maple.ports`. Port A starts with a neutral [controller](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/maple/controller.omg). Set another port to `|controller|::neutral()` to connect it. A load retains the pad values and resets the DMA registers. Before an instruction slice, update `pressed` (1 = held), `left` and `right` (trigger levels), and `x` and `y` (128 = center). Use bits 1, 2, 3, 4–7, 9 and 10 for B, A, Start, Up/Down/Left/Right, Y and X respectively. Reapply input at the same retirement boundaries on replay.
 
-The [DMA engine](core/maple/maple_dma.omg) handles manual and hardware starts with normal word order. It stages up to 32 descriptors before publishing responses. Table and response addresses must be in backed Area 3 memory within the programmed range. A malformed list stops without writing replies or posting completion. The model accepts start and NOP patterns. The pad reports its identity and current condition, including active-low buttons, and absent devices return no response. Identification fields describe a virtual pad. Successful manual transfers complete during the starting instruction.
+The [DMA engine](https://github.com/CathedralOS/Silicon/blob/main/buses/holly/maple/maple_dma.omg) handles manual and hardware starts with normal word order. It stages up to 32 descriptors before publishing responses. Table and response addresses must be in backed Area 3 memory within the programmed range. A malformed list stops without writing replies or posting completion. The model accepts start and NOP patterns. The pad reports its identity and current condition, including active-low buttons, and absent devices return no response. Identification fields describe a virtual pad. Successful manual transfers complete during the starting instruction.
 
 With MDEN and MDTSEL both set, the next programmed SPG V-out edge starts a transfer. The scheduler uses the guest pixel clock and recalculates its deadline after changes to timing or trigger settings. It samples the current controllers and descriptor list at the edge, even at the end of a run. A successful transfer sets Holly normal bit 12 and increments `dc.maple.automatic_transfers`. With MSYS bit 12 clear, each V-out edge can start another transfer. With that bit set, software must write bit 0 to the write-only MSHTCL port at `0x005F6C88` to rearm the trigger. Clearing the latch does not launch a transfer or acknowledge a Holly interrupt.
 
@@ -311,7 +311,7 @@ Setting `dc.padding.extended` **in addition** captures one more slot at `0x45C8`
 
 ### AICA real-time clock
 
-The [RTC](core/devices/rtc.omg) counts whole seconds in a wrapping 32-bit register. Each console starts at 2000-01-01 00:00 local time. To choose a different value, assign `dc.rtc = |rtc|::create(seconds)` before loading, using seconds since 1950-01-01 00:00 local time. Loading preserves the seconds and fractional phase and restores write protection. The console snapshot also preserves the enable bit and last sample tick.
+The [AICA RTC](https://github.com/CathedralOS/Silicon/blob/main/audio/aica/rtc/rtc.omg) counts whole seconds in a wrapping 32-bit register. Each console starts at 2000-01-01 00:00 local time. To choose a different value, assign `dc.rtc = |rtc|::create(seconds)` before loading, using seconds since 1950-01-01 00:00 local time. Loading preserves the seconds and fractional phase and restores write protection. The console snapshot also preserves the enable bit and last sample tick.
 
 The clock advances once per 200 million guest ticks. It samples the retirement counter at each access and at the end of a run. Host time, pauses and time spent running another console have no effect. The two halves can straddle a second boundary. The model omits electrical uncertainty during rollover and battery discharge.
 
@@ -325,7 +325,7 @@ The functional model reports a timeout at the access instruction boundary. A sto
 
 ### Modem identification and reset
 
-The [modem slot](core/devices/modem.omg) exposes an identification window at physical `0x00600000–0x006003FF` and its image at `0x02600000` through the SH-4 address aliases. Byte reads select one of two fields by address bit 2. At offset 0 the region is 2 for the default `Rockwell336Us` profile and 1 for `Rockwell336Japan`. At offset 4 the high nibble identifies Rockwell and the low nibble selects 33.6 kbps, giving `0x10`. This pair repeats every eight bytes. The board never selects a profile based on the disc.
+The [modem slot](core/devices/modem.omg) connects the [Rockwell startup model](https://github.com/CathedralOS/Silicon/blob/main/communications/rockwell/startup.omg) and exposes an identification window at physical `0x00600000–0x006003FF` and its image at `0x02600000` through the SH-4 address aliases. Byte reads select one of two fields by address bit 2. At offset 0 the region is 2 for the default `Rockwell336Us` profile and 1 for `Rockwell336Japan`. At offset 4 the high nibble identifies Rockwell and the low nibble selects 33.6 kbps, giving `0x10`. This pair repeats every eight bytes. The board never selects a profile based on the disc.
 
 Set `board.modem` using `Profile` from `core/devices/modem.omg`. The selection survives loading a new executable. A successful load clears the reset latch and pending diagnostics. Snapshots retain both the profile and the diagnostic state.
 
