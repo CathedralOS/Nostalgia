@@ -33,3 +33,16 @@ Checks 6321–6323 compare the exterior deck to the interior panel, the exterior
 Check 6325 takes the lower of two separation bounds at each marking. These cover the base cavity and skin carrying the inner cavity flags, including the central spine where both sides share the same feature ID. The counts are triangle pair tests across both queries and may include repeats. In r12 the bounds were 1.524, 1.284 and 1.927 mm respectively. Omitting die identity causes a false zero on check 6322 where the deck and recess share an edge.
 
 The unmodified archival spine comparison crosses the wordmark. The earlier recessed letters produced a 0.545 mm peak difference and failed five checks. The molded NOSTALGIA sample reduces this to 0.289 mm peak and 0.148 mm RMS. Both directed profile distances are below 0.35 mm. The 26.59° turn at the field edge still exceeds the 4° limit. The wall bound at the word increases to 1.524 mm. Neither the proposed stroke dimensions nor the archival registration establishes tooling accuracy.
+
+## Reach the side of the finished part
+
+At Z = −27 the archived upper extends to 75.350 mm on the left and 75.278 mm on the right. The old seam box begins at 75.850 mm. Even though the box extends to Z = −31, attaining that width can pull the terminal out past the adjacent tangent. A check can also accept a fixed endpoint after the cheek beyond it becomes wider.
+
+Use [reach.rim](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/relations#reach-a-moving-edge) on the finished upper. Intersect **all** triangles at Z = −27 and project separately toward −X and +X. Require support in the 74–77 mm band. Keep the independent five-station contour limit of 0.65 mm in 6307. The new budgets below are design limits. They describe the largest permitted interruption at the outside, independently of the archive registration error.
+
+| Checks | Requirement |
+| --- | --- |
+| 6316 | One upward-facing deck component reaches within 0.45 mm of both projections at Y = 26.7–31.0 mm. |
+| 6317 | The boundary between deck and exterior stays connected from the grip root to within 0.30 mm of each projection at Y = 22.0–30.5 mm. Keep the 18° minimum and the same corridor. |
+
+The production compiler requires these checks. The full report also evaluates 6310 and 6311 against the original absolute boxes, preserving failure results in the totals. Do not infer surface quality from connectivity. The r18 solid passes all six relational checks despite an excessive local turn. Check the normals, reversed faces and grip sections before accepting a change.

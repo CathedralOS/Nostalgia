@@ -61,7 +61,9 @@ build/n64-compiler/n64_cad_compile verify
 | 50–52 | Recessed badge seat, wordmark and C inscription |
 | 53 | Stepped parting joint |
 | 54–56 | Rear identification field, raised wordmark and model code |
-| Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
+| Checks 6300–6309 | Drop, interruption, reach and registration to the archived contour |
+| Checks 6310–6311 | Historical fixed targets for the deck face and two seams |
+| Checks 6316–6317 | Connected face and seams at the [finished rim](shape/README.md#reach-the-side-of-the-finished-part) |
 | Checks 6312–6315 | [Sampled front profiles](shape/front.omg) for lip concentration, arch lean limits and arch bow. The design limits are recorded as assumptions. |
 | Checks 6320–6325 | Non-neighbor separation, housing and engraving wall bounds |
 | Checks 4100–4231, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
