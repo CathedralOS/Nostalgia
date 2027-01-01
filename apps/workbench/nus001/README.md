@@ -17,7 +17,7 @@ The underside carries a 70 × 23 mm prototype tag and a 41 × 14.4 mm model tag.
 
 The proposed laminate with adhesive totals 0.20 mm. It sits on the Y = 1.60 mm floor. The coded piece is centred on (X, Z) = (−39.5, 64.5) mm. The rear piece is centred on (5, −65.5) mm. Positive Z points to the top of the artwork. Verify adhesion, placement tolerances, overprint contrast and scanner readback on the chosen material.
 
-**Simulation Gerbers** contain reduced circuits for workbench checks. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
+**Simulation Gerbers** include the [routed controller prototype](../../../tools/n64_routing/README.md) and simplified console and cartridge circuits. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
 
 ## Render packet reuse
 

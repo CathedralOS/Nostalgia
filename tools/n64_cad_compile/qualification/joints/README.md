@@ -10,6 +10,8 @@
 | Do the dry locating pins fit? | [locator.omg](locator.omg) inspects the blank, finish, cutter access and H1/H6 annular support. |
 | What happens to remote contacts? | [position.omg](position.omg) projects loose seating and rotation onto SW1–SW11. [Tests](position_test.omg) include a printable pair that seats and loses registration. |
 | Does the whole board clear both shells? | [perimeter.omg](perimeter.omg) sweeps the closed profile between the stock faces and repeats with assembly tolerances. |
+| What limits closure around the full PCB population? | [population_fit.omg](population_fit.omg) sweeps the [assembly envelopes](#populated-board) against both halves. |
+| Where must the copper clear posts and rocker? | Supply [seats.omg](../../../../consoles/n64/hardware/board/layout/seats.omg) to the router and repeat the bearing checks after routing. |
 | How can the spacing be checked on a physical part? | [fixture.omg](fixture.omg) emits the GO and NO-GO gauge. |
 | Does the D-pad avoid the shell as it moves? | [rocking.omg](rocking.omg) checks the finished pair over the tilt and plunge envelope, the routed seating area and all four switch webs. |
 
@@ -50,10 +52,30 @@ Checks 5170 and 5171 compare both finished shells to all 106 segments in the [re
 - 5170 uses the nominal Y range 22.40–24.00.
 - 5171 uses Y = 22.15–24.35 and subtracts worst-case lateral movement. The bound includes free translation and rotation on the machined pins, plus 0.05 profile error, 0.10 frame error and 0.15 wall error. The displacement vector for a given rigid placement varies linearly along a segment, so both endpoint bounds cover the interior. A negative result means the proposed 0.10 gap cannot be assured. It does not prove a collision.
 - The original continuous-deck shell had 0.596 mm nominal gap at (25.25, 24.00, −67.50). The lower bound fell to −0.539 at this corner after applying the full stack. The two wings alone would miss it.
-- With the [revised shoulder profile](../../controller/README.md#shape-constraints) and wing receivers, the minimum nominal upper gap is 0.901 mm and the tolerance bound is 0.213 mm at the right receiver. The lower shell gives 3.817 mm nominal and a 2.448 mm bound. These are rounded model results.
+- With the [revised shoulder profile](../../controller/README.md#shape-constraints) and wing receivers, the minimum nominal upper gap is 0.901 mm and the tolerance bound is 0.1664 mm. The lower shell gives 1.9841 mm nominal and a 1.0671 mm bound. These are rounded model results.
 - Trial 8152 measures maximum deviation from the polygon in the H2/H7 frame, including the difference between CAM arcs and chords. 8153 limits total lateral wall error in the pin frame throughout the expanded band. 8154 limits absolute underside offset after torque, including initial warp, seat height and bow. 8155 bounds stock variation. Inspect actual assembled clearance along the entire profile for 8156. Include uncertainty.
 
 This screen assumes an initially seated board in the cavity. Check enclosed bosses, population, mask, harnesses and the assembly path separately.
+
+## Populated board
+
+Run `n64_cad_compile qualify` for the paired shells and the [routed controller board](../../../../consoles/n64/hardware/board/nus_ctrl_pcb.omg). The rocker, clamp and populated enclosure checks use this same board. A footprint at (x, y) mm in the PCB frame lies at controller X = x − 69.75 and Z = −7.50 − y. The board bottom is Y = 22.40 mm, with +Y toward the controls.
+
+[Normal closure](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/closure.omg) clips triangles against the full projected face of each rectangular envelope. Check both shell directions separately, with a proposed 0.10 mm minimum. No rays or vertex samples are used to find the contact. Each witness identifies the closest point on the limiting shell face. Divide its neighbor ID by 1000 to recover the footprint ID. The remainder is the pin number, zero for the body.
+
+| Checks | Model | Limiting nominal gap | Gap with allowances |
+| --- | --- | --- | --- |
+| 5180, 5181 | 44 body boxes for 43 parts. Use the switch skirt diameter across each dome. Split J1 into its lower guide and wider wings. | C1 to upper shell 1.0782 mm | J4 to upper shell 0.3371 mm, J1 to lower shell 1.25 mm |
+| 5182, 5183 | 58 terminals sized to the full land, including offset slots. J1 tails extend above the board to the [terminal plane](../../../../consoles/n64/hardware/enclosure/controller/socket/fit.omg). Other leads assume a 1.50 mm maximum trimmed length below the board. | J6 pin 5 to lower shell 0.7361 mm | J3 pin 2 to lower shell 0.3000 mm |
+| 5184, 5185 | 131 surface lands, 35 µm high | Lower shell 4.3392 mm | Lower shell 3.8570 mm |
+
+For each expanded projection, start with the same in-plane errors as 5171, bound the displacement at all four corners under rotation and translation on H2/H7, then allow another 0.10 mm per side for placement. Increase upper heights by 0.45 mm for board displacement, stock and component placement, and lower depths by 0.35 mm without stock variation. The full box study assumes straight closure around the seated PCB. Leads outside the land, solder fillets, pad lift, board flex, wires and the path to that seat need separate inspection. Confirm package dimensions on the actual parts. The independent switch sweep tests stem and pill overlap, not membrane force.
+
+### Bearing surfaces and copper
+
+Checks 4205 and 4230–4231 inspect the pivot disk and switch take-up on the installed copper. Checks 5189 and 5190 screen H1 and H6 on each face, including through lands, all drills except that exact concentric hole, tracks, pads, zones and packages. A 0.750 mm radial allowance combines 0.550 mm displacement, a proposed 0.125 mm post allowance and 0.075 mm mask expansion. Check 5191 compares the displacement budget to the registered clamp at each station. This leaves 0.0123 mm at H1 and 0.0447 mm at H6 under the proposed displacement budget. The existing support, pressure and shank checks still apply.
+
+Use `seats.routing(250, 150)` to leave a further 250 µm at the rocker and 150 µm at both faces of each clamp, then `seats.clear` to check the physical minima independently on the **routed** board. A past layout passed electrical DRC with a ground trace and a via inside the pivot disk and a right-button trace under H6. The [alignment regressions](position_test.omg) replay all three. Unrouted checks cannot qualify the final copper. Check actual mask and seat flatness under torque. Evidence for loading and membrane behavior remains open in 5165 and 5166.
 
 ## Rocker
 

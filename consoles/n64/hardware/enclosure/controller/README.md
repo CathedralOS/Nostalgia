@@ -16,6 +16,16 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 | Controls | [Key and paddle geometry](../../../../../tools/n64_cad_compile/controller/controls/README.md), [asset assembly](n64_controller.omg) |
 | Stick seat and rear Z switch | [Common dimensions](stick_mount.omg) |
 
+## U1 lead seating
+
+Use [the package definition](../../board/layout/cnt_nus.omg) with the [CFS8120 board](../../board/controller_reference.md). U1 is centred at (67.660, 34.660) mm in board coordinates. The four rows have 19, 13, 19 and 13 terminals at 1 mm pitch. Pin one is at the lower left. Require all 64 unique top-surface pins and the exact nominal centres, including the 0.003 mm southward offsets of lands 17–19. The donor's 0.63 × 2.50 mm oval lands use their full rectangular bounds in this prototype. The rectangular replacement adds copper at each rounded end. Recheck clearances, paste and mask before selecting a production footprint.
+
+The [board assembly](controller_pcba.omg) places 0.035 mm copper from the board and locates each formed lead from the package. The epoxy envelope is 20 × 14 mm, starting 0.25 mm above the laminate and reaching 2 mm. The proposed 0.40 × 0.18 mm strip leaves the epoxy 1.035 mm above the laminate on its lower face. It turns at 0.40 mm from the wall and touches the land from 1.25 to 2.25 mm. Its 0.18 mm inner and 0.36 mm outer radii give a 62.39° bend with a 0.802 mm tangent between turns. Two chords per bend keep the maximum outer sagitta below 0.014 mm. The flat contact fits the central straight region of each donor oval. Before placement tolerances the minimum margins to the rectangular bounds are 0.115 mm on each side, 0.747 mm at the heel and 0.750 mm at the toe.
+
+The KiCad donor supplies artwork only. A [different PQFP in the CPU reference](https://github.com/n64brew/n64-cad/blob/f05435e5e2294b18e32f63cd06fbe7de2d3bc6a5/NUS-03-04/pqfp120_p0-8_l28_w28.stp) uses paired 0.10 and 0.25 mm cylindrical lead faces. It supports the bent-strip construction. U1's stock and one-thickness inside radius are proposals. Measure the actual ASIC, including its pin-one mark, lead finish, standoff and coplanarity, then confirm bend tooling and solder joints with the supplier. The envelope omits epoxy draft, fillets and markings.
+
+Run [ControllerPackageTests](../../board/layout/cnt_nus_test.omg) with `omega build --offline --compare-tests --group ControllerPackageTests::run consoles/n64/hardware/build.omg`. Removing the small offset from pin 19 must fail registration even though the foot still sits entirely on copper.
+
 ## Bench placement
 
 [compute_nus005_rest_pose_from_lower](n64_controller_loft.omg) sends all lower shell vertices to [Fabrica’s pitch solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md). The Controller Pak sits 0.40 mm inside the sleeve mouth. Its disassembly travel follows the tilted local Y axis. The control joints expect zero roll. The nominal centre of mass (0, 14, −12) mm is an assumption. A physical assembly needs a mass and balance test.
