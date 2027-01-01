@@ -2,6 +2,12 @@
 
 The [workbench](workbench.omg) connects the [N64 hardware model](../../../consoles/n64/hardware/README.md) to the studio. Start with [rig and downloads](workbench_rig.omg), [state](workbench_state.omg), [views](workbench_views.omg) or [studio controls](studio_adapter.omg).
 
+## Clear the current selection
+
+In the [browser](wasm/wasm_main.omg) or [desktop host](desktop.omg), press Escape to remove the part highlight and clear the outliner row. Escape first goes to the active editor, rebinding prompt, picker, dialog, input HUD or fullscreen view. Press again after releasing the key to clear the part. Holding the key dismisses only one level. An empty selection stays empty. Use the window's close control to exit the desktop app.
+
+The [input handler](workbench/events.omg) updates the mesh and outliner together. The [native check](view_review.omg) opens the HUD over a selection and exercises a press, repeat, release and second press. The Wasm host forwards those events to the same handler.
+
 ## Mechanical review
 
 Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [compiled FCAD assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
