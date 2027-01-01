@@ -1,0 +1,28 @@
+# NUS-01 Game Pak
+
+Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 mm board](../../../consoles/n64/hardware/board/layout/cartridge.omg). All dimensions use millimetres. Keep the edge connector at Y = 21.30 and the split plane at Z = −35.50 in the console assembly. Positive Z faces the label.
+
+| Task | Start here |
+|---|---|
+| Change the capsule, roof, grooves or label pockets | [Body and tools](body.omg) |
+| Move the screw seats or change the probes | [Assembly and release checks](assembly.omg) |
+| Change the mounting pattern | [Board drills](../../../consoles/n64/hardware/board/layout/cartridge.omg), [shared datums](../../../consoles/n64/hardware/enclosure/console/nus001_datums.omg) |
+| Change the RF sheets, fasteners or spacers | [Sheet punches](../../../consoles/n64/hardware/enclosure/peripherals/nus01_shield.omg), [turned parts](../../../consoles/n64/hardware/enclosure/peripherals/nus01_fasteners.omg) |
+| Review the stack or disassembly | [Scene assembly](../../../consoles/n64/hardware/enclosure/peripherals/n64_cartridge_mesh.omg), [travel tests](../../n64_mechanics/cartridge_tests.omg), [guide and doors](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) |
+
+Run the [pinned compiler build](../README.md#regenerate-and-inspect) from Nostalgia. Use `build/n64-compiler/n64_cad_compile cartridge` for this pair. The `all` target includes it. Inspect `build/n64_cart_front` and `build/n64_cart_rear` as STL or faceted STEP. Promote both generated `_asset.omg` files together to [assets/cartridge](../../../consoles/n64/hardware/enclosure/assets/cartridge/). Both halves must pass connected shell and non-neighbor separation checks. Independent sections measure the crest and rolled lip, parting edge, blind pilot, through bore, head seat, recesses and grooves on the finished solids.
+
+## Evidence and departures
+
+The [installed-cartridge photo by Céréales Killer](https://commons.wikimedia.org/wiki/File:Nintendo_64_with_Mario_Kart_64_cartridge_20040725.jpg) shows the crown, paired flutes, rounded ends and exposed height. The [SummerCart64 enclosure](https://github.com/Polprzewodnikowy/SummerCart64/tree/a1e7996d2cbece686820a5c785029c68514f17b0/hw/shell) is an independent hardware design. Cross-sections of its published front shell show an overall width of 116, height of 75.99, half-depth of 9.00, label bed inset of 0.20, grooves near X = ±34, a crest drop of 5.66 at X = 42 and an approximately 0.80 radius edge return. These are comparisons with that revision. No source mesh or artwork is embedded. Factory dimensions remain unverified.
+
+Our 114 × 76 × 17.20 body leaves 0.35 lateral and 0.50 front and rear clearance in the lower guide, before tolerances. The 159 radius crown blends into the two faces with a 0.80 radius return. Each half has a 0.18 edge break on the crown. The front bed is 57.40 wide with rounded shoulders. The rear bed is 62 × 31. Both are 0.30 deep and left empty. Nominal wall thickness is 2.00 away from pockets, grooves, edge breaks and fasteners.
+
+## Fit trial
+
+1. Put a 0.40 sheet against the two front bosses. Punch 3.40 square holes at the board drill centres, X = ±42, Y = 71.30.
+2. Sandwich the board between insulating spacers with 5.80 outside diameter and 2.30 inside diameter. The label side takes two 4.60 spacers. The rear takes two 2.80 spacers. Add the second punched sheet and close the screw half.
+3. Fit two M2 × 14 fastener envelopes from the rear. The nominal head is 4.00 × 1.90 with a 1.50 hex drive. Head seats are 4.50 across and 2.25 deep. Check 2.05 nominal engagement and 0.20 remaining depth in the blind 1.70 pilots. Only the thread root is modeled inside the pilot.
+4. Confirm insertion and dust door travel with the unpowered board gauge. The workbench moves the entire cartridge vertically before separating the members along their screw axes. Screw envelopes travel with the rear cover and insulating spacers with the board.
+
+Review driver access, thread form, insert or tapping process, clamping load, creep, RF bonding, clearances under tolerance and retention at the mouth before manufacture. Spacers, screws and punched sheets are assembly geometry and are outside the two printed case exports. The electrical example has eight representative contact axes. Verify the pinout and connector independently before wiring or applying power.
