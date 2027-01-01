@@ -63,3 +63,40 @@ the grips out of the fit. The blue view still shows longer tips than the
 photo, while the gray view suggests a lateral offset at the center grip.
 These projections disagree about shortening the handles. Preserve the
 measured Z spans until a registered physical measurement is available.
+
+## Parting through the arches
+
+The common elevation grid in [controller_compile.omg](../../controller_compile.omg)
+defines the parting cut, stepped return and wall reinforcement. Inverse distance
+weighting of the control cage alone let the outside joint drift by nearly
+3 mm at the center grip and over 4 mm at the side tips. The two tangent
+rows then produced an inward fold if only the seam height was corrected.
+Adjust both [cages](../upper_cage.omg) and check the local offset orientation,
+the [lower skin](../lower_cage.omg), projected outline and assembled motion.
+
+To reproduce the nominal profiles, section the archived upper triangles in
+their stored millimetre frame. At integer Z from 6 to 74, isolate the center
+grip (|X| < 30). At Z from 0 to 37 use the inner and outer sides of each
+wing (37 < |X| < 66 and 67 < |X| < 85). On each flank take the lowest
+crossing endpoint in the outermost 0.8 mm of the section. This excludes
+the recessed tongue. Average elevations at ±X. The center fit is
+Y = 26.31 + 0.1373 Z − 0.00354 Z². The side fit has a small cross slope
+between the two wing edges. Blend its rear arc back toward the measured
+shoulder contact. The unchanged rear cage controls the joint around
+the bore and switches.
+
+At the arches, repeat the measurement at integer |X| from 24 to 47,
+using the outermost Z instead of X. At X = 36 mm the archived break
+is near Z = −0.28 mm and Y = 24.18 mm. The finished wall must reach
+the nearby probe at Z = −0.85 mm on each side. This detects a missing
+landing even if a silhouette and the exposed deck appear continuous.
+
+`GRIP_PARTING_OK` requires [17 paired rays](../feature_checks.omg) through
+the exterior step after Boolean operations and mesh cleanup. Compare
+the midpoint of the physical air gap to the nominal archived upper
+height within 0.65 mm and the measured separation to the design clearance
+within 0.01 mm. These are design checks. They cannot establish mold
+shrinkage or part tolerance. For a negative control use both cages and
+the unblended inverse distance field from `74f2f884`. The projected tip
+lengths alone miss the seam error. Inspect shoulder and arch tangents
+in the oblique and side views too.
