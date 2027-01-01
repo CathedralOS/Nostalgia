@@ -14,6 +14,10 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | Probe a cross-section | [axial.omg](axial.omg), [mechanical regression tests](../n64_mechanics/README.md) |
 | Export installed assets and PCB gauges | [CLI](../../apps/workbench/nus001/export_cli.omg), [manifest](../../consoles/n64/hardware/manufacturing/parts.omg), [controller outline](../../consoles/n64/hardware/board/controller_reference.md) |
 
+## Surface budget
+
+The four housing halves use Fabrica’s `lean_mm` finish at 0.001 mm. Flat stock between cuts can accumulate redundant subdivisions. To evaluate a change, also compile with `finish_mm` at the same limit into a separate directory. Run `fabrica_headless_cli ref-diff a.stl b.stl --fail-p95 0.001 --fail-iou 0.999` in both directions, repeat the physical checks, inspect the paired renders, and check packed vertex and index use in the workbench. Sampling can miss a small lost feature. The controller profile test also needs its archived negative controls.
+
 ## Toolchain
 
 Use sibling CathedralOS checkouts as in the cloud workspace. Native validation used Linux x86-64 and Omega revision `1b28fc30fa50a30b9b752e21bd0f390475aaca51`. Omega `a6d1df415e0` rejected the page-backed native build at `system/virtual_memory/virtual_memory.omg`. Keep the compiler and standard library from the same revision. In the configured workspace run `source /workspace/.toolchains/omega-1b28/activate` in Bash.
