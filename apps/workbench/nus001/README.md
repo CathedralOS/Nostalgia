@@ -73,9 +73,14 @@ Use the pinned compiler and [bundler](../common/studio_bundler/) from the Nostal
 
 ```sh
 omega build --offline --target wasm32_freestanding --build-dir build/nus001/wasm apps/workbench/nus001/wasm/build.omg
+wasm-opt build/nus001/wasm/nus001_workbench.wasm -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-multivalue --enable-tail-call --enable-mutable-globals -o build/nus001/wasm/nus001_release.wasm
 omega build --offline --build-dir build/studio_bundler apps/workbench/common/studio_bundler/build.omg
-build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_workbench.wasm site/nus001.html
+build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_release.wasm site/nus001.html
 ```
+
+The published build uses [Binaryen version 134.a](https://github.com/WebAssembly/binaryen/releases/tag/version_134.a) for the final Wasm optimization pass. It reduces dispatch overhead in the VR4300 and RSP loops after Omega lowers them to WebAssembly. Keep the original module for profiling with machine names. Leave fast math and trap assumptions disabled.
+
+For playback timings, load a ROM with the normal animation loop and sample the completed VI count in [the rig profiler](workbench_rig.omg) against elapsed browser time. Measure a busy scene separately from startup. The `audit` query parameter drives extra frames for deterministic captures and overrides normal pacing.
 
 ## Browser PCB uploads
 
