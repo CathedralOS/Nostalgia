@@ -33,7 +33,7 @@ In a pinned wasm32 comparison on the [four-block scene](https://github.com/Cathe
 
 ## Browser bundle
 
-With the same toolchain, run from the Nostalgia root. The last command writes the local HTML bundle.
+Use the pinned compiler and [bundler](../common/studio_bundler/) from the Nostalgia root. For the packaged release use [Gui 7204510](https://github.com/CathedralOS/Gui/commit/7204510afa675f8de8073b138add5bb5a26c5432) for the browser host and its generated shaders during bundling. The bundler reads its sibling Gui checkout at runtime. Gui dcf8920 has a reserved WGSL field named `meta`. Dawn rejects it before drawing the first frame. The application itself also builds against dcf8920. The last command writes the local HTML bundle.
 
 ```sh
 omega build --offline --target wasm32_freestanding --build-dir build/nus001/wasm apps/workbench/nus001/wasm/build.omg
@@ -42,6 +42,8 @@ build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_wo
 ```
 
 ## Verification and performance
+
+The #932 source bundle was checked by parsing all three WGSL blocks and running the embedded WASM. Across 70 idle ticks the mesh remained at generation 1 with 225,621 vertices and 243,760 triangles. No game was running during this measurement. The CPU, Game Pak and controller simulation downloads contain 11, 9 and 9 bare-board files. The controller archive must match the [headless route tool](../../../tools/n64_routing/README.md) byte for byte.
 
 The revised workbench uses the same FCAD files as the export CLI. In the r5 baseline before separate shoulder keys, the nine mechanical assets total 94,962 triangles. The NUS-005.r5 module contains 4,019,338 WASM bytes. The native full scene has 189,590 vertices and 189,364 triangles. The [bench pose](../../../consoles/n64/hardware/enclosure/controller/README.md#bench-placement) uses every lower vertex at assembly time. The [STL review](../../../tools/n64_cad_compile/review/README.md) checks the same coordinates independently of the viewer. The [qualification compiler](../../../tools/n64_cad_compile/qualification/README.md) runs separately from the viewer. The full bench also includes internals, attached peripherals, controls and furniture.
 
