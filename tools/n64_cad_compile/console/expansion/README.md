@@ -1,0 +1,27 @@
+# NUS-001 expansion lid and release
+
+Run [the console compiler](../../README.md#regenerate-and-inspect) to produce the cored lid, rocker, three-journal cradle and torsion wire as four separate STEP, STL and FCAD parts. [Installed export](../../../../consoles/n64/hardware/manufacturing/parts.omg) uses the same four solids.
+
+## Source and scope
+
+The [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) resolves a narrow rounded tongue inside a dark opening at the cartridge end of the lid. Compare the corresponding detail in the [loaded console by Céréales Killer](https://commons.wikimedia.org/wiki/File:Nintendo_64_with_Mario_Kart_64_cartridge_20040725.jpg). The prior single blind pocket had no moving tongue, retention or removal path.
+
+The [seat](cover.omg) follows the registered case roof and preserves the existing opening. The [rocker, spring and fixed hooks](release.omg) are a proposed serviceable mechanism. The photographs establish feature placement. They cannot establish the original latch mechanism, material, exact dimensions or force. No OEM interchangeability claim is made.
+
+## Assembly in millimetres
+
+1. Finish the cored lid with the 11.70 × 5.10 open slot, two front hooks, four grip points and recessed lettering. The 9.90 × 3.30 thumb cap has a rounded plan, taper and rolled contact edge. Preassemble the rocker, cradle and pin outside the lid. The side wall would obstruct axial pin insertion after bonding the carrier.
+2. Use a ground Ø0.50 wire with 25.20 overall length, X = −16.90 to +8.30. Ream the four coaxial holes to Ø0.57. The outer left cheek anchors 3.20 of wire. The right end of the moving barrel anchors 3.00 from X = +1.70 to +4.70. The intermediate and right stationary journals slide freely. Bond the moving end first, hold the arm against the rest stop and wind the fixed end by 0.04 rad toward the return direction before bonding it. A 15.40 free span remains. The tessellated wire is the cylindrical stock envelope. The production pin would be round wire, not a faceted print.
+3. Insert the thumb cap from below. Locate the cradle against the rear inner wall. Its web sits in front of the rocker. Bond the three shoulders to the lid. Require 0.10–0.25 bond gaps at the three cheek midpoints and at least 0.10 separation between the holder and lid surfaces. Use a fixture during cure. Keep adhesive clear of the rocker, slot and free journals.
+4. Tip and lower the assembly with the rocker depressed. Level the front hooks under the lip, then release the rocker. Check both [motion stops](fit.omg) against the web. See the [assembly sequence](../../../../consoles/n64/hardware/enclosure/console/expansion/README.md).
+
+With assumed 77 GPa shear modulus, the [torsion calculation](../../../../consoles/n64/hardware/enclosure/console/expansion/release.omg) gives 1.23 N·mm preload and 9.36 N·mm at the 0.265 rad stop. Maximum nominal shaft shear is 381 MPa and mean short-bond shear is 7.94 MPa. Actual strength depends on alloy, temper, adhesive, surface preparation and fatigue. Verify play, bending, wear, bond creep, spring life, insertion force and shrinkage on samples. The hook undercuts need side action or secondary machining. Confirm tooling access, insulation and fit with donor modules before manufacturing.
+
+## How the checks can fail
+
+- `MEMORY_DOOR_OK seats=88` requires the open slot, 88 seated sections, 15 engraving witnesses and grip heights on the same finished solid. The arm, cradle and axle have separate topology checks. Replacing the slot with a blind recess fails.
+- Sections on both front hooks and the rear toe require 0.40 and 0.55 nominal overlap beneath the ledge. Check the seated and tipped lid against the rounded well. The footprint test reserves 0.10 for corner tessellation and arc deviation. The two feet must tuck inside the throat before lifting.
+- The rocker pivots about Y = 63.75, Z = 45.00. The web limits both directions. For each rocker vertex, bound approach to the back web using the angle endpoints and any interior maximum. Check that the moving body stays between the journals. The shaft gap must exceed 0.025 in the assembled faceted parts. The nominal radial clearance is 0.035, requiring accurate finishing.
+- Read `LATCH paths` as check count, final angle in radians and final lower bound in millimetres. The console tool advances actual surfaces through the rocker stroke against both slot and shelf, then through tilt and initial lift against the roof. It requires 0.10 clearance throughout each of those paths. The final negative control must stop a frozen rocker against the shelf. The reported XYZ is the fixed triangle centroid. A separate section locates the arrested toe.
+- The 13.20 × 4.00 mm toe extends beyond the release slot. The earlier 9.40 mm toe exposed the motherboard through the two side gaps at 132 samples in `n64_inspect four-console`. The wider foot increases the bearing width below the shelf and obstructs direct dust entry. The same view now finds zero board samples. The geometry check also sections the toe at X = ±6.30 and requires its wings to remain below the outboard journals. This is an open, unsealed mechanism.
+- The travel tests cover the stated rigid paths. Foot and well checks use nominal sections and vertex bounds. They leave dimensional tolerances, elastic deflection, adhesive shape, loose-part insertion and other combinations of motion for prototype evaluation.

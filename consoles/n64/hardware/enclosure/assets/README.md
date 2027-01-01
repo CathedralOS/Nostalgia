@@ -7,6 +7,7 @@ Use the same Fabrica revision for the compiler and renderer. The NUS-001 case an
 | Part | Lower or power | Upper or reset |
 | --- | --- | --- |
 | NUS-001 case | [Lower](n64_console_bottom_asset.omg) | [Upper](n64_console_top_asset.omg) |
+| Lid retention | [Rocker](base/n64_lid_release_asset.omg), [cradle](base/n64_lid_cradle_asset.omg) | [Torsion pin](base/n64_lid_axle_asset.omg) |
 | Removable service covers | [Underside EXT](base/n64_ext_cover_asset.omg) | [Expansion](base/n64_expansion_asset.omg) |
 | NUS-005 controller | [Lower](n64_ctrl_lower_asset.omg) | [Upper](n64_ctrl_upper_asset.omg) |
 | NUS-005 shoulders | [Left](shoulders/n64_ctrl_left_shoulder_asset.omg) | [Right](shoulders/n64_ctrl_right_shoulder_asset.omg) |
