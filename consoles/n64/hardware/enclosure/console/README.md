@@ -9,6 +9,7 @@ This is a dimensional prototype based on the original project’s Wesk section m
 | Assembly | [nus001_datums.omg](nus001_datums.omg) | Board position, case bolt axes, drill pattern, connector axes, insertion and hinge datums |
 | Profile | [n64_console_surface.omg](n64_console_surface.omg) | Roof sections, shoulder blend and perimeter stations |
 | Shell | [console_compile.omg](../../../../../tools/n64_cad_compile/console_compile.omg) | Wall offset, parting, vents, panel cutouts and export checks |
+| Heat and shielding | [thermal.omg](thermal.omg), [shields.omg](../../../../../tools/n64_cad_compile/console/shields.omg) | Formed tray and cap, mounting pads, adhesive film, aluminium spreader and vent paths |
 | Floor | [base.omg](base.omg), [underbody.omg](../../../../../tools/n64_cad_compile/console/underbody.omg), [ext_bay.omg](../../../../../tools/n64_cad_compile/console/ext_bay.omg) | Cooling pattern, rubber feet, removable cover and EXT socket envelope |
 | Fasteners | [fastener_stack.omg](../../../../../tools/n64_cad_compile/console/fastener_stack.omg) | Unions, counterbores, pilots and final section tests |
 | Board | [nus_fabrica_pcb.omg](../../board/nus_fabrica_pcb.omg) | Footprints, holes, reliefs, routing and Game Pak contacts |
@@ -65,6 +66,12 @@ The floor has 111 obround through slots, each 2.50 × 13.00 mm on a 5.10 × 15.3
 The 97.00 × 24.60 × 1.10 mm lid fits a 97.50 × 25.10 mm recess. Attach two replaceable 7 × 15 × 0.20 mm pressure-sensitive strips to the wings centered at X = ±42.50 mm, Z = −35.50 mm. The half-round finger relief gives access for peeling the lid. Replace the strips after removal and qualify peel strength and any residue on the chosen polymer.
 
 [An independent EXT adapter project](https://github.com/bigbass1997/n64-ext-adapter/blob/4134b8366b73d6ba7cdbce10a60f24ef8c36532e/README.md) reports an approximately 65.2 × 2.6 mm female opening on 2.50 mm pitch. The former 61 mm case opening could not accommodate that width. The 73.20 × 21.00 mm opening now clears a proposed 71 × 10 mm socket body mounted on the underside of the board. The adapter is explicitly untested. Its listed 1.2 and 1.6 mm PCBs sum to 2.8 mm, exceeding its stated 2.6 mm target. Check the hardware directly before choosing a connector. The EXT body is a mechanical envelope without contacts, artwork, retention or a verified interface to J1.
+
+### Cooling and shielding
+
+The [formed tray](../../../../../tools/n64_cad_compile/console/shields.omg) is 221.00 × 128.50 mm overall in 0.50 mm stock with 0.60 mm inside bends. Set the lower web at Y = 11.00 mm on four 10 × 10 × 7.20 mm compressed adhesive-backed insulating pads centered at X = ±72, Z = ±54. Three round reliefs clear the rear PCB bosses. A 74.80 × 13.50 mm punch clears the downward-facing EXT body. The folded sides end at Y = 23.60 mm. At Z = −31.40 the compiler tests a clear lower passage at Y = 9.50 and a clear upper passage at Y = 24.00. At PCB height the folded sides stand 1 mm away from the board edges. The 111 bottom intakes open into the 7.20 mm gap below the tray. Leave the ends open.
+
+Each of the four package stacks starts with a 1.00 mm thermal pad. The aluminium blocks finish at Y = 32.80 mm against the 0.60 mm steel cap. A proposed thermally conductive adhesive layer 176 × 36 × 0.10 mm joins the cap to the 2.00 mm aluminium spreader at Y = 33.50 mm. The compiler checks the 17 roof slots above the spreader at Z = −4. These checks establish geometric paths only. Verify pressure and retention, springback and bend allowances, heat flux, airflow, electrical isolation and a safe ground connection on a physical assembly. No RF attenuation or cooling rating has been measured. The exports are formed shapes, without a flat-pattern development.
 
 ### Board scale and evidence
 
