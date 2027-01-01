@@ -1,0 +1,342 @@
+// The driver owns these pages until pool.shutdown_and_join returns. Workers borrow the shared context for that interval.
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {silicon_interconnects}/serial_link.omg;
+use {system}/wait_wake/wait_wake.omg as system_wait_wake;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+
+public const GRID_CELLS: u64 = 16u64;
+public const MAX_LINK_CLUSTERS: u64 = 8u64;
+public const TASK_FULL_FRAME: u64 = 2u64;
+public const TASK_LINK_SLICE_MID: u64 = 3u64;
+public const TASK_LINK_SLICE_FINAL: u64 = 4u64;
+public const GBA_CYCLES_PER_FRAME: u64 = 280_896u64;
+public const MODE_MIXED: u64 = 0u64;
+public const MODE_GBA: u64 = 1u64;
+public const MODE_GBC: u64 = 2u64;
+public const MODE_N64: u64 = 3u64;
+public const MODE_ALL: u64 = 4u64;
+public const MODE_N64_8: u64 = 5u64;
+
+public const CELL_KIND_GBA: u64 = 0u64;
+public const CELL_KIND_GBC: u64 = 1u64;
+public const CELL_KIND_N64: u64 = 2u64;
+
+public const N64_CELL_FB_W: u64 = 240u64;
+public const N64_CELL_FB_H: u64 = 160u64;
+public const N64_CELL_FB_BYTES: u64 = 153_600u64;
+
+public data N64CellBuffers {
+    rdram: [u8; 4_194_304];
+    rdram_hidden: [u8; 524_288];
+    sram: [u8; 32_768];
+    fb_rgba: [u8; 153_600];
+}
+
+// Persistent per-slot N64 console + RAM for zero-oversubscription work-stealing (`MODE_N64` / `MODE_N64_8`).
+public data N64SlotState {
+    console: |n64_core|::N64Console;
+    initialized: u64;
+}
+
+public machine n64_slot_aligned_stride(
+) -> u64
+    reaches none
+{
+    let raw_size: u64 = size_of::<N64SlotState>();
+    let raw_align: u64 = align_of::<N64SlotState>();
+    let rem: u64 = raw_size % raw_align;
+    transition rem == 0u64 {
+        true -> raw_size,
+        false -> raw_size +% (raw_align -% rem)
+    }
+}
+
+public machine active_cell_count(
+    mode: u64
+) -> u64
+    ensures result <= 16u64
+    reaches none
+{
+    transition mode == MODE_N64_8 {
+        true -> 8u64,
+        false -> GRID_CELLS
+    }
+}
+
+public data RomEntry [copy] {
+    offset: u64;
+    length: u64;
+    save_kind_id: u64;
+    gpio_dev_id: u64;
+}
+
+public data CellTelemetry [copy] {
+    is_gbc: u64;
+    fb_hash: u64;
+    first_nonzero_hash: u64;
+    hash_changes: u64;
+    nonzero_pixels: u64;
+    frames_done: u64;
+    crashed: u64;
+}
+
+public data CellLinkMailbox [copy] {
+    tx_word: u16;
+    siocnt: u16;
+    rcnt: u16;
+    local_transfers: u64;
+    master_cycle: u64;
+    sio_multi_active: bool8;
+    irq_sio_latched: bool8;
+    rx_words: [u16; 4];
+    peer_tx_words: [u16; 4];
+    rx_error: bool8;
+    rx_deliver: bool8;
+    rx_seq: u64;
+    linked: bool8;
+    cluster_id: u64;
+    player_id: u64;
+    connected_peers: u32;
+    xfer_count: u64;
+    irq_fired_count: u64;
+}
+
+public data LinkClusterState [copy] {
+    buses: [|serial_link|::MultiLinkBus; 8];
+    cluster_count: u64;
+    players_per_cluster: u64;
+    total_xfers: u64;
+    total_errors: u64;
+    last_packet_checksum: u64;
+}
+
+public data GridSharedContext {
+    mode: u64;
+    gba_rom_addr: u64;
+    gba_rom_len: u64;
+    gba_bios_addr: u64;
+    gba_bios_len: u64;
+    gbc_rom_addr: u64;
+    gbc_rom_len: u64;
+    gba_rams_addr: u64;
+    gba_rams_len: u64;
+    gbc_mems_addr: u64;
+    gbc_mems_len: u64;
+    n64_bufs_addr: u64;
+    n64_bufs_len: u64;
+    n64_slots_addr: u64;
+    n64_slots_stride: u64;
+    n64_rom_addrs: [u64; 8];
+    n64_rom_lens: [u64; 8];
+    n64_rom_count: u64;
+    telemetry_addr: u64;
+    telemetry_len: u64;
+    link_mailboxes_addr: u64;
+    link_mailboxes_len: u64;
+    link_enabled: bool8;
+    link_players: u64;
+    link_slices: u64;
+    rom_table_addr: u64;
+    rom_table_len: u64;
+    use_rom_table: bool8;
+    save_kind_id: u64;
+    gpio_dev_id: u64;
+    skip_bios: bool8;
+    is_gba_demo: bool8;
+    focused_cell: u64;
+    focused_gba_mask: u16;
+    focused_gbc_mask: u8;
+    focused_n64_mask: u16;
+    focused_n64_stick_x: u8;
+    focused_n64_stick_y: u8;
+}
+
+public machine cell_kind(
+    mode: u64,
+    cell: u64
+) -> u64
+    reaches none
+{
+    let kind: u64 = match mode {
+        1u64 -> CELL_KIND_GBA,
+        2u64 -> CELL_KIND_GBC,
+        3u64 -> CELL_KIND_N64,
+        5u64 -> CELL_KIND_N64,
+        4u64 ->
+            match cell < 8u64 {
+                true -> CELL_KIND_N64,
+                false ->
+                    match cell < 12u64 {
+                        true -> CELL_KIND_GBA,
+                        false -> CELL_KIND_GBC
+                    }
+            },
+        _ ->
+            match cell < 8u64 {
+                true -> CELL_KIND_GBA,
+                false -> CELL_KIND_GBC
+            }
+    };
+    kind
+}
+
+public machine cell_is_gbc(
+    mode: u64,
+    cell: u64
+) -> bool8
+    reaches none
+{
+    cell_kind(mode, cell) == CELL_KIND_GBC
+}
+
+public machine clamp_link_players(
+    players: u64
+) -> u64
+    ensures (result == 2u64 || result == 4u64) && result <= 4u64
+    reaches none
+{
+    transition players == 2u64 {
+        true -> 2u64,
+        false -> 4u64
+    }
+}
+
+public machine clamp_link_slices(
+    slices: u64
+) -> u64
+    ensures result >= 1u64 && result <= 16u64
+    reaches none
+{
+    transition {
+        slices == 0u64 -> 1u64,
+        slices > 16u64 -> 16u64,
+        _ -> slices
+    }
+}
+
+public machine mode_gba_count(
+    mode: u64
+) -> u64
+    ensures result <= 16u64
+    reaches none
+{
+    transition mode {
+        1u64 -> 16u64,
+        0u64 -> 8u64,
+        4u64 -> 4u64,
+        _ -> 0u64
+    }
+}
+
+public machine mode_gba_base(
+    mode: u64
+) -> u64
+    ensures result <= 8u64
+    reaches none
+{
+    transition mode {
+        4u64 -> 8u64,
+        _ -> 0u64
+    }
+}
+
+public machine link_cluster_count(
+    mode: u64,
+    link_enabled: bool8,
+    link_players: u64
+) -> u64
+    ensures result <= MAX_LINK_CLUSTERS
+    reaches none
+{
+    let players_per_cluster: u64 = clamp_link_players(link_players);
+    let gba_count: u64 = mode_gba_count(mode);
+    transition !link_enabled {
+        true -> 0u64,
+        false -> gba_count / players_per_cluster
+    }
+}
+
+public machine link_cluster_base_cell(
+    mode: u64,
+    cluster_id: u64,
+    link_players: u64
+) -> u64
+    reaches none
+{
+    let players_per_cluster: u64 = clamp_link_players(link_players);
+    mode_gba_base(mode) +% (cluster_id *% players_per_cluster)
+}
+
+public machine cell_is_linked_gba(
+    mode: u64,
+    cell: u64,
+    link_players: u64
+) -> bool8
+    reaches none
+{
+    let gba_count: u64 = mode_gba_count(mode);
+    let base: u64 = mode_gba_base(mode);
+    let players_per_cluster: u64 = clamp_link_players(link_players);
+    let linked_cells: u64 = (gba_count / players_per_cluster) *% players_per_cluster;
+    (cell >= base) && (cell < (base +% linked_cells))
+}
+
+public machine cell_link_cluster_id(
+    mode: u64,
+    cell: u64,
+    link_players: u64
+) -> u64
+    reaches none
+{
+    let base: u64 = mode_gba_base(mode);
+    let players_per_cluster: u64 = clamp_link_players(link_players);
+    transition cell >= base {
+        true -> (cell - base) / players_per_cluster,
+        false -> 0u64
+    }
+}
+
+public machine cell_link_player_id(
+    mode: u64,
+    cell: u64,
+    link_players: u64
+) -> u64
+    ensures result < 4u64
+    reaches none
+{
+    let base: u64 = mode_gba_base(mode);
+    let players_per_cluster: u64 = clamp_link_players(link_players);
+    transition cell >= base {
+        true -> (cell - base) % players_per_cluster,
+        false -> 0u64
+    }
+}
+
+public machine idle_until_shutdown(
+    pool: @|pool_state|::WorkerPoolState,
+    seen_epoch: u64
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    let stopping: u64 = pool.shutdown.load(Receive);
+    transition stopping != 0u64 {
+        true -> {},
+        false -> blocks? wait_next(pool, seen_epoch)
+    }
+
+    machine wait_next(
+        pool: @|pool_state|::WorkerPoolState,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        blocks? idle_until_shutdown(pool, current_epoch);
+    }
+}

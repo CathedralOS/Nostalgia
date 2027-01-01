@@ -10,6 +10,19 @@ Run a 4×4 grid of emulated consoles. Start in [main.omg](main.omg) for program 
 
 Keep file access in startup, worker lifetime in the driver, and per-frame input and rendering in the loops. For a new command-line option, follow the value from configuration through main to the driver.
 
+## Following a worker
+
+Start at `GridWorkerEntry` in [pool.omg](pool.omg). It borrows the
+[grid context](workers/grid.omg) and selects a [GBA](workers/gba.omg),
+[GBC](workers/gbc.omg) or [N64](workers/n64.omg) loop. Mixed mode assigns
+fixed cells. N64-only modes share a queue. Each loop publishes
+[frame telemetry](workers/metrics.omg) before the driver reads it.
+
+For cartridge selection follow the [save and GPIO encoding](workers/cartridge_config.omg)
+from startup to the GBA worker. For multiplayer, follow `dispatch_linked_frame`
+through the barrier to [link exchange](workers/links.omg). Leave the backing
+pages in the driver until every worker has joined.
+
 ## Build and run
 
 From the repository root on Linux or macOS, with the Omega SDK configured, run
