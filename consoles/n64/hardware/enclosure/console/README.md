@@ -94,6 +94,8 @@ The [guide pockets](../../../../../tools/n64_cad_compile/console/controls/guides
 | SW1 power | 16.10 × 35.10 | 4.90 × 11.90 | Slide ±3.50 mm along the 4° guide |
 | SW2 reset | 16.10 × 28.10 | 4.90 × 4.90 | Plunge 0.40 mm |
 
+The two [thumb recesses](../../../../../tools/n64_cad_compile/console/controls/README.md#rear-approach-to-each-control) merge back into the fixed deck at the same station. Their mouths follow the separate pocket openings. The compiler refines shared edges of the roof blank before offsetting the interior and checks both slopes on the finished case.
+
 At either power detent the cap covers the far edge of the through slot by a nominal 4.15 mm on the centreline. The other 7.45 mm of visible recess ends on a solid floor. The exposed end faces the cartridge in OFF and the player in ON. These are [proposed dimensions](../../../../../tools/n64_cad_compile/console/controls/README.md) before tessellation and process allowances.
 
 Each [actuator](../../../../../tools/n64_cad_compile/console/controls/actuators.omg) has two printed parts. Insert the 4.00 mm diameter cap stem through the guide from above. With the shell still open, align the separate link from below in a fixture pointing its tip at SW1 or SW2. Fit the 4.30 mm socket over the stem. The nominal 2.35 mm engagement leaves 0.20 mm at the bottom of the socket and 0.15 mm radial allowance for adhesive. Maintain the 0.35 mm gap between the flange and guide base while the adhesive cures. Keep adhesive out of the guide. Check free motion before fitting the upper shell over the board.
