@@ -59,6 +59,8 @@ build/n64-compiler/n64_cad_compile verify
 | 25–28 | C groove, left and right shoulder, cable |
 | 29, 30 | Continuous exterior control deck and interior relief |
 | 50–52 | Recessed badge seat, wordmark and C inscription |
+| 53 | Stepped parting joint |
+| 54–56 | Rear identification field, raised wordmark and model code |
 | Checks 6300–6311 | Drop, interruption, reach, connected deck face and both return seams |
 | Checks 6312–6315 | [Sampled front profiles](shape/front.omg) for lip concentration, arch lean limits and arch bow. The design limits are recorded as assumptions. |
 | Checks 6320–6325 | Non-neighbor separation, housing and engraving wall bounds |

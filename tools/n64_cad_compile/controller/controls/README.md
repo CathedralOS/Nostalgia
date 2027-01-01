@@ -41,3 +41,28 @@ The backing and elastic pad envelopes are nominal. The renderer does not simulat
 The controller build checks two opposed 8 mm assembly paths at 0.05 mm required separation, seated clearance of at least 0.18 mm, and axial contact within 0.90 mm in each direction on both halves. A missing contact witness fails the check. Review the two `GROMMET` records and check the finished sections across the flats, outer flange, ear depths and through bore. Install the reviewed `build/n64_grommet_asset.omg` under hardware `enclosure/assets/controls/`. Exchange solids are `build/n64_grommet.stl` and `build/n64_grommet.step`.
 
 The proposed flexible boot assumes a bonded jacket in a nominal line fit. The rigid geometry check cannot set the material, bond specification, side-load pull rating, fatigue life or tolerance stack. Establish those on a physical assembly. No original cable dimensions have been verified on a specimen.
+
+## Rear identification
+
+The [rear tool](rear_legend.omg) cuts the bowed wall of the [accessory receiver](../pak_bay.omg)
+and fuses raised characters to its floor. The lettering and deeper end pockets are part
+of the lower housing in the runtime asset, STEP and STL. Both housing assets use the
+same local exposure query at export.
+
+The [rear photograph](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/5.jpg)
+shows the placement between finger scoop and cable bore and the longer recessed band.
+Its proportions inform the nominal 49 × 7.1 mm field. The product uses its own single
+line of lettering. Dimensions, draft and finish are design choices pending a tool trial.
+
+Twenty-five measured sections carry the field across the crown, with 0.33 mm nominal
+depth in the middle and 0.68 mm at the two ends. The letters use the same −Z draw
+and follow local secant slopes. [Fabrica's positive dies](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/README.md#drafted-markings)
+extend 0.18 mm into the seat and project 0.22 mm above it. The sixteen bodies and
+five open counters must give Euler characteristic 22 before the union.
+
+Run `controller` and inspect `REAR_MARK`. On the finished part each sampled stroke must
+rise 0.15–0.30 mm. Another five probes check field and pocket depths against the uncut skin.
+All 21 rays require at least 3.0 mm between the exterior and the inner face of the receiver.
+With a 0.10 mm relief the glyph union still succeeds but the finished rise reads only
+0.097–0.112 mm and the export stops. These are local section checks. They do not
+establish global minimum wall, tool access or mold release. Confirm the engraving in both the rear and quarter [Pak views](../../../n64_mechanics/README.md).
