@@ -83,3 +83,31 @@ byte for byte. Median process times in milliseconds on a shared host follow.
 Cube elapsed time was inconclusive. In a separate eight-call LZ77 run
 using the development replay, Callgrind counted 3.049 billion host
 instructions before and 2.119 billion after the change.
+
+## One-cycle texture and LOD alpha
+
+Use the commands above with Silicon `93cc79d` and Omega `67a11e155d7`.
+Compare the N64 core before and after specializing the one-cycle
+texture color and LOD alpha equation. The baseline used Nostalgia
+`2bf731c` with Silicon `e06317e`. The N64 core, replay and Silicon
+dependencies were unchanged between those revisions and the start of
+this change. On CPU 4 with tmpfs, alternate old/new/new/old then
+new/old/old/new three times per input. Check each output against the
+same saved recording. All 144 outputs and a separate 64-call LZ77
+record matched byte for byte.
+
+| Program | Calls | Before ms | After ms | User CPU before ms | User CPU after ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 101.5 | 97 | 87.5 | 83.5 |
+| Cube | 64 | 479.5 | 327.5 | 459 | 306.5 |
+| N64NICCC | 64 | 302 | 234 | 282 | 213 |
+| LZ77 | 256 | 543 | 538.5 | 504 | 498 |
+| Cube | 256 | 1,977 | 1,266.5 | 1,786.5 | 1,186 |
+| N64NICCC | 256 | 1,995.5 | 1,342 | 1,847.5 | 1,284.5 |
+
+These are process medians on a shared Linux host. The short and long
+runs saw 91 and 258 throttled periods respectively. In separate
+64-call runs Callgrind recorded 6,140,541,037 → 4,907,757,937 host
+instructions on Cube and 3,821,004,114 → 3,217,661,664 on N64NICCC.
+The eight-call LZ77 counts differed by just 204 instructions out of
+1.39 billion. Treat its small timing changes as noise.
