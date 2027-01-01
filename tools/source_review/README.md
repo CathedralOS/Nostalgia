@@ -62,7 +62,7 @@ a nonzero exit code. Run the separate boundary check for dependency changes.
 
 ## Initial baseline
 
-See [the first follow-up](progress.md) for measurements on both repositories,
+See [the follow-up reviews](progress.md) for measurements on both repositories,
 the affected entry files, behavior checks and remaining review targets.
 
 Scanned Nostalgia at `0b4321ef` plus this tool and Silicon at `11852d9`

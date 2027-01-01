@@ -1,4 +1,6 @@
-# First source review follow-up
+# Source review follow-ups
+
+## First review
 
 Use the [review commands and counting rules](README.md) with the scanner from
 [Nostalgia #783](https://github.com/CathedralOS/Nostalgia/pull/783).
@@ -80,11 +82,52 @@ part names directly searchable while the catalogs remain flat.
 - **GameCube and Wii**. Three workbench checks passed on both versions under native and Psi. Both Wasm builds succeeded. Browser playback remains unverified.
 - **Processors**. Native and Psi agreed on the affected packages. The final MIPS run covered 49 tests, x86 translation 54 and Chi projection four. ARM's four generated benchmark modules matched byte for byte and the Tier 2 equivalence checks passed. Physics went from 28.8 to 26.1 ms and copy from 66.0 to 81.6 ms. Unchanged PowerPC cases also varied under load. Repeat on an idle host before drawing a performance conclusion.
 
-## Next review targets
+## Second review of execution and diagnostics
 
-The [N64 soak tool](../n64_soak/soak.omg) and [ROM sweep](../rom_sweep/n64_sweep.omg)
-are now the largest Nostalgia files at 2,826 and 2,320 lines. Trace a single
-failure from launch through reporting before choosing a split.
-The x86 CPU and R3000A fast chain still have large dispatch loops. Keep
-the order of fault checks, register commits and cycle accounting visible.
-Require comparable execution traces and timings for changes inside those loops.
+The [same scanner](README.md) counted the five entry files and their new
+implementation modules, excluding tests, plans and pre-existing siblings.
+Baselines were Silicon `83e39f0` and Nostalgia `ed7261fa`. The final scans
+used Silicon `9a16065` and Nostalgia `43c3fb65`.
+
+| Entry point and change | Before | Driver after | Largest new file | Driver and new files | One-letter locals and parameters |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [x86 execution](https://github.com/CathedralOS/Silicon/pull/233) | 5,523 | 4,679 | 404 | 5,559 | 11 → 0 |
+| [MIPS R3000A dispatch](https://github.com/CathedralOS/Silicon/pull/235) | 2,991 | 1,109 | 913 | 3,031 | 31 → 0 |
+| [N64 soak](../n64_soak/README.md) [#796](https://github.com/CathedralOS/Nostalgia/pull/796) | 2,826 | 145 | 684 | 2,894 | 80 → 0 |
+| [N64 ROM sweep](../rom_sweep/n64/README.md) [#797](https://github.com/CathedralOS/Nostalgia/pull/797) | 2,320 | 115 | 533 | 2,381 | 50 → 0 |
+| [N64 hardware diagnostics](../n64_torture/README.md) [#798](https://github.com/CathedralOS/Nostalgia/pull/798) | 2,011 | 209 | 424 | 2,055 | 38 → 0 |
+| **Total** | **15,671** | **6,257** | **913** | **15,920** | **210 → 0** |
+
+Including the [Silicon naming pass](https://github.com/CathedralOS/Silicon/pull/236),
+the footprint grew by 249 lines. The smaller drivers separate memory access,
+execution and reporting. Repository-wide, files at or above 1,500 lines fell
+from 36 to 33 in Nostalgia and 21 to 20 in Silicon. These totals include
+other changes merged during the review.
+
+### Verification and limits
+
+- The final native and Psi runs agreed on x86 (435), x86 translation
+  (55), MIPS (49), PS1 core (42) and the seven new N64 diagnostic tests.
+  Both scans found zero missing links. The boundary check covered 196 manifests
+  and 1,672 edges without violations.
+- Six x86 assertion workloads repeated 6,000 times took 19.60 and 16.90 seconds
+  before, 17.01 and 19.74 after. The MIPS retained-RAM workload checked 200,000
+  runs per process, including a 600-cycle deadline and MMIO waits. Wall times
+  rose from 0.90 and 1.24 seconds to 1.09 and 1.45. Process CPU readings fell
+  from 0.58 and 0.55 seconds to 0.47 and 0.53. These temporary harnesses ran
+  under variable load. Repeat on an idle host before attributing a speed change.
+- Super Mario 64 (USA) matched byte for byte on 12- and 300-frame captures
+  and soak strips, a one-ROM contact sheet, and frame 260 oracle inputs and
+  metadata. The short soak repeats checkpoints and can report STAGNANT.
+  The pixel capture, IS-Viewer dump and profile counters also agreed. The
+  IS-Viewer run still lacked a completion marker. This retail image checks
+  output parity only. Live Tier 2 loading and hardware test ROMs remain unverified.
+
+### Where to look next
+
+The x86 driver still owns instruction fetch, dispatch and retirement.
+Trace cache misses and fault ordering before moving fetch across the dispatch
+boundary. On MIPS keep the 913-line block loop under a cycle-by-cycle check
+when changing exit conditions. For the N64, [oracle comparison](../n64_soak/oracle_diff.omg)
+still spans 1,274 lines with 70 one-letter locals and parameters. Start with
+a known capture pair and compare the reported first mismatch.
