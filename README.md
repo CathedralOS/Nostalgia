@@ -19,11 +19,12 @@
 
 | Directory | Question | Contents |
 |---|---|---|
-| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gbc/`, `ps1/`, `gamecube/`, `wii/` (migrated), `ps2/` (loader), `dreamcast/` (direct execution), [Genesis / Mega Drive](consoles/genesis/README.md) (cartridge reset and instruction probe) |
+| [consoles](consoles/README.md) | What machine are we emulating? | Board entry points, bus maps and device guides for all 13 consoles |
 | `runtime/` | How do we execute and coordinate machines? | Strict 5-layer DAG: `machines/` -> `topology/` -> `execution/` -> `timeline/` -> `sessions/` |
 | `media/` | What content can we load and interpret? | `cartridges/`, `discs/`, `saves/` |
-| `host/` | How do we interact with the real computer? | `graphics/`, `audio/`, `input/`, `library/`, `threading/`, `web/` |
-| `apps/` | What does the user actually run? | `desktop/`, `cli/`, `bench/`, `workbench/` |
+| [host](host/README.md) | How do we interact with the real computer? | Media access, presentation, input and execution services |
+| `apps/` | What does the user actually run? | [CLI runners](apps/cli/runners/README.md), [benchmarks](apps/bench/suites/README.md), [NES](apps/nes/boards/README.md) and [SNES](apps/snes/boards/README.md) board runners, [multigrid](apps/multigrid/README.md), desktop and workbench |
+| [tools](tools/README.md) | How do we investigate a regression? | Dependency checks, source review, replay, performance and hardware tools |
 | `tests/` | How do we prove cross-system correctness? | `integration/`, `boundary/` |
 | `docs/` | How are boundaries and clocks specified? | `dependency-rules.md`, `universe-time.md` |
 
