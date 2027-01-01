@@ -8,6 +8,12 @@ In the [browser](wasm/wasm_main.omg) or [desktop host](desktop.omg), press Escap
 
 The [input handler](workbench/events.omg) updates the mesh and outliner together. The [native check](view_review.omg) opens the HUD over a selection and exercises a press, repeat, release and second press. The Wasm host forwards those events to the same handler.
 
+## Native desktop
+
+[Build the desktop host](desktop_build.omg) with a sibling [Gpu](https://github.com/CathedralOS/Gpu) checkout. The macOS executable accepts an optional `--rom FILE`. For an Apple Silicon build use `omega build --offline --target macos_arm64 --build-dir build/nus001/desktop apps/workbench/nus001/desktop_build.omg`.
+
+The [shared staging buffer](workbench/buffers.omg) holds the largest of a full CPU presentation frame, all packed mesh vertices or all draw indices. The [Metal pass](desktop.omg) uses that storage for uploads before drawing. CPU fallback repacks the whole frame before presentation. The PCB atlas has a separate generation so a change in controller activity can update its existing texture without uploading the geometry again.
+
 ## Mechanical review
 
 Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [compiled FCAD assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
