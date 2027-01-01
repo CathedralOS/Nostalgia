@@ -83,3 +83,7 @@ The [workbench rig](../n64_mesh.omg) moves the face controls in the pitched cont
 ## Check the seven shell fasteners
 
 The [compiler](../../../../../tools/n64_cad_compile/controller/README.md) sizes passages against the nominal Ø2.50 major envelope. The assembly shows the proposed Ø1.96 root inside the Ø2.10 pilot. This leaves 0.07 mm radial room before allowance for polygon error. The 12 mm core shares a continuous boundary with the underside of the Ø4.50 head. The 1.70 mm head carries a four-arm tapered drive with 0.85 mm of material under its floor. These are installation envelopes. Select a stock screw and verify thread forming, drive fit and pull-out before tooling.
+
+## Proposed moulded stock
+
+[Stock colours](n64_controller.omg) are single sRGB inputs per component. The registered gray photo and [matched views](../../../../../tools/n64_mechanics/README.md) show the ring distinctly lighter than the dark opening, a near-neutral rocker, and a cool light spindle. The old 0x313235 ring stock read almost black in both the real-time view and a full triangle trace. Review the current medium gray with the same lights as the shell, including oblique angles. No colour card, spectral reflectance or verified resin lot was available. Photograph real moulded chips alongside a reference sample under controlled illumination before specifying pigment or mould polish.
