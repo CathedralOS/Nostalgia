@@ -81,6 +81,27 @@ where it crosses either the root at rest or the tip at mid-stroke.
 Both opening passes use the same offset rule. Recheck 4228 on both halves
 and the complete stroke when changing the arc or the shell shoulder.
 
+### Support under the journal
+
+Inspect material continuity before checking axial clearance. An early
+deeper shell with the former flat reservation to Y = 8.00 mm gave two
+intervals at X = 35.50, D = 59.65. The skin reached Y = 5.647…7.485 and
+the journal Y = 8.000…14.430 mm. Both outermost stops were correct. The
+pin sweep and end clearance missed the 0.515 mm air space between them.
+The [axial section](../../axial.omg) now compares the first oriented
+entry and exit to both extents within 0.005 mm at each of the original
+17 stations per journal. A split material span fails the build.
+
+[Reserve the support](solid.omg) through the cavity bounds. Expand the
+foot 0.02 mm per mm toward the skin and allow 0.88 mm extra stock
+towards the board until 0.35 mm above the pocket floor. Ease back over
+1.65 mm before the split. Without that stock the right web near X = 40,
+D = 58 measured 0.542 mm after the PA12 allowance. Carrying it through
+the joint instead left a detached chip at Y = 18.71 mm. Check both
+the local wall survey and single-component finish. The finished journal
+has a continuous 5.637…14.430 mm span on axis. Assess the thicker root
+for distortion and possible coring independently of the pin clearance.
+
 ### Brace the inboard guide
 
 The inboard lip of each [switch guide](socket.omg) now continues along
