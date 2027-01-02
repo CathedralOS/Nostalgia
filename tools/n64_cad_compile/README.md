@@ -74,6 +74,23 @@ printf 'Inspected parts in %s/build\n' "$trial"
 
 Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
+For a rejected [accessory receiver](controller/pak_bay.omg), read the
+first `CONTROLLER_FAILED` reason and the preceding `PakSocket` result.
+The compiler only cuts the cord passage and shoulder openings after
+verifying the receiver blank, marking and union. If the controller
+fails, `CONTROLLER_DEPENDENTS_SKIPPED stick pak` records which scheduled
+outputs were withheld. Standalone `stick` and `pak` remain available.
+A failed invocation never removes earlier files.
+
+To reproduce an invalid blank in an isolated source copy, reduce only
+the sleeve corner radii at Y = 9 and 2 mm from 7.62 and 7.65 to 6.61
+and 6.80 mm. Rebuild and run `n64_cad_compile qualify` in a clean
+working directory with an empty `build/` and the project `consoles/`.
+The −0.064 mm setback must reject the draft. Expect `[PakSocket] ok=0`,
+`CONTROLLER_FAILED receiver stock or draft`, no rear marking or shared
+cut, no files in `build/` and exit code 2. Restore both radii and
+repeat the full qualification before promoting assets.
+
 ## Export for a fit trial
 
 ```sh

@@ -1254,3 +1254,52 @@ rose from 256.95 to 260.50 mm². The lower sampled pull failures rose
 from three to four. Both shells remain blocked for straight pull.
 The shoulder sweep bound at part 7 remains above 0.100 mm at 0.1006 mm.
 The sampled lower PCB edge clearance bound remains above 1.09 mm.
+
+### Drawing the core through the finger arches
+
+A line between the deck and a grip can hide a reversal on the *inside*
+of the wall. The largest pairs in the upper straight-pull report at
+`dadcfb21` include a pair near (44.77, 21.59, −4.60) and one near
+(21.19, 24.56, 5.30). At those stations a section moves through the
+exterior, solid wall, then cavity. Both overlapping faces belong to the
+last boundary. Moving the visible lip would also disturb its measured
+landing.
+
+[The cavity profile](form.omg) uses the [surveyed web](survey.omg)
+as the vertical datum for its upper taper. Preserve the overlap and
+blend over the reinforced band. Across the two 11.875 mm survey
+intervals use more taper on the tall center root. At the outer root,
+ease the extra taper out between 3 and 6 mm above the web. Extending it
+through the knuckle starts to invert offset faces. In a uniform trial
+the minimum normal dot fell from 0.263 at 60% to 0.062 at 65%. At 70%
+two faces inverted, with one near (47.87, 28.16, 2.15) in the exterior
+frame. The nominal wall and the registered outside remain fixed.
+
+Check the assembled axes on the exported binary upper. Hold X and Z at
+the station, start 7 mm outward along the indicated normalized vector
+and cast inward. Measure the signed change in outward position of the
+second hit between the two heights. The first hit is the exterior.
+Positive values indicate a reversal at these ends. Check intermediate
+heights too, since a net retreat can include a local trap.
+
+| X, Z in mm | Outward X, Z | Y range in mm | Prior mm | Revised mm |
+| --- | --- | --- | ---: | ---: |
+| 21.1888, 5.3046 | 0.86, 0.37 | 22.307–26.307 | +0.562 | −0.229 |
+| 19.1838, 12.8395 | 0.93, 0.27 | 22.404–24.904 | +0.355 | −0.230 |
+| 44.7669, −4.5995 | −0.30, 0.95 | 20.085–22.585 | +0.546 | +0.278 |
+| 49.1412, −1.4620 | −0.86, 0.51 | 17.824–20.324 | +0.604 | +0.543 |
+
+At 0.125 mm Y spacing the largest **local** increase from an earlier
+minimum is 0.033, 0.008, 0.280 and 0.543 mm respectively, from 0.584,
+0.355, 0.549 and 0.604 mm previously. These are differences of rounded
+readings. The first two stations still have short reversals.
+
+Run [qualification](../../qualification/README.md) on both assembled
+shells. The upper sum of projected overlaps in `shadow-upper.json`
+falls from 73.610 to 52.069 mm². Each obstructing pair contributes, so
+one line through several intervals can contribute multiple times.
+The separate centroid estimate falls from 127.035 to 84.240 mm².
+The lower STEP and STL, draw and shadow reports are byte-identical.
+All 597 verdicts are unchanged, including 26 failures
+and 88 unknowns. Both shells still trap a straight tool. The residual
+at the outer grip needs a different return design.
