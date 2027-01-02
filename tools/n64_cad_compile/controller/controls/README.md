@@ -42,7 +42,65 @@ Read `SWITCH_SOCKET` for the bare bearing and [the rear switch checks](rear/READ
 
 The wider seat keeps the original pivot, race and switch datums. In the [archived upper](https://github.com/CathedralOS/Nostalgia/blob/ee3d767e/consoles/n64/hardware/enclosure/assets/n64_ctrl_upper_asset.omg) a 48-ray search from the opening centre in the X,Z plane gives mean radius 16.13 mm with extremes 15.81 and 16.27 mm. Search outward to the first projected face, starting at (0, 6), and correct the centre using the cosine and sine first harmonics of the radius twice. The resulting centre (0.42, 5.51) is offset from the board frame. Treat this as a scale check on a historical mesh. The nominal seat radius is 16.15 mm on 56 sides around the assembly axis, the flange is 15.85 mm and the minimum polygon inradius less the flange radius is 0.274 mm. Verify the proposed flange roll and skirt against a sample before tooling.
 
-The two axial tilts in the workbench compose to a shaft deviation bounded by the length of the tilt pair. For components a,b in this range, cos(a) cos(b) ≥ cos(√(a²+b²)). The [Fabrica sweep](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/sweeps.omg) checks every orientation within 0.45 rad. It uses the actual triangular faces including those on the octagonal stop. A 0.10 mm **nominal** separation is required for each housing. The prior lower exit failed at 0.080 mm. The revised minimum bounds are 0.135 at the ball, 0.203 at the upper pin, 0.202 at the lower pin and 2.704 under the cap. Use `JOINT_MM` in the build log to check the current revision.
+## Thumb face, travel and stop
+
+The [grey and blue reference cameras](../../../n64_mechanics/README.md#check-features-outside-the-control-fit)
+and the [opened controller after reassembly](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/6.jpg)
+show three concentric grooves outside a central pit. In the oblique view
+the stem widens towards the head. The old cap had four grooves and a
+straight shank. The [independent viewer model](https://github.com/Valkirie/HandheldCompanion/tree/f5bb8b1e9ee8d92b4504fbf2fadd9ee3d66c537e/HandheldCompanion/3DModels/N64)
+also flares the stem. That approximation puts the C centres on an 18 mm
+horizontal pitch across the cluster. The two donor switches are 19.144 mm
+apart in X. Keep the board registration and check all of these nominal
+dimensions against a physical sample.
+
+- The pin radius grows 0.045 mm per axial mm from 2.15 mm at Y = 32.70
+  to 2.765 mm at the neck. The spigot and pivot datum stay fixed.
+  The rounded octagonal entrance rolls from circumradius 10.03 mm at
+  Y = 41.08 to 9.31 mm at Y = 40.40. The prior 9.46 mm trial at
+  Y = 40.80 restricted the tapered shaft. Keep the return clear all
+  the way to the seat.
+- The [turned section](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel#turn-a-shaft-or-an-annular-guide)
+  uses a 1.70 mm radial pitch, 0.39 mm groove depth and a quadratic
+  crown. Eight spans per period bound the axial interpolation error below
+  0.016 mm along each generating meridian. Forty angular spans give
+  0.023 mm maximum radial chord loss at the 7.24 mm rim.
+- Run `n64_inspect optics` to sample the [installed head](../../../n64_mechanics/view/optics.omg)
+  independently in 16 directions at 0.05 mm pitch. Measure widths
+  0.20 mm below the crowned envelope. Each direction has three complete
+  runs of air, widths bracketed by 0.80 and 0.90 mm and centre error
+  bounded by 0.025 mm. Reinstall the stick FCAD from `0a8964d4` and
+  rebuild the inspector. It finds four runs and ten samples outside
+  the height allowance in direction zero. The [camera holdouts](../../../n64_mechanics/README.md#check-features-outside-the-control-fit)
+  are unchanged. A matched outline alone cannot detect these errors.
+
+### Keep the lower pin clear until the upper stop
+
+The workbench limits the length of the two axial tilts to 0.45 rad.
+For components a,b in this range, cos(a) cos(b) ≥ cos(√(a²+b²)).
+The [Fabrica sweep](https://github.com/CathedralOS/Fabrica/tree/main/source/design/assembly#ball-joints)
+checks all orientations inside that cone on the actual triangular faces,
+including the octagonal stop. The separation requirement is 0.10 mm
+nominal. Read `JOINT_MM` with its fixed triangle indices.
+
+The [overtravel check](retention.omg) bounds first interference without
+assuming contact occurs at a corner. In the plane containing the tilt
+direction and the resting shaft, take the point at radius 9.34 mm and
+Y = 40.40 on the stationary housing. At 0.512 rad its coordinates in
+the untilted shaft frame are radius 2.557 mm and Y = 43.514 mm.
+Both points lie inside verified annular stock bands with 0.01 mm
+allowance on either side in radius and height. The annuli span every
+azimuth, including arbitrary shaft twist. A continuous rigid tilt from
+rest must therefore reach the upper housing before 0.512 rad.
+
+Check the lower exit all the way to that angle. The previous exit from
+`0a8964d4` returns a lower bound of −0.200 mm. Opening the exit from
+4.69 to 5.14 mm radius and reworking the three approach stations
+brings it to +0.178 mm. The limiting ball allowance is 0.135 mm.
+The upper pin has 0.172 mm and the head 2.264 mm at the operating
+limit. These bounds assume a fixed centre. They do not identify which
+upper face takes first contact or establish the effect of bearing play,
+lateral load or wear.
 
 These are design targets for a mechanical prototype. The internal mechanism has no verified optical encoders, return spring, shaft bond, socket retention, contact force or wear model. The unsupported plate and three ear placeholders were removed. No sensor or pickup board is installed. The switch board, Z contact, travel, manufacturing allowances and assembly access still need independent checks. Use a measured sample to set clearances and validate operation before manufacture.
 
