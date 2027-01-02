@@ -1,8 +1,34 @@
-# Controller deck review
+# Controller and console shell review
 
 [CAD compiler](../README.md) · [Qualification](../qualification/README.md) · [Shared inspection path](../qualification/shape/deck_trace.omg) · [Standalone driver](trace.omg)
 
-The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
+The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. For controller inspections use the local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
+
+## Inspect the console grille on an exported STL
+
+Run these checks from the Nostalgia root with the upper shell in assembly
+coordinates. Supply the shell alone. Every triangle participates, including
+any material hidden behind a visible lip.
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+build/trace/n64_deck_trace --grille build/n64_cad_top.stl
+build/trace/n64_deck_trace --rims build/n64_cad_top.stl
+build/trace/n64_deck_trace --shelf build/n64_cad_top.stl
+```
+
+For each [archive reading](../console/grille_reference.omg), the first
+command looks along −Y at Z = −5 mm and measures the connected interval
+of air around that point. Read both limits in `GRILLE_SPAN`. A covered
+witness, a missing lip, a rear error of 0.10 mm or more, a front error of
+0.80 mm or more or a front RMS of 0.35 mm or more fails the comparison.
+
+The [measurements](../../../consoles/n64/hardware/enclosure/console/README.md)
+give nine estimates per side. Both include the central outlet. The last
+outer outlet on each side lacks a reliable archive endpoint. The compiler
+checks all nineteen apertures against the drawing, gauges their clearance
+and inspects the remaining webs, turns and stock separately. Use the other
+two commands for control rims and the front shelf.
 
 ## Compare an assembled shell to a registered archive
 

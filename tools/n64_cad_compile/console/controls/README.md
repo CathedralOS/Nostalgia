@@ -25,7 +25,9 @@ The NOSTALGIA maker mark behind the cartridge opening replaces the previous floa
 
 ## Rear approach to each control
 
-The two thumb recesses in the [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) and this [second view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp) end near a common shoulder. The long fade of the former design followed the moving cap. The new [roof field](../../../../consoles/n64/hardware/enclosure/console/n64_console_surface.omg) rounds each approach behind the rear POWER detent. A circular pocket rises continuously from its centre, then rounds into the deck on a 1.25 mm radius. The sag is 2.23 mm across a 9.50 mm radial run. The end of the straight portion is 17.10 mm behind the housing centre. Confirm these design choices on a measured case before tooling.
+The two thumb recesses in the [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) and this [second view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp) end near a common shoulder. The long fade of the former design followed the moving cap. The new [roof field](../../../../consoles/n64/hardware/enclosure/console/n64_console_surface.omg) rounds each approach behind the rear POWER detent. A circular pocket rises continuously from its centre, then rounds into the deck on a 1.25 mm radius. The sag is 2.06 mm across a 9.50 mm radial run. The end of the straight portion is 17.10 mm behind the housing centre. Confirm these design choices on a measured case before tooling.
+
+Compare the uppermost Y of each exported FCAD to the [archived Top conversion](https://github.com/CathedralOS/Nostalgia/blob/465c0294/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) in the existing assembly frame. Sample every 2 mm across U = −10…10 and V = 20…30 for POWER or 16…30 for RESET. Reducing the exterior sag from 2.23 to 2.06 mm lowered the RMS difference from 0.320 to 0.275 mm on POWER and 0.539 to 0.472 mm on RESET. A second grid offset 1 mm on both axes within the same bounds improved from 0.308 to 0.267 mm and 0.560 to 0.489 mm. Peak vertical differences on the first grid remain 0.726 and 1.101 mm respectively. The archive is a reduced mesh. These heights include deck camber and guide registration errors. They do not establish the original tooling depth.
 
 For a photographic cross-check, project the old deck on a 1 mm grid in the canted guide frame. Measure from the rear detent, 3.50 mm behind the housing centre for POWER and coincident for RESET. For each row compare the green channel to the row 34 mm back at the same offsets from −15 through +15 mm. Take the largest absolute change among the 31 samples, in 8-bit counts.
 
@@ -40,7 +42,7 @@ Run `n64_cad_compile console` and inspect both `ramp` records. The 15 and 19 mm 
 
 A second check measures **where the side steepens**. At a fixed 19 mm behind each guide centre, measure height above the bottom of the pocket after subtracting the surrounding camber. On each side the first 4 mm must rise by more than 0.25 mm. From 7 to 9 mm the rise must exceed 0.62 mm and beat the rise from 5 to 7 mm by more than 0.04 mm. These bounds distinguish the intended form. They are design checks pending measurement.
 
-The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.406–0.408 mm near the centre, 0.625–0.627 mm from 5 to 7 mm and 0.840–0.841 mm from 7 to 9 mm.
+The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.376–0.378 mm near the centre, 0.574–0.576 mm from 5 to 7 mm and 0.775 mm from 7 to 9 mm.
 
 The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 3.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The full blank has a 1.825 mm separation bound before machining.
 
@@ -57,8 +59,8 @@ Run `n64_cad_compile console` and inspect the following records for **both** con
 
 | Control | Peak blank angle | Peak rear error | Min rear Y span | Peak lip error | Min lip Y span | Peak lip angle error |
 | --- | --- | --- | --- | --- | --- | --- |
-| POWER | 2.09° | 0.022 mm | 2.202 mm | 0.014 mm | 2.220 mm | 1.58° |
-| RESET | 2.31° | 0.018 mm | 2.198 mm | 0.016 mm | 2.222 mm | 1.74° |
+| POWER | 1.92° | 0.022 mm | 2.210 mm | 0.015 mm | 2.220 mm | 1.68° |
+| RESET | 2.13° | 0.019 mm | 2.209 mm | 0.015 mm | 2.222 mm | 1.68° |
 
 Slope and change of slope describe the recess after subtracting deck camber. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
 
