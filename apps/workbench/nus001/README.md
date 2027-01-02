@@ -130,6 +130,14 @@ Repeat the paired cold runs above on R34 and R35. In this replay the two medians
 
 The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
 
+### R46 cartridge and guide seating
+
+[The R46 assembly](https://github.com/CathedralOS/Nostalgia/tree/27dc527d) uses [Fabrica c4b73d7](https://github.com/CathedralOS/Fabrica/tree/c4b73d7) and Silicon 0eedb87. [Seat measurements](../../../tools/n64_cad_compile/cartridge/seating.md#installed-trial) place the mouth 8.50 mm above the CPU board. The guide and A/V housing now share clearance. All 59 assets matched both complete regenerations, and all three unpowered board archives matched the native exports.
+
+The page has 8,835,055 bytes including 6,376,170 bytes of Wasm. Session storage stayed at 147,085,976 bytes for 265,364 vertices and 291,989 triangles. Plate restoration matched all 875,967 indices. The 3MF packet had 4,065,975 bytes. The native view check still fails with 23,932 near and 38,503 far depth candidates, plus 31,294 unexpected edge turns. No projected depth pairs crossed the band on both sides. The closed scene had zero pinched triangles, clearance flags or exposed board hits on the tested rays.
+
+Each of two rounds alternated 13 starts of each page. R45 and R46 median wall times were 988 and 986 ms during parallel builds, then 423 and 409 ms under lighter load. Median calling thread times were 412 and 396 ms, then 373 and 364 ms. Only 3 of 26 R46 starts finished within 400 ms. The instrumented hosts submitted no frames over ten seconds of idle with no gamepad. Dragging for a quarter second submitted 15, 30 and 36 frames at 60, 120 and 144 Hz. Both audio hosts resumed after extended pauses. Device GPU time remains unmeasured.
+
 ### R45 socket seating and the controller arch
 
 [The R45 workbench](https://github.com/CathedralOS/Nostalgia/tree/596b1f91) uses [Fabrica 62e8c8b](https://github.com/CathedralOS/Fabrica/tree/62e8c8b) and [Silicon 0eedb87](https://github.com/CathedralOS/Silicon/tree/0eedb87). See the [port fits](../../../tools/n64_cad_compile/joybus/README.md), [indicator stack](../../../tools/n64_cad_compile/console/apron/README.md) and [grip survey](../../../tools/n64_cad_compile/controller/deck/README.md#follow-the-turn-into-each-wing). All 59 generated assets matched the installation. The CPU board download changed with the sockets. All three unpowered downloads match their native exports.
