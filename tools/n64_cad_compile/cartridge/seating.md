@@ -34,3 +34,67 @@ The portable receiver has a **solid** upper block. Its intersection with the car
 For the original eight-contact trial the PCB top was at Y = 16.80, the case lip at 29.00 and the crest at 105.00. A lip 8.50 above that PCB would put the lip at 25.30, the recessed leading edge at 26.80 and the crest at 101.30. Combining this pose with a receiver top 19.30 above the PCB gives **9.30 insertion**. Only 0.20 of straight rail remains before the 9.50 return. The [trial key](../../../consoles/n64/hardware/enclosure/console/edge/fit.omg) first encounters the routed profile at 8.851, already 0.449 short before depth and skew variation.
 
 Retaining the original 7.45 insertion instead places the outer collar at h = 17.45 for this candidate. Rebuild the guide and the terminal bend down to the actual copper face. Recheck posts, folded dust doors, the swept lip, spring travel, contact wipe and rejection of a plain card. The portable slot subassembly has no dust doors. Confirm all heights and the actual point of arrest on a single unmodified assembly before using them as manufacturing dimensions.
+
+## Installed trial
+
+The [receiver and guide](../../../consoles/n64/hardware/enclosure/console/edge/README.md)
+now retain 7.45 insertion at 8.50 lip height. This moves the complete
+case and board down 3.70. The board pads, fastener posts, rear jack
+footprints, hinge axes and console shell stay put. Use the same case
+dimensions and die coordinates measured from the lip in both poses.
+
+| Console Y (mm) | Previous | Trial |
+|---|---:|---:|
+| CPU board top / copper | 16.80 / 16.835 | 16.80 / 16.835 |
+| Base of guide / floor | 27.80 / 28.75 | 24.10 / 25.05 |
+| Lip / leading edge | 29.00 / 30.50 | 25.30 / 26.80 |
+| Contact crown / free metal top | 34.05 / 35.55 | 30.35 / 31.85 |
+| Jaw / top of keyed collar | 37.00 / 37.95 | 33.30 / 34.25 |
+| Pivot / cartridge crest | 47.20 / 105.00 | 47.20 / 101.30 |
+
+The first low assembly intersected **both** rear jacks. The [paired
+reliefs](../console/rear/README.md#seat-the-guide-between-the-rear-jacks)
+restore a nominal 0.35 gap. The rear fastener at (−44, −45.50) in XZ
+now has 5.30 to the underside of the guide. Check the [withdrawal
+study](withdrawal.md) for the roll, wall and film measurements. A static
+check of the cartridge alone misses all three interfaces.
+
+Keep [the installed rear check](../../n64_mechanics/view/game_rear.omg)
+in the test. At this height the original low guide and untrimmed A/V
+anchor produced 157 piercings in six pairs with the cartridge. The
+revised set gives zero. [Fabrica's inventory](https://github.com/CathedralOS/Fabrica/pull/437)
+checks that the A/V housing and inserts contribute 104 and 720
+triangles in this run, and the power pair 92 and 408. Require both
+materials on each jack even when a future tessellation changes the counts.
+
+The [hinge check](../../../consoles/n64/hardware/enclosure/console/edge/doors.omg)
+gives only 0.029318 nominal bearing clearance at the polygon apothem,
+from 0.26 cos(π/15) − 0.225. Both floating bores and the 0.11 card
+allowance together leave 0.020 at the hub. The margins over the trial
+limits are only 0.004318 and 0.005 respectively. A 0.005 change in
+pin radius in either direction can already breach one of these limits.
+Measure concentricity, the assembled hinge and the tongue before
+releasing any dimensions for production.
+
+### How much does the exposed height change?
+
+Rebuild and run [the eight optical samples](../../n64_mechanics/README.md#measure-cartridge-exposure)
+with the [previous geometry](https://github.com/CathedralOS/Nostalgia/tree/44e45575)
+and again with the lowered assembly. These pairs use exactly the same
+camera fits, image sizes, columns, thresholds and search windows in both
+runs. Entries are rendered span minus the original photo span in pixels.
+
+| Camera | Previous left / right | Trial left / right |
+|---|---:|---:|
+| 1600 × 859, fitted | +13.036 / +12.446 | +3.834 / +0.848 |
+| 1600 × 859, switches held out | +17.331 / +17.081 | +5.475 / +5.245 |
+| 800 × 800, fitted | +7.087 / +8.596 | +1.797 / +3.214 |
+| 800 × 800, switches held out | +5.972 / +7.049 | +0.775 / +1.799 |
+
+Both shoulders sit closer to the deck in both views. The rendered spans
+remain longer than the photographic ones. Some columns also cross a seam
+on the curved crown, particularly in the smaller view. The deck readings
+change by less than 0.01 px in these runs. Compare the actual crest,
+flutes and slot ends in the full frames. A further translation chosen
+from these residuals would conflate camera, slot and surface errors.
+The height of the original stop still needs a direct measurement.

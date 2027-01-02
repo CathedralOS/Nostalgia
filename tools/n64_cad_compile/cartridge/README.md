@@ -1,6 +1,6 @@
 # NUS-01 Game Pak
 
-Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 mm board](../../../consoles/n64/hardware/board/layout/cartridge.omg). All dimensions use millimetres. Keep the edge connector at Y = 30.50 and the split plane at Z = −35.50 in the console assembly. Positive Z faces the label.
+Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 mm board](../../../consoles/n64/hardware/board/layout/cartridge.omg). All dimensions use millimetres. The mouth sits at Y = 25.30 and the card edge at Y = 26.80 in the console assembly. Use Z = −35.50 for the split plane. Positive Z faces the label.
 
 | Task | Start here |
 |---|---|
@@ -8,6 +8,7 @@ Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 
 | Check die cut, adhesive support and door clearance | [Laminate checks](laminate.omg), [stock and pocket outlines](../../../consoles/n64/hardware/manufacturing/trial_stock.omg) |
 | Check the installed lip against both archived surfaces | [Opening measurements](opening.omg) and [limits](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) |
 | Check insertion through the roof and guide | [Chute and withdrawal](chute.omg), [guide and hinge travel](../console/cartridge_guide.omg) |
+| Trace the measured case and label clearances during withdrawal | [Lower seat study](withdrawal.md) |
 | Inspect the CPU J1 spring, toe and insertion sweep | [Terminal checks](terminals.omg), [mating dimensions and evidence](../../../consoles/n64/hardware/enclosure/console/edge/README.md) |
 | Compare assembled heights above the PCB | [Portable slot and cartridge registration](seating.md) |
 | Move the screw seats or change the probes | [Assembly and release checks](assembly.omg) |
@@ -29,11 +30,11 @@ Our 114 × 76 × 17.20 body leaves 0.35 lateral and 0.50 front and rear clearanc
 
 The previous intersection trimmed off the round as each broad face turned toward the split. At 85.5° around the end, the crest fell by just 0.003 mm where the [independent front shell](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/shell/sc64_shell_front.stl) fell by 0.167 mm. The [body](body.omg) now carries the door cam and the crown around the capsule in the same 41 sections. Each corner profile meets the local slope of the crown. The station roots spread from the end of the flat face to the split tangent. Use Fabrica’s `loft_turning` here. A fixed diagonal folded one triangle of each terminal band into the split wall despite a successful halfedge check. Check the finished halves for self-intersection after hollowing and trimming.
 
-To repeat the [finished-section check](assembly.omg), read the uppermost and lowest Y at both ends using these plan coordinates.
+To repeat the [finished-section check](assembly.omg), read the uppermost and lowest Y at both ends. Measure height h upwards from the mouth on each shell.
 
-1. For the donor front use X = ±(49 + r sin θ), Z = −r cos θ with r = 9 − inset. Add 41 to Y to register the mouth. SHA-256 of the binary STL is `f7ffb27e53ab95321665bec0255cc70de8e6329c25c01822331bb97c0b5b4968`.
-2. For the proposed shells use X = ±(48.4 + r sin θ), Z = −35.5 ± r cos θ with r = 8.6 − inset and positive depth toward the front. Sample θ from 4.5° to 85.5° every 9°. Use the same insets on both designs. This compares local curvature independently of the different envelopes.
-3. Compute the departure from the crown as `sqrt(159² − X²) − 54 − Y`. Subtract its value 1.2 mm inboard at the same angle. At 0.125 mm inset the ten donor averages rounded to 0.01 mm are 0.38, 0.35, 0.31, 0.28, 0.25, 0.23, 0.20, 0.19, 0.17 and 0.17. Both proposed halves must stay within 0.09 mm at each end. At the mouth measure the rise from 1.2 to 0.125 mm inset directly. Require 0.30–0.52 mm. The original checks at the X = ±40 door contact lands still apply.
+1. For the donor front use X = ±(49 + r sin θ), Z = −r cos θ with r = 9 − inset. The mouth is at −12, so h = Y + 12. SHA-256 of the binary STL is `f7ffb27e53ab95321665bec0255cc70de8e6329c25c01822331bb97c0b5b4968`.
+2. For the seated exports use h = Y − 25.30, X = ±(48.4 + r sin θ), Z = −35.5 ± r cos θ with r = 8.6 − inset and positive depth toward the front. Sample θ from 4.5° to 85.5° every 9°. Use the same insets on both designs. This compares local curvature independently of the different envelopes.
+3. Compute the departure from the crown as `sqrt(159² − X²) − 83 − h`. Subtract its value 1.2 mm inboard at the same angle. At 0.125 mm inset the ten donor averages rounded to 0.01 mm are 0.38, 0.35, 0.31, 0.28, 0.25, 0.23, 0.20, 0.19, 0.17 and 0.17. Both proposed halves must stay within 0.09 mm at each end. At the mouth measure the rise from 1.2 to 0.125 mm inset directly. Require 0.30–0.52 mm. The original checks at the X = ±40 door contact lands still apply.
 
 Across 60 front STL measurements at insets of 0.05, 0.125 and 0.25 mm, the RMS difference from the donor went from 0.237 to 0.082 mm and the maximum from 0.440 to 0.154 mm. The comparison includes faceting error near the silhouette. The rear uses the same outer round by design. The donor rear has a different profile. These are prototype checks against an independent design, without OEM tolerance data.
 
@@ -41,13 +42,13 @@ Across 60 front STL measurements at insets of 0.05, 0.125 and 0.25 mm, the RMS d
 
 Run the [prototype exporter](../../../apps/workbench/nus001/export_cli.omg) to make `trial_front.svg`, `trial_rear.svg` and the matching `_die.svg` cutting silhouettes. Both sides use the same 64 × 56 mm sheet frame for print and cut. Print the [artwork](../../../consoles/n64/hardware/manufacturing/trial_print.omg) at 100% from the outward face. Cut along the die perimeter once. The [mesh](../../../consoles/n64/hardware/enclosure/peripherals/nus01_film.omg) mounts the same runs against the two seats and reverses the rear frame so the text reads from behind. Verify registration, adhesion and edge lift with actual stock.
 
-The [unlabelled donor](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/assets/sc64_finished_example.jpg) shows the lip in front of a bare pocket. Use the two published shell STLs in the mouth registration above. At Y = 97, 98 and 99, sample outwards on the front at 0.05 mm pitch. The last X on the 8.80 mm plane is 26.10, 21.35 and 15.05. The previous pocket gave 28.35, 27.75 and 24.75 on its plane, despite following the bend of the cartridge roof.
+The [unlabelled donor](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/assets/sc64_finished_example.jpg) shows the lip in front of a bare pocket. Use the two published shell STLs in the mouth registration above. At h = 68, 69 and 70, sample outwards on the front at 0.05 mm pitch. The last X on the 8.80 mm plane is 26.10, 21.35 and 15.05. The previous pocket gave 28.35, 27.75 and 24.75 on its plane, despite following the bend of the cartridge roof.
 
-Use R115 at the cut mouth with a Y = 100.25 peak and tangent R3.20 shoulders. Check the centre and both sides at the donor stations on the [finished pocket](laminate.omg). Each must reach the support plane 0.15 below the donor edge and the outside wall 0.45 above it. The rectangular print field moves 2 mm down the face to fit the new arc. The printed runs keep their original dimensions and colours. All measurements include the 0.14 mm blank only where stated.
+Use R115 at the cut mouth with a peak at h = 71.25 and tangent R3.20 shoulders. Check the centre and both sides at the donor stations on the [finished pocket](laminate.omg). Each must reach the support plane 0.15 below the donor edge and the outside wall 0.45 above it. The rectangular print field moves 2 mm down the face to fit the new arc. The printed runs keep their original dimensions and colours. All measurements include the 0.14 mm blank only where stated.
 
-Two departures remain intentional. The donor's 0.20 recess would leave just 0.06 between the film and the passing door. Preserve at least 0.15 on both sides. Its rear recess is about 82 wide from Y ≈ 42 to 82. Keep our 62 × 31 rear trial bed clear of the vertical flutes and the warning text within its existing cut. Neither donor label identifies a retail tooling revision.
+Two departures remain intentional. The donor's 0.20 recess would leave just 0.06 between the film and the passing door. Preserve at least 0.15 on both sides. Its rear recess is about 82 wide from h ≈ 13 to 53. Keep our 62 × 31 rear trial bed clear of the vertical flutes and the warning text within its existing cut. Neither donor label identifies a retail tooling revision.
 
-Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **DO NOT POWER** identification label directly on the flat floors. Total film, print and adhesive thickness is 0.14. The front blank is 55.60 wide from Y 44.40 to the Y 99.35 crown, with R114.10 top and R2.30 corners. The rear is 60.20 × 29.20 about Y 61.00 with R1.10 corners. Both centre on X 0.
+Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **DO NOT POWER** identification label directly on the flat floors. Total film, print and adhesive thickness is 0.14. The front blank is 55.60 wide from h = 15.40 to the crown at h = 70.35, with R114.10 top and R2.30 corners. The rear is 60.20 × 29.20 about h = 32.00 with R1.10 corners. Both centre on X = 0. The [die and pocket](../../../consoles/n64/hardware/manufacturing/trial_stock.omg) share this local frame. Add the mouth height only when positioning the die on the case. At a mouth height of 25.30, the lower edges lie at Y = 40.70 and 42.70.
 
 | Side | Bed Z | Exposed Z | Flat land at CAD edges | Flat land at full radii | Door plane clearance |
 |---|---:|---:|---:|---:|---:|
@@ -56,13 +57,13 @@ Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **
 
 Read both `LAMINATE` lines from the cartridge compiler. [The check](laminate.omg) verifies centre seating, extracts every directed boundary edge of the finished bed and checks the inward half-planes against both the CAD vertices and independently calculated die radii. Each must retain at least 0.60 of flat land, including corners. Every triangle above the bed must also clear the label laterally. A blank cut to the pocket mouth overruns the floor blend.
 
-The label must stay at least 0.15 inside the wall that stops the folded door. At nominal fit and ±0.18 play, both X ±40 strips still support the tip when the lower label edge clears the swept hub by 0.25. The check rejects a raised blank, excessive thickness, an overhanging bridge and a lower edge that outlasts wall contact. Clearances describe rigid nominal parts. Verify cut size, placement, adhesion, edge lift and repeated insertion on coupons.
+The label must stay at least 0.15 inside the wall that stops the folded door. At nominal fit and ±0.18 play, both X ±40 strips still support the tip when the lower label edge clears the swept hub by 0.25. The specified 0.25 margin occurs at 7.40 of lift on the front and 5.40 on the rear. The check rejects a raised blank, excessive thickness, an overhanging bridge and a lower edge that outlasts wall contact. Clearances describe rigid nominal parts. Verify cut size, placement, adhesion, edge lift and repeated insertion on coupons.
 
 ### Register the mouth to the board
 
 Use the published [back shell](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/shell/sc64_shell_back.stl) and [matching board](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/pcb/sc64v2.kicad_pcb#L10063-L10241). In a mouth-to-crown section of that shell, the lower rim lies at −12.00 and the Ø2.50 bores at X = ±47.50 are centered at −3.25. On the donor board these mounting axes lie at drawing Y = 128.25 and the finger edge at 125 + 10.50. The 8.75 shell distance minus the 7.25 board distance gives **1.50 of recession**. This registers the pair using physical holes. It provides no OEM tolerance.
 
-The earlier board protruded 7.70 below our shell. The recessed edge now seats at 30.50, the lip at 29.00 and crest at 105.00. The trial board's own Ø3.00 drills remain at X = ±42. Set them at board Y = 40.80 so the installed bosses, spacers and RF holes coincide at world Y = 71.30. The [raised J1](../../../consoles/n64/hardware/enclosure/console/edge/README.md#routed-mating-edge) supports the tongue inside the shell.
+The earlier board protruded 7.70 below our shell. The first recessed design put the card edge at Y = 30.50 and the lip at Y = 29.00. Lowering both by 3.70 preserves the 1.50 setback and places the crest at Y = 101.30. Retain the trial board’s Ø3.00 drills at X = ±42, 40.80 above the card edge. The bosses, spacers and RF holes meet at Y = 67.60. The [J1 receiver](../../../consoles/n64/hardware/enclosure/console/edge/README.md#routed-mating-edge) supports the tongue inside the shell.
 
 ### Check the exposed height
 
@@ -118,7 +119,7 @@ Use [Fabrica registration](https://github.com/CathedralOS/Fabrica/blob/main/sour
 
 </details>
 
-Measure the receiving board surface, blade carrier, tongue stop, guide floor, hinge and deck on one assembled donor. In the trial fixture these Y values are 16.80, 37.00, 30.50, 28.75, 47.20 and the measured local roof height. The keyed collar reaches 37.95. The [jaw](../../../consoles/n64/hardware/enclosure/console/edge/assembly.omg) already stops the tongue. Lowering the case alone by 0.25 would spend the entire lip gap. Lowering the complete receiver relative to the PCB requires new jaw shoulders, altered tails to the 16.835 pad plane and a new guide. Keep the [hinge](../../../consoles/n64/hardware/enclosure/console/README.md#dust-door-fit-trial) tied to the roof. A 5 mm lower seat would change first door contact from 18.45 to 23.45 mm of lift. Recheck full insertion and withdrawal, wiping contact, the anti-reversal bridge, label clearance and folded leaves before accepting any shift.
+Measure the receiving board surface, blade carrier, tongue stop, guide floor, hinge and deck on one assembled donor. The [installed trial](seating.md#installed-trial) puts the board, carrier, tongue stop, guide floor and hinge at Y = 16.80, 33.30, 26.80, 25.05 and 47.20 respectively. The roof height varies across the opening. The keyed collar reaches 34.25. The [jaw](../../../consoles/n64/hardware/enclosure/console/edge/assembly.omg) stops the tongue. Lowering the shell alone by only 0.25 would spend the entire lip gap.
 
 ## Seated and split views
 
@@ -126,9 +127,9 @@ The two shells use a shared local coordinate system. Each FCAD contains paired v
 
 ## Fit trial
 
-1. Put a 0.40 sheet against the two front bosses. Punch 3.40 square holes at the board drill centres, X = ±42, Y = 71.30.
+1. Put a 0.40 sheet against the two front bosses. Punch 3.40 square holes at the board drill centres, X = ±42, Y = 67.60. The [RF sheets](../../../consoles/n64/hardware/enclosure/peripherals/nus01_shield.omg) extend from 10 above the card’s leading edge to 2 above its upper edge. This gives Y = 36.80–84.80 on the 56 mm card.
 2. Use 1.20 nominal support stock. Verify the bare core and finished stack separately against the [contact screen](../../../consoles/n64/hardware/enclosure/console/edge/README.md#incoming-dimensions-and-residual-risks). Sandwich the board between insulating spacers with 5.80 outside diameter and 2.30 inside diameter. The label side takes two 4.60 spacers. The rear takes two 2.80 spacers. Add the second punched sheet and close the screw half.
-3. Fit two M2 × 14 fastener envelopes from the rear. The nominal head is 4.00 × 1.90 with a 1.50 hex drive. Head seats are 4.50 across and 2.25 deep. Check 2.05 nominal engagement and 0.20 remaining depth in the blind 1.70 pilots. Only the thread root is modeled inside the pilot.
+3. Fit two M2 × 14 fastener envelopes from the rear. The nominal head is 4.00 × 1.90 with a 1.50 hex drive. Head seats are 4.50 across and 2.25 deep. Check 2.05 nominal engagement and 0.20 remaining depth in the blind 1.70 pilots. Only the thread root is modeled inside the pilot. In each finished half probe Z at X = ±42, Y = 67.60. The rear bore passes through. The front retains 0.75 of stock from Z = −27.65 to −26.90. Move up 1.50 to check the rear head seats at Z = −41.85.
 4. Confirm insertion and dust door travel with the unpowered board gauge. The workbench moves the entire cartridge vertically before separating the members along their screw axes. Screw envelopes travel with the rear cover and insulating spacers with the board.
 
 Review driver access, thread form, insert or tapping process, clamping load, creep, RF bonding, clearances under tolerance and retention at the mouth before manufacture. Spacers, screws and punched sheets are assembly geometry and are outside the two printed case exports. The electrical example has eight representative contact axes. Verify the pinout and connector independently before wiring or applying power.
