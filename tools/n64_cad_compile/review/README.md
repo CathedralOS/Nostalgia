@@ -128,6 +128,17 @@ For that experiment the archive was aligned in X and Z by a least-squares rigid 
 
 ## Front arch
 
+The `BEND` lines in `--form` report the maximum depth and signed-rise
+errors from [27 transverse chords per side](../qualification/shape/README.md#measure-the-front-arches).
+To test the old shape, build `controller` in a separate checkout at
+`16b6e436`. Keep the resulting `build/n64_ctrl_upper.stl` outside the
+current build tree. Its SHA-256 is
+`66b8d60a51ef0c9d1bf9fbda1c09620d08cfdceefeb1e1627c1e08ad3fc4f342`.
+Run the current trace executable with `--form` on that file. Expect
+exit 1 and `BEND depth_mm=0.852 rise_mm=0.187 FAIL` on both sides
+even though the older peak and arch checks pass. Run again on the
+current upper and require exit 0. A missing measurement exits 2.
+
 The sharp return at the grip and the near-straight front wall between the grips are different joins. An earlier 18° crease requirement all the way to X = ±35 mm encouraged a second visible ridge on the wall. In a registered section at X = 40 the archival front edge runs from about Z = −2.0 at Y = 28 to −3.1 at Y = 34. The r5 wall spans about −1.1 to −3.7 there. The revised tagged crease test starts where each wing joins that wall at |X| = 47–49. The uninterrupted drop check still begins at 36.
 
 At |X| = 33, 37.5 and 41.5, take the largest Z at 0.5 mm steps from Y = 28 through 34. Measure the backward lean of the end-to-end chord from vertical, and the largest absolute difference in Z from that chord. All six profiles must be present. The design calls for 5–18° of lean and at most 0.25 mm of bow. These are shape choices. They do not estimate a process tolerance or bound unsampled structure.

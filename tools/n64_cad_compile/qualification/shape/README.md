@@ -47,3 +47,23 @@ Use [reach.rim](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry
 | 6317 | The boundary between deck and exterior stays connected from the grip root to within 0.30 mm of each projection at Y = 22.0–30.5 mm. Keep the 18° minimum and the same corridor. |
 
 The production compiler requires these checks. The full report also evaluates 6310 and 6311 against the original absolute boxes, preserving failure results in the totals. Do not infer surface quality from connectivity. The r18 solid passes all six relational checks despite an excessive local turn. Check the normals, reversed faces and grip sections before accepting a change.
+
+## Measure the front arches
+
+[front.omg](front.omg) reads the finished triangles in the drawing
+frame. Use the largest +Z hit at |X| = 26–46 in 2 mm steps and Y = 28,
+31 and 34. The stored Z values are the mirrored means from the
+[arch study](../../controller/deck/README.md#shape-the-two-front-arches)
+rounded to 0.001 mm. Evaluate each side separately. For the nine
+interior stations on each row use [Fabrica's chord measurement](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/reference/chord.omg)
+with 2 mm half-span.
+
+| Code | Design limit for each side |
+| --- | --- |
+| 6318 | Maximum absolute error in the center Z over 27 stations ≤ 0.30 mm |
+| 6319 | Maximum absolute error in center Z minus the average endpoint Z ≤ 0.15 mm |
+
+Both checks retain the worst station and face. An incomplete chord
+makes the result unknown and blocks acceptance. The limits are design
+assumptions for this model. The separate vertical lean and bow checks
+still apply.

@@ -69,6 +69,7 @@ build/n64-compiler/n64_cad_compile verify
 | Checks 6310–6311 | Historical fixed targets for the deck face and two seams |
 | Checks 6316–6317 | Connected face and seams at the [finished rim](shape/README.md#reach-the-side-of-the-finished-part) |
 | Checks 6312–6315 | [Sampled front profiles](shape/front.omg) for lip concentration, arch lean limits and arch bow. The design limits are recorded as assumptions. |
+| Checks 6318–6319 | [Horizontal bend sections](shape/README.md#measure-the-front-arches) on both sides of the upper |
 | Checks 6320–6325 | Non-neighbor separation, housing and engraving wall bounds |
 | Checks 4100–4231, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
 | 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8157 | Feature survival, gauge, screw wall, open scope, trial |
