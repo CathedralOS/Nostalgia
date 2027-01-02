@@ -2,6 +2,10 @@
 
 Shared two-mode (`Console Hero` <-> `Hardware Workbench`) UI shell built directly on `CathedralOS/Gui` (`core/` + `scene/` + `backends/{software,gpu,web}`) and consumed by all 12 Nostalgia console workbenches.
 
+## Choose the glyph atlas
+
+[`init`](studio_shell.omg) clears and exposes Gui’s standard 512 × 512 RGBA8 atlas. The rest of the backing array is scratch. Use `init_tall_atlas` for the [AGB font](../../agb001/workbench_state.omg) or another face requiring more shelves. It clears all 512 × 2048 pixels while retaining the rasterizer’s 512-pixel row. Select the extent during initialization. Only the reported width and height contain valid pixels for sampling or upload. [Tests](tests.omg) prefill both sides of the default boundary.
+
 ## Discoverability Map
 
 - [studio_shell.omg](studio_shell.omg) — **Entry point**: owns initialization, spring tick including suppression of hidden outliner pulses, pointer/wheel/keyboard routing, night-sky backdrop toggle, and 3-phase `emit_frame`.
