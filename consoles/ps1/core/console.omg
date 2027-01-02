@@ -771,13 +771,23 @@ public machine run_ps1_cycles<'mem>(
         let horizon: u64 = slice_deadline(console, cached_horizon, target_cycle);
         let max_slice: u64 = match console.profile_hot_pcs { true -> 320u64, false -> 1_048_576u64 };
         let step_budget: u64 = match remaining_steps > max_slice { true -> max_slice, false -> remaining_steps };
-        match console.profile_hot_pcs {
-            true -> |mips_t2|::record_hot_ram_pc(@mutable console.hot_profiler, console.cpu.pc),
-            false -> {}
-        };
+        let prof_entry_pc: u32 = console.cpu.pc;
+        let ff_before: u64 = console.tier1_ff_cycles;
         let tier1_ops: u64 = match !hle_handled && console.tier1_enabled && (step_budget >= 1u64) && !|chain|::interrupt_pending(@$console, irqs) {
             true -> |chain|::run(console, |chain|::Caller::Standard, horizon, step_budget),
             false -> 0u64
+        };
+        match console.profile_hot_pcs {
+            true -> {
+                let ff_delta: u64 = console.tier1_ff_cycles -| ff_before;
+                let w: u64 = 1u64 +% (ff_delta >> 5u64) +% (tier1_ops >> 4u64);
+                |mips_t2|::record_hot_ram_pc_weighted(@mutable console.hot_profiler, prof_entry_pc, 1u64);
+                match (ff_delta > 0u64) || (console.cpu.pc != prof_entry_pc) {
+                    true -> |mips_t2|::record_hot_ram_pc_weighted(@mutable console.hot_profiler, console.cpu.pc, w),
+                    false -> {}
+                };
+            },
+            false -> {}
         };
         let need_tier0: bool8 = !hle_handled && (tier1_ops == 0u64);
         let stopped: bool8 = match need_tier0 { true -> step_interpreter(console, irqs), false -> false };
@@ -1017,10 +1027,46 @@ public machine console_append_chi_cluster<'mem>(
         table, @mutable console.board.code_pages, console.board.memory.main_ram[..], meta
     );
     match cid < |chi_cl_hook|::PS1_CHI_MAX_CLUSTERS {
-        true -> set_chi_yield_bits_for_meta(console, meta),
+        true -> evict_active_chi_pcs(console, @$table, 0u64),
         false -> {}
     };
     cid
+
+    machine evict_active_chi_pcs(con: @mutable Ps1Console<'mem>, t: @|chi_cl_hook|::Ps1ChiClusterTable, gslot: u64)
+        requires gslot <= 256u64
+        terminates by 256u64 - gslot
+        reaches none
+    {
+        transition gslot < 256u64 { false -> {}, true -> e1(con, t, gslot) }
+    }
+    machine e1(con: @mutable Ps1Console<'mem>, t: @|chi_cl_hook|::Ps1ChiClusterTable, gslot: u64)
+        requires gslot < 256u64
+        terminates by 256u64 - gslot
+        reaches none
+    {
+        let c: u64 = (gslot >> 6u64) & 3u64;
+        let l: u64 = gslot & 63u64;
+        let act: bool8 = (c < t.cluster_count)
+            && (l < t.cluster_block_counts[c])
+            && (((t.retired_masks[c] >>% l) & 1u64) == 0u64);
+        match act {
+            true -> |mips_fast|::evict_mips_fast_pc_slice::<8192u64, 65536u64>(@mutable con.board.memory.tier1_cache[..], t.block_pcs[gslot]),
+            false -> {}
+        };
+        evict_active_chi_pcs(con, t, gslot + 1u64);
+    }
+}
+
+public machine console_try_chi_cross_cluster_hop(
+    table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64],
+    rem_budget: u64,
+    cycles_delta: u64
+) -> u64
+    requires state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    |chi_cl_hook|::try_ps1_chi_cross_cluster_hop(table, state_buf, rem_budget, cycles_delta)
 }
 
 public machine console_commit_chi_cluster_call<'mem>(
@@ -1167,22 +1213,38 @@ public machine console_step_until_chi_or_target<'mem>(
         match need_recompute { true -> { table.cached_horizon = horizon; }, false -> {} };
         let irq_pending: bool8 = |chain|::interrupt_pending(@$console, irqs);
         let safe_cycles: u64 = horizon -| console.cpu.total_cycles;
-        let chi_arg: u64 = match (!hle_handled) {
-            true -> |chi_cl_hook|::prepare_ps1_chi_cluster_call(
-                table,
-                @mutable console.cpu,
-                @mutable console.board.code_pages,
-                console.board.memory.main_ram[..],
-                @mutable console.board.memory.scratchpad[..],
-                safe_cycles,
-                irq_pending,
-                state_buf
-            ),
-            false -> 0u64
+        let force_t0_bail: bool8 = table.skip_next_chi_once;
+        match force_t0_bail {
+            true -> { table.skip_next_chi_once = false; },
+            false -> {}
+        };
+        let can_chi_pc: bool8 = (!hle_handled) && (!force_t0_bail) && |chi_cl_hook|::is_active_ps1_chi_pc(@$table, console.cpu.pc);
+        let chi_arg: u64 = match can_chi_pc {
+            true -> {
+                let snap: |mips_fast|::FastMmioSnapshot = |deadlines|::build_ps1_mmio_snapshot(@$console);
+                |chi_cl_hook|::prepare_ps1_chi_cluster_call(
+                    table,
+                    @mutable console.cpu,
+                    @mutable console.board.code_pages,
+                    console.board.memory.main_ram[..],
+                    @mutable console.board.memory.scratchpad[..],
+                    @snap,
+                    safe_cycles,
+                    irq_pending,
+                    state_buf
+                )
+            },
+            false -> {
+                |chi_cl_hook|::flush_ps1_chi_cluster_state(
+                    table, @mutable console.cpu, @mutable console.board.code_pages,
+                    @mutable console.board.memory.scratchpad[..], state_buf
+                );
+                0u64
+            }
         };
         transition chi_arg != 0u64 {
             true -> chi_arg,
-            false -> fallback_after_chi_miss(console, table, state_buf, target_cycle, remaining_steps, horizon, irqs, hle_handled, due_event, irq_pending)
+            false -> fallback_after_chi_miss(console, table, state_buf, target_cycle, remaining_steps, horizon, irqs, hle_handled, due_event, irq_pending, force_t0_bail)
         }
     }
 
@@ -1196,21 +1258,31 @@ public machine console_step_until_chi_or_target<'mem>(
         irqs: |pins|::InterruptLines,
         hle_handled: bool8,
         due_event: bool8,
-        irq_pending: bool8
+        irq_pending: bool8,
+        force_t0_bail: bool8
     ) -> u64
         requires remaining_steps > 0u64 && state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
         terminates by remaining_steps
         reaches none
     {
-        let tier1_ops: u64 = match !hle_handled && console.tier1_enabled && !irq_pending {
+        let miss_entry_pc: u32 = console.cpu.pc;
+        let ff_before: u64 = console.tier1_ff_cycles;
+        let spad_ep_before: u64 = console.board.spad_write_epoch;
+        let tier1_ops: u64 = match !hle_handled && !force_t0_bail && console.tier1_enabled && !irq_pending {
             true -> |chain|::run(console, |chain|::Caller::Chi { table: @$table }, horizon, 65_536u64),
             false -> 0u64
         };
         match console.profile_hot_pcs && (tier1_ops > 0u64) {
             true -> {
+                let ff_delta: u64 = console.tier1_ff_cycles -| ff_before;
+                let w: u64 = 1u64 +% (ff_delta >> 5u64) +% (tier1_ops >> 4u64);
+                match !|chi_cl_hook|::is_active_ps1_chi_pc(@$table, miss_entry_pc) {
+                    true -> |mips_t2|::record_hot_ram_pc_weighted(@mutable console.hot_profiler, miss_entry_pc, 1u64),
+                    false -> {}
+                };
                 let rpc: u32 = console.cpu.pc;
                 match !|chi_cl_hook|::is_active_ps1_chi_pc(@$table, rpc) {
-                    true -> |mips_t2|::record_hot_ram_pc(@mutable console.hot_profiler, rpc),
+                    true -> |mips_t2|::record_hot_ram_pc_weighted(@mutable console.hot_profiler, rpc, w),
                     false -> {}
                 };
             },
@@ -1219,6 +1291,10 @@ public machine console_step_until_chi_or_target<'mem>(
         let stopped: bool8 = match !hle_handled && (tier1_ops == 0u64) {
             false -> false,
             true -> step_interpreter(console, irqs)
+        };
+        match console.board.spad_write_epoch != spad_ep_before {
+            true -> { table.spad_dirty = true; },
+            false -> {}
         };
         let next_horizon: u64 = |deadlines|::finish_slice(console, horizon, due_event);
         let executed: u64 = match tier1_ops > 0u64 { true -> tier1_ops, false -> 1u64 };
