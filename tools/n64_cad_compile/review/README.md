@@ -58,6 +58,32 @@ For each hand, find the front edge of the downward land in the grip region at 26
 
 A trial before the [elevation fit](../controller/deck/registration.md#elevation-across-the-web) held 0.180 mm everywhere. It still failed at X = +25.9 mm with a 13.275° change at the midpoint. The revised right joint peaks at 9.066° at X = +23.8 mm. These readings follow the assembled upper land. The independent drawing-frame study uses the mean outline of both lips and reports slightly different positions. These are local design checks. They do not establish a physically measured tolerance.
 
+## Inspect the joint along each grip
+
+```sh
+build/trace/n64_deck_trace --grip-joint build/n64_ctrl_upper.stl build/n64_ctrl_lower.stl
+```
+
+Use complete assembled exports. The [same survey](joint.omg) now travels
+in +Z along the sides. Find the outer edge of the downward land on the
+upper half, then move 0.5 mm toward the center and cast both vertical
+probes. The 871 stations per hand span Z = −52 to +35 mm in steps of
+0.1 mm. This interval covers the grip from the free end of the shoulder
+to the start of the fingertip turn. Apply the gap, angle and exit rules
+above to all stations.
+
+`LEFT` and `RIGHT` cover the full interval. `TIP_LEFT` and `TIP_RIGHT`
+repeat the calculation over the first 191 stations through Z = −33 mm.
+In revision 42 both grips had a 0.180 mm gap throughout. The peak
+inclination changes near the shoulder were 6.274° and 5.594°. The higher
+peaks of 7.027° and 7.042° at Z = −22.5 mm hid them in the full report.
+Read `at_z` in the assembly frame. An exterior survey in the drawing
+frame follows a different path along the actual edge of each lip.
+
+As a negative check, pair shells from before and after a change to the
+joint height. The surveys must reject the resulting excessive clearance
+or overlap even if the two outer profiles agree in plan.
+
 ## Inspect the outer bend of a shoulder
 
 Use the same trace executable on each finished shell. For an archived STL already in the exterior frame, select `--drawing-shoulder-rims` instead of undoing the controller pitch twice.
