@@ -126,6 +126,14 @@ Repeat the paired cold runs above on R34 and R35. In this replay the two medians
 
 The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
 
+### R36 controls, shoes and idle replay
+
+[This assembly](https://github.com/CathedralOS/Nostalgia/tree/1cff1228) uses the profiled shoulder tool, the J6 continuity trial, the moved front receiver and two exported shoes. It reaches 256,991 vertices and 278,133 triangles. At peak there are 1,057 spare vertices. The revised index split leaves room for 2,141 opaque triangles and 2,373 X-ray triangles. The closed comparison omits 37,008 interior indices with identical pixels. The 8,498,812-byte page reserves 149,461,032 bytes of session storage.
+
+In 13 alternating pairs under shared CPU load the R35 median was 405 ms and the R36 median was 388 ms. R36 varied from 352 to 812 ms with 9 of 13 below 400 ms. Treat the difference as inconclusive. At 60, 120 and 144 Hz the bundled host replay again scheduled zero callbacks during ten quiet seconds without a gamepad. Drag submitted all 15, 30 and 36 frames. Late compilation, software, WebGL2, pause, resume, controller disconnect and both audio paths passed their respective replays. The optimized module agreed with the original on the expanded mesh, 20 texture generations and three PCB exports.
+
+The native scene check still exits with failure. It reports 23,915 depth candidates, 50 partial projections and 29,800 unclassified turns. The board visibility probes, rear travel, plate readback and support checks passed. See the [shoulder measurements](../../../tools/n64_cad_compile/controller/shoulder/README.md) for the unresolved opening heights.
+
 ### Historical measurements
 
 The [revision 25 source](https://github.com/CathedralOS/Nostalgia/commit/e6534fde) includes a 6,426,886 byte WASM module. Its browser bundle was checked by parsing all three WGSL blocks and running the embedded WASM. Across 70 idle ticks the mesh remained at generation 1 with 237,189 vertices and 254,160 triangles. No game was running during this measurement. The CPU, Game Pak and controller simulation downloads contain 11, 9 and 9 bare-board files. The controller archive must match the [headless route tool](../../../tools/n64_routing/README.md) byte for byte.
