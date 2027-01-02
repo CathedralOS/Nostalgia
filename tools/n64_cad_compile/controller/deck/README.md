@@ -5,12 +5,12 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 | File | Edit here |
 | --- | --- |
 | [guides.omg](guides.omg) | Plan curves of the raised crown and its rolled edge. The intermediate guide distributes sections across the control face. |
-| [survey.omg](survey.omg) | Nominal smooth crown heights, board frame, and changing shoulder cross-section along the raised central spine. |
+| [survey.omg](survey.omg) | Crown heights, central spine and the [horizontal sections through both arches](#shape-the-two-front-arches). |
 | [section.omg](section.omg) | Profile joins, grip knuckles, landing and cavity section constraints. |
 | [Registration and ledge sections](registration.md) | Separate archival pose from physical terrace shape and reproduce the finished `WING_LEDGE` tests. |
 | [Paired upper](../upper_cage.omg) and [lower](../lower_cage.omg) cages | Grip widths, wing cutbacks, center stem, rear shoulders and common plan sections at the parting rim. |
 | [form.omg](form.omg) | Stock for the three recessed controls and [grip core taper](#grip-tooling-and-stock). |
-| [tips.omg](tips.omg) | Select the local edge strips on the three rounded ends before the joint and cavity operations. |
+| [tips.omg](tips.omg) | Fit the common arch rows to the exterior survey and refine the grip ends before forming the joint and cavity. |
 | [loft.omg](loft.omg) | Replace the old cover, keep the tangent loop and connect the matched sections. |
 
 ## Construction
@@ -900,6 +900,72 @@ Its triangle count stayed at 31,734. The base wall bound changed from
 71.154 mm², the blocked centroid count from 2,532 to 2,210. The same
 26 checks still fail. See the [side-action study](../README.md#side-action-study)
 before drawing conclusions about the remaining undercuts.
+
+## Shape the two front arches
+
+The vertical lean checks can pass on a displaced wall. In the drawing
+frame, the old cover stood proud near |X| = 30 and fell short near
+|X| = 44. Changing just the roll on the cover left much of the fault.
+At |X| ≈ 30 the common tangent row is above Y = 31. The lower part of
+the arch comes from the shared master before the top is replaced.
+
+Use the [historical upper](../README.md#face-and-grip-reference)
+from `ee3d767e` in stored millimetres. For a pair (X,Y) take the
+outermost +Z hit at (−X,Y) and (+X,Y). Average the two hits to set a
+symmetric nominal depth. Keep the individual hits for review. Do not
+align this survey by the button holes or move the archive in Y.
+
+1. Fit a line in X at each height. On the inclusive 0.5 mm grid
+   X = 33–41 and Y = 27–35, least squares on the 289 paired means
+   gives Z = −1.57288 − 0.18261 (Y−31) − m (X−37), with
+   m = 0.13911 + 0.00110 (Y−31). The small change in slope matters.
+   An exactly planar trial let the precision pass remove supporting
+   stations. Long diagonals crossed the wall under grazing light.
+2. Take the tangent point at X = 33 on each line. For the arc toward
+   the center grip, use X = 24–29 and Y = 28–36 at the same step.
+   Let d be the displacement in X,Z from the tangent point to the
+   measured pair, and n the unit vector along (m,1). A circle with
+   center along n has radius (d·d)/(2 d·n). A linear fit in Y to the
+   187 radii gives R = 12.603 + 0.06669 (Y−32) mm.
+3. [survey.arch](survey.omg) projects the line along Z and the curved
+   return radially. [tips.align_bends](tips.omg) registers the four
+   upper side rows before forming the cavity. The influence ramps
+   from zero at Y = 24.5 to full at Y = 27. Preserve the shared rim.
+   [section.handle](section.omg) uses the same survey for the end
+   of the fillet and its landing. Carry the roll over four chords near
+   the center grip before reaching the five-chord grip section.
+   A direct three-to-five transition gave a 45° turn on a trial.
+4. Rebuild both shells and check [the anonymous STL](../../review/README.md#front-arch).
+   Recheck parting, stock, openings and closure. Compare reflection
+   stripes across both arches and inspect the exported triangles.
+   The wing entrance still concentrates a highlight at the knuckle.
+
+The table compares the upper exported at `16b6e436` to the fitted
+arch in this study. The wide survey covers all 629 paired means at
+|X| = 28–46, Y = 27–35 on the same grid. The last row compares each
+side directly with its own historical hit. All results are in mm.
+
+| Measurement | Previous | Fitted |
+| --- | ---: | ---: |
+| 6318 peak depth error | 0.852 | 0.175 |
+| 6319 peak chord rise error | 0.187 | 0.134 |
+| Wide survey RMS | 0.433 | 0.117 |
+| Wide survey peak | 0.933 | 0.582 |
+| Individual side RMS | 0.554 | 0.366 |
+
+The wide peak is at |X| = 29, Y = 27, where the wall returns to the
+parting profile. The two historical sides impose a 0.346 mm RMS floor
+on a symmetric surface. The largest individual errors still reach
+1.069 mm on the left and 1.044 mm on the right. These are projected
+depth errors on a processed archive. Obtain independent sections before
+making claims about physical fit. The gauge positions overlap the fit
+region and serve as regression checks.
+
+The upper and lower FCAD counts stay at 31,662 and 22,158 triangles.
+The 17 parting samples, 35° edge limit and pre-existing form limits
+remain in force. The draw problem remains open. In this comparison the
+upper blocked centroid count increased from 2,060 to 2,073 even as the
+other blocked pull count fell from five to four. Keep both reports.
 
 ## Parting through the arches
 
