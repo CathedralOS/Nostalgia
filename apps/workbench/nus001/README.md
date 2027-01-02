@@ -100,6 +100,26 @@ To check the browser upload path, compare the changed rectangles with `mesh_pcb_
 
 ## Verification and performance
 
+### R34 idle and startup measurements
+
+Compared with [R32a](https://github.com/CathedralOS/Nostalgia/tree/6355b86d), R34 keeps the same expanded triangle stream and board image through 20 texture generations. It uses the [shared studio atlas](../common/studio_shell/README.md#choose-the-glyph-atlas) and the [Fabrica partitioner](https://github.com/CathedralOS/Fabrica/pull/359). The [studio builder](../../../consoles/n64/hardware/enclosure/n64_mesh.omg) leaves its source indices available until the workbench chooses interior ranges and packs the GPU buffer once.
+
+| Measurement | R32a | R34 |
+| --- | ---: | ---: |
+| Single HTML file, bytes | 9,379,159 | 8,473,893 |
+| Session, bytes | 149,482,488 | 149,460,960 |
+| Median boot plus GPU activation, ms | 551 | 359 |
+| Observed range, ms | 511–599 | 353–457 |
+| Boot samples under 400 ms | 0/13 | 11/13 |
+| Idle WebGPU submissions per second at 60 Hz | 60 | 0 |
+| CPU startup frames at 640 × 480 | 13 | 1 |
+
+The boot measurements alternate 13 pairs of fresh Node processes using the embedded modules. Each process allocates the session before timing `boot` and `gpu_set_active`. Download, compilation, first paint and GPU setup are outside the timer. R34 includes the Binaryen pass above. The strict startup target remains open.
+
+The idle measurement ran the bundled host and Wasm against a virtual refresh clock with instrumented canvas, GPU and audio endpoints. Over ten quiet seconds after settling, the new page requested no callbacks at 60, 120 or 144 Hz with no pad connected. A drag submitted every offered frame. The 640 × 480 software frames matched across all 1,228,800 bytes. These probes count scheduled work. Measure actual GPU time, power use and game speed on the target device separately.
+
+### Historical measurements
+
 The [revision 25 source](https://github.com/CathedralOS/Nostalgia/commit/e6534fde) includes a 6,426,886 byte WASM module. Its browser bundle was checked by parsing all three WGSL blocks and running the embedded WASM. Across 70 idle ticks the mesh remained at generation 1 with 237,189 vertices and 254,160 triangles. No game was running during this measurement. The CPU, Game Pak and controller simulation downloads contain 11, 9 and 9 bare-board files. The controller archive must match the [headless route tool](../../../tools/n64_routing/README.md) byte for byte.
 
 The [inspection views](view_review.omg) show the formed lead feet and the thermal stack. The [board study](../../../consoles/n64/hardware/board/motherboard_reference.md) lists the differences between these packages and the measured board. The sampled closed views pass, but finer GPU samples on the preceding crown showed the controller PCB past the D-pad. Check those sightlines before excluding internals from a draw. The raw G13 and G14 checks also remain open.
