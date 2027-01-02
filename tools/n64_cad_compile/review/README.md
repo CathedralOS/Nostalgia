@@ -14,6 +14,32 @@ build/trace/n64_deck_trace --ports build/n64_cad_top.stl build/n64_cad_bot.stl
 
 The [port survey](../joybus/aperture.omg) samples the rim of each opening on both finished parts. Inspect the fit to the socket and the errors at the original [measurement stations](../joybus/README.md#register-a-split-opening). Compare the complete converted opening and the reduced exterior separately. The source line reports any mutually incompatible station readings. Exit 0 requires both comparisons for every opening. Exit 1 means a comparison failed. Exit 2 indicates an unreadable, incomplete or missing survey. An assembly can pass the stock and clearance checks and still return 1 here.
 
+## Reproduce the archived port readings
+
+Verify the two measurement tables independently of a finished part. The [replay](port_archive.omg) reads the base64 literals of the [archived case halves](../joybus/README.md#separate-the-exterior-from-generated-wall-stock) exactly, without quotes or trailing newlines. From the Nostalgia root, after building the driver, run
+
+```sh
+dir=$(mktemp -d)
+for half in top bottom
+do
+  git show "465c0294:consoles/n64/hardware/enclosure/assets/n64_console_${half}_asset.omg" |
+    sed -n 's/^    "\([A-Za-z0-9+\/=]*\)"$/\1/p' | tr -d '\n' > "$dir/$half.b64"
+done
+build/trace/n64_deck_trace --verify-ports "$dir/top.b64" "$dir/bottom.b64"
+```
+
+The command checks the SHA-256 digests, preserves the quantized XYZ keys across crease splits, and verifies the supplied source, offset and stitch layout with [Fabrica](https://github.com/CathedralOS/Fabrica/blob/978c9ce/source/geometry/reference/paired_surface.omg). It reuses the [fixture and stations](../joybus/aperture.omg) twice, first with every triangle and then with the verified source range. The source sheets have 392 upper and 319 lower edges incident to more than two triangles. The layout can be verified even though neither input is a reliable solid.
+
+Each line compares 26 positions in order. Indices 0–12 run along the lower lip and 13–25 along the upper. The maximum discrepancy in nanometres describes numerical agreement with the printed table only. Exit 0 requires all 208 readings within the rounding interval of ±0.0005 mm. Exit 1 means a discrepancy, and exit 2 means invalid arguments, input or layout. Success says nothing about the fit of a manufactured case. Run `--ports` separately against the finished STLs.
+
+Run the [station tests](port_archive_test.omg) with `omega build --offline --compare-tests --group PortArchiveTests::run --psi-work-budget 300000000 tools/n64_cad_compile/trace_build.omg`. To check rejection of a swapped or corrupted input on the extracted files, both commands below must return 2.
+
+```sh
+build/trace/n64_deck_trace --verify-ports "$dir/bottom.b64" "$dir/top.b64"
+{ cat "$dir/top.b64" && printf '\n'; } > "$dir/extra-byte.b64"
+build/trace/n64_deck_trace --verify-ports "$dir/extra-byte.b64" "$dir/bottom.b64"
+```
+
 ## Inspect the console grille on an exported STL
 
 Run these checks from the Nostalgia root with the upper shell in assembly
