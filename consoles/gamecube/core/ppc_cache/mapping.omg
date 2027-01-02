@@ -1,0 +1,245 @@
+// MEM1 eligibility for direct chained execution. A single PC can still translate
+// when the entire linear window cannot be used for the fast path.
+use {silicon_ppc}/registers.omg as ppc_regs;
+
+public const PPC_MEM1_SIZE_U32: u32 = 0x0180_0000u32;
+const PPC_MEM1_CHUNK_BYTES: u64 = 0x0080_0000u64;
+
+public data LinearPcTranslation [copy] {
+    case Unmapped;
+    case Mapped(physical_address: u32);
+}
+
+public machine resolve_linear_mem1_pc(
+    cpu: @|ppc_regs|::PpcCoreState,
+    effective_pc: u32
+) -> LinearPcTranslation
+    reaches none
+{
+    let ir_enabled: bool8 = |ppc_regs|::msr_ir_enabled(cpu.msr);
+    let is_user: bool8 = |ppc_regs|::msr_pr_user(cpu.msr);
+    let bat_count: u64 = |ppc_regs|::active_bat_count(cpu);
+    transition {
+        !ir_enabled && (effective_pc < PPC_MEM1_SIZE_U32) -> LinearPcTranslation::Mapped { physical_address: effective_pc },
+        !ir_enabled -> LinearPcTranslation::Unmapped,
+        is_user -> LinearPcTranslation::Unmapped,
+        _ -> search_ibats(cpu, effective_pc, 0u64, bat_count)
+    }
+
+    machine search_ibats(
+        cpu: @|ppc_regs|::PpcCoreState,
+        effective_pc: u32,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> LinearPcTranslation
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> LinearPcTranslation::Unmapped,
+            true -> inspect_ibat(cpu, effective_pc, slot_index, bat_limit)
+        }
+    }
+
+    machine inspect_ibat(
+        cpu: @|ppc_regs|::PpcCoreState,
+        effective_pc: u32,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> LinearPcTranslation
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |ppc_regs|::BatRegister = cpu.ibat[slot_index];
+        let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let matches: bool8 = supervisor_valid && ((effective_pc & upper_mask) == (bat.upper & upper_mask));
+        let protection_bits: u32 = bat.lower & 0x3u32;
+        let physical_address: u32 = (bat.lower & upper_mask) | (effective_pc & (upper_mask ^ 0xFFFF_FFFFu32));
+        transition {
+            !matches -> search_ibats(cpu, effective_pc, slot_index + 1u64, bat_limit),
+            (protection_bits != 0u32) && (physical_address < PPC_MEM1_SIZE_U32) -> LinearPcTranslation::Mapped { physical_address: physical_address },
+            _ -> LinearPcTranslation::Unmapped
+        }
+    }
+}
+
+data BatWindow<'cpu> {
+    entries: @'cpu [|ppc_regs|::BatRegister; 8];
+    instruction: bool8;
+}
+
+data Mapping [copy] {
+    supervisor_valid: bool8;
+    linear: bool8;
+    start: u64;
+    end: u64;
+}
+
+machine inspect(bat: |ppc_regs|::BatRegister, instruction: bool8) -> Mapping reaches none {
+    let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+    let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+    let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+    let bepi: u32 = bat.upper & upper_mask;
+    let brpn: u32 = bat.lower & upper_mask;
+    let bat_size: u64 = ((block_length as u64) +% 1u64) <<% 17u64;
+    let bepi_u64: u64 = bepi as u64;
+    let bat_end: u64 = bepi_u64 +% bat_size;
+    let protection: u32 = bat.lower & 3u32;
+    let permitted: bool8 = match instruction { true -> protection != 0u32, false -> protection == 2u32 };
+    let linear: bool8 = permitted && ((bepi & 0xE000_0000u32) == 0x8000_0000u32) && ((bepi -% 0x8000_0000u32) == brpn);
+    Mapping { supervisor_valid: supervisor_valid, linear: linear, start: bepi_u64, end: bat_end }
+}
+
+// Verify that supervisor DBATs map `[0x8000_0000, 0x8000_0000 + min(mem1_len, 24 MiB))`
+// linearly (`phys == ea - 0x8000_0000`) with full RW (`PP == 2`) and zero non-linear
+// or read-only shadowing BATs, matching `execute_ppc_mem_superblock`'s flat MEM1 model.
+public machine dbats_cover_mem1_linearly(
+    cpu: @|ppc_regs|::PpcCoreState,
+    mem1_length: u64
+) -> bool8
+    reaches none
+{
+    let dr_enabled: bool8 = |ppc_regs|::msr_dr_enabled(cpu.msr);
+    let is_user: bool8 = |ppc_regs|::msr_pr_user(cpu.msr);
+    let window: BatWindow = BatWindow { entries: @cpu.dbat, instruction: false };
+    covers_mem1(@window, mem1_length, |ppc_regs|::active_bat_count(cpu), dr_enabled && !is_user)
+}
+
+// Verify that supervisor IBATs map `[0x8000_0000, 0x8000_0000 + min(mem1_len, 24 MiB))`
+// linearly (`phys == ea - 0x8000_0000`) with executable protection (`PP != 0`) and
+// zero non-linear shadowing IBATs so block-to-block chaining translates PCs in O(1).
+public machine ibats_cover_mem1_linearly(
+    cpu: @|ppc_regs|::PpcCoreState,
+    mem1_length: u64
+) -> bool8
+    reaches none
+{
+    let ir_enabled: bool8 = |ppc_regs|::msr_ir_enabled(cpu.msr);
+    let is_user: bool8 = |ppc_regs|::msr_pr_user(cpu.msr);
+    let window: BatWindow = BatWindow { entries: @cpu.ibat, instruction: true };
+    covers_mem1(@window, mem1_length, |ppc_regs|::active_bat_count(cpu), ir_enabled && !is_user)
+}
+
+machine covers_mem1<'cpu>(window: @BatWindow<'cpu>, mem1_length: u64, bat_count: u64, translation_enabled: bool8) -> bool8
+    requires bat_count <= 8u64
+    reaches none
+{
+    let mem1_cap: u64 = PPC_MEM1_SIZE_U32 as u64;
+    let covered_len: u64 = match mem1_length < mem1_cap {
+        true -> mem1_length,
+        false -> mem1_cap
+    };
+    let mode_ok: bool8 = translation_enabled && covered_len > 0u64;
+    transition mode_ok {
+        false -> false,
+        true -> verify_coverage(window, covered_len, bat_count)
+    }
+
+    machine verify_coverage(
+        window: @BatWindow<'cpu>,
+        covered_len: u64,
+        bat_count: u64
+    ) -> bool8
+        requires covered_len > 0u64 && covered_len <= 0x0180_0000u64 && bat_count <= 8u64
+        reaches none
+    {
+        let no_shadow: bool8 = no_shadowing_mapping(window, 0u64, bat_count);
+        let first_chunk_bytes: u64 = match covered_len < PPC_MEM1_CHUNK_BYTES {
+            true -> covered_len,
+            false -> PPC_MEM1_CHUNK_BYTES
+        };
+        let first_covered: bool8 = no_shadow && covers_span(window, 0x8000_0000u32, first_chunk_bytes, 0u64, bat_count);
+        let first_two_covered: bool8 = match first_covered && (covered_len > PPC_MEM1_CHUNK_BYTES) {
+            false -> first_covered,
+            true ->
+                covers_span(
+                    window,
+                    0x8080_0000u32,
+                    match (covered_len - PPC_MEM1_CHUNK_BYTES) < PPC_MEM1_CHUNK_BYTES {
+                        true -> covered_len - PPC_MEM1_CHUNK_BYTES,
+                        false -> PPC_MEM1_CHUNK_BYTES
+                    },
+                    0u64,
+                    bat_count
+                )
+        };
+        transition first_two_covered && (covered_len >(PPC_MEM1_CHUNK_BYTES *% 2u64)) {
+            false -> first_two_covered,
+            true -> covers_span(window, 0x8100_0000u32, covered_len - (PPC_MEM1_CHUNK_BYTES *% 2u64), 0u64, bat_count)
+        }
+    }
+
+    machine no_shadowing_mapping(
+        window: @BatWindow<'cpu>,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> true,
+            true -> check_one_shadow(window, slot_index, bat_limit)
+        }
+    }
+
+    machine check_one_shadow(
+        window: @BatWindow<'cpu>,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let mapping: Mapping = inspect(window.entries[slot_index], window.instruction);
+        let overlaps_mem1: bool8 = mapping.supervisor_valid && (mapping.start < 0x8180_0000u64) && (mapping.end > 0x8000_0000u64);
+        transition !overlaps_mem1 || mapping.linear {
+            false -> false,
+            true -> no_shadowing_mapping(window, slot_index + 1u64, bat_limit)
+        }
+    }
+
+    machine covers_span(
+        window: @BatWindow<'cpu>,
+        span_start_ea: u32,
+        span_bytes: u64,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> false,
+            true -> inspect_cover(window, span_start_ea, span_bytes, slot_index, bat_limit)
+        }
+    }
+
+    machine inspect_cover(
+        window: @BatWindow<'cpu>,
+        span_start_ea: u32,
+        span_bytes: u64,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let mapping: Mapping = inspect(window.entries[slot_index], window.instruction);
+        let span_start_u64: u64 = span_start_ea as u64;
+        let span_end_u64: u64 = span_start_u64 +% span_bytes;
+        let covers: bool8 = mapping.supervisor_valid && mapping.linear && (mapping.start <= span_start_u64) && (mapping.end >= span_end_u64);
+        transition covers {
+            true -> true,
+            false -> covers_span(window, span_start_ea, span_bytes, slot_index + 1u64, bat_limit)
+        }
+    }
+}

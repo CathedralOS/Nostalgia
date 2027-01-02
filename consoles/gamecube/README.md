@@ -16,6 +16,8 @@ Some retail loaders clear MEM1 with `dcbz` while executing from the same cache l
 
 ## Directory Layout & Entry Points
 
+Follow the [core guide](core/README.md) for board memory, instruction fetch and the PowerPC execution cache.
+
 | Path | Role |
 | --- | --- |
 | [`console.omg`](console.omg) | Top-level `GameCubeConsole` facade: `create_gamecube`, `step_gamecube`, `step_gamecube_quantum_with_cache`, `step_gamecube_cycles_with_cache`, `step_gamecube_quantum_with_tier2`, `step_gamecube_cycles_with_tier2`, `poll_pending_disc_read`, `complete_external_disc_read`, and GX video flushes. |
