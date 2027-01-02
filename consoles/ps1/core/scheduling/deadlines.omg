@@ -1,0 +1,255 @@
+// The runners in console.omg share a hardware deadline and one view of pollable registers.
+use board.omg;
+use {silicon_core}/event_wheel.omg;
+use {silicon_mips}/fast_chain.omg as mips_fast;
+use cdrom/drive.omg as cdrom_drive;
+use bus/dma.omg;
+use gpu/gpu.omg;
+use bus/interrupts.omg;
+use bus/memory_map.omg;
+use io/sio0.omg;
+use spu/spu.omg;
+use bus/timers.omg;
+
+// Compute exact next master cycle where any hardware peripheral or scheduled
+// EventWheel entry can raise an interrupt or alter CPU-visible state.
+public machine next_hardware_horizon<'mem>(
+    console: @|board|::Ps1Console<'mem>,
+    target_cycle: u64
+) -> u64
+    reaches none
+{
+    let event_limit: u64 = match console.event_wheel.count > 0u64 {
+        true -> |event_wheel|::next_horizon::<64u64>(@console.event_wheel, target_cycle),
+        false -> target_cycle
+    };
+    let gpu_event: u64 = |gpu|::next_gpu_event_cycle(@console.board.gpu, @console.board.timers);
+    let graphics_limit: u64 = match gpu_event < event_limit { true -> gpu_event, false -> event_limit };
+    let timer_event: u64 = |timers|::next_timer_event_cycle(@console.board.timers);
+    let timer_limit: u64 = match timer_event < graphics_limit { true -> timer_event, false -> graphics_limit };
+    let disc_event: u64 = |cdrom_drive|::next_cdrom_event_cycle(@console.board.cdrom);
+    let disc_limit: u64 = match disc_event < timer_limit { true -> disc_event, false -> timer_limit };
+    let serial_event: u64 = |sio0|::next_sio0_event_cycle(@console.board.sio0);
+    let serial_limit: u64 = match serial_event < disc_limit { true -> serial_event, false -> disc_limit };
+    let spu_irq_enabled: bool8 = ((console.board.spu.spucnt & 0x0040u16) != 0u16)
+        && ((console.board.spu.spustat & 0x0040u16) == 0u16);
+    let cycles_to_sample: u64 = match console.board.spu.cycle_accum < |spu|::SPU_CYCLES_PER_SAMPLE {
+        true -> |spu|::SPU_CYCLES_PER_SAMPLE - console.board.spu.cycle_accum,
+        false -> 1u64
+    };
+    let audio_event: u64 = match spu_irq_enabled {
+        true -> console.board.spu.last_sync_cycle +% cycles_to_sample,
+        false -> serial_limit
+    };
+    let audio_limit: u64 = match audio_event < serial_limit { true -> audio_event, false -> serial_limit };
+    let spu_dma_event: u64 = match console.board.dma.spu_dma_active {
+        true -> match console.board.dma.spu_dma_next_cycle > 0u64 {
+            true -> console.board.dma.spu_dma_next_cycle,
+            false -> console.cpu.total_cycles +% 1u64
+        },
+        false -> audio_limit
+    };
+    let spu_dma_limit: u64 = match spu_dma_event < audio_limit { true -> spu_dma_event, false -> audio_limit };
+    let mdec_dma_event: u64 = match console.board.dma.mdec_dma_active {
+        true -> match console.board.dma.mdec_dma_next_cycle > 0u64 {
+            true -> console.board.dma.mdec_dma_next_cycle,
+            false -> console.cpu.total_cycles +% 1u64
+        },
+        false -> spu_dma_limit
+    };
+    let mdec_dma_limit: u64 = match mdec_dma_event < spu_dma_limit { true -> mdec_dma_event, false -> spu_dma_limit };
+    let gpu_dma_event: u64 = match console.board.dma.gpu_dma_active {
+        true -> match console.board.dma.gpu_dma_done_cycle > 0u64 {
+            true -> console.board.dma.gpu_dma_done_cycle,
+            false -> console.cpu.total_cycles +% 1u64
+        },
+        false -> mdec_dma_limit
+    };
+    let deadline: u64 = match gpu_dma_event < mdec_dma_limit { true -> gpu_dma_event, false -> mdec_dma_limit };
+    transition deadline <= console.cpu.total_cycles {
+        true -> console.cpu.total_cycles +% 1u64,
+        false -> deadline
+    }
+}
+
+// Fast peripheral sync for mid-frame horizon wakes: defers SPU audio mixing until
+// frame-end, SPU IRQ9, XA/CD-DA decode, or SPU MMIO/DMA4 access (100% bit-exact!).
+public machine sync_horizon_peripherals<'mem>(
+    console: @mutable |board|::Ps1Console<'mem>
+)
+    reaches none
+{
+    let dma_cycles: u64 = console.board.dma_cycles_accumulated;
+    console.board.dma_cycles_accumulated = 0u64;
+    console.cpu.total_cycles = console.cpu.total_cycles +% dma_cycles;
+
+    let target: u64 = console.cpu.total_cycles;
+    _ = |gpu|::sync_gpu(@mutable console.board.gpu, target, @mutable console.board.interrupts, @mutable console.board.timers);
+    |timers|::sync_timers(@mutable console.board.timers, target, @mutable console.board.interrupts);
+    |memory_map|::sync_board_cdrom(@mutable console.board, target);
+    let cd_audio_arrived: bool8 = console.board.cdrom.xa_pending_decode || console.board.cdrom.cdda_pending_decode;
+    let need_spu_now: bool8 = cd_audio_arrived || ((console.board.spu.spucnt & 0x0040u16) != 0u16);
+    match need_spu_now {
+        true -> {
+            |spu|::sync_spu_with_xa_ring(@mutable console.board.spu, target, @mutable console.board.memory.spu_ram[..], @console.board.memory.xa_audio_ring[..], @mutable console.board.memory.audio_ring[..], @mutable console.board.audio_cursor, @mutable console.board.interrupts);
+        },
+        false -> {}
+    };
+    |memory_map|::board_decode_pending_cd_audio(@mutable console.board);
+    match console.board.dma.spu_dma_active {
+        true -> |memory_map|::sync_board_dma_spu(@mutable console.board, target),
+        false -> {}
+    };
+    match console.board.dma.mdec_dma_active {
+        true -> |memory_map|::sync_board_dma_mdec(@mutable console.board, target),
+        false -> {}
+    };
+    match console.board.dma.gpu_dma_active {
+        true -> |memory_map|::sync_board_dma_gpu(@mutable console.board, target),
+        false -> {}
+    };
+    |sio0|::sync_sio0(@mutable console.board.sio0, target, @mutable console.board.interrupts);
+}
+
+public machine finish_slice<'mem>(console: @mutable |board|::Ps1Console<'mem>, horizon: u64, due_event: bool8) -> u64
+    reaches none
+{
+    let hit_horizon: bool8 = console.cpu.total_cycles >= horizon;
+    let should_sync: bool8 = hit_horizon || (console.board.dma_cycles_accumulated > 0u64) || due_event || console.board.sio0.just_armed;
+    match should_sync {
+        true -> {
+            sync_horizon_peripherals(console);
+            console.board.horizon_dirty = true;
+        },
+        false -> {}
+    };
+    transition should_sync || console.board.horizon_dirty { true -> 0u64, false -> horizon }
+}
+
+// Build exact read-only MMIO snapshot + PS1 BIOS TTY watchpoint valid from
+// `console.cpu.total_cycles` up to the next scanline/VBlank/timer/GPU deadline
+// (shared by both Tier 1 `run_ps1_cycles` and Tier 2 `run_ps1_cycles_with_tier2`
+// so both execution tiers observe identical hardware deadlines with zero drift).
+public machine build_ps1_mmio_snapshot<'mem>(
+    console: @|board|::Ps1Console<'mem>
+) -> |mips_fast|::FastMmioSnapshot
+    reaches none
+{
+    let now: u64 = console.cpu.total_cycles;
+    let pal: bool8 = |gpu|::is_pal_mode(@console.board.gpu);
+    let cyc_per_line: u64 = match pal { true -> |gpu|::PAL_CYCLES_PER_SCANLINE, false -> |gpu|::NTSC_CYCLES_PER_SCANLINE };
+    let total_lines: u32 = match pal { true -> |gpu|::PAL_SCANLINES_PER_FRAME, false -> |gpu|::NTSC_SCANLINES_PER_FRAME };
+    let vblank_line: u32 = match pal { true -> |gpu|::PAL_VBLANK_START_LINE, false -> |gpu|::NTSC_VBLANK_START_LINE };
+    let elapsed: u64 = now -| console.board.gpu.last_sync_cycle;
+    let total_cyc: u64 = console.board.gpu.scanline_cycle_accum +% elapsed;
+    let lines: u64 = total_cyc / cyc_per_line;
+    let rem_accum: u64 = total_cyc % cyc_per_line;
+    let cur_l: u32 = console.board.gpu.current_scanline;
+    let eff_l: u32 = cur_l +% ((lines & 0xFFFFu64) as u32);
+    let same_phase: bool8 = (lines < (total_lines as u64))
+        && (eff_l < total_lines)
+        && ((cur_l < vblank_line) == (eff_l < vblank_line));
+    let vres480_i: bool8 = (console.board.gpu.display_mode & 0x24u8) == 0x24u8;
+    let active_odd: bool8 = match vres480_i {
+        true -> console.board.gpu.interlace_odd_field,
+        false -> (eff_l & 1u32) != 0u32
+    };
+    let bit31: bool8 = (eff_l < vblank_line) && active_odd;
+    let gpu_busy_now: bool8 = now < console.board.gpu.busy_until_cycle;
+    let gs_raw: u32 = |gpu|::read_gpustat(@console.board.gpu) & 0x7FFF_FFFFu32;
+    let in_cpu_vram: bool8 = console.board.gpu.gp0_state in |gpu|::Gp0State::CpuToVramTransfer;
+    let ready_bits: u32 = match in_cpu_vram { true -> 0x1000_0000u32, false -> 0x1400_0000u32 };
+    let gs_base: u32 = match gpu_busy_now {
+        true -> gs_raw,
+        false -> gs_raw | ready_bits
+    };
+    let gs_val: u32 = match bit31 { true -> gs_base | 0x8000_0000u32, false -> gs_base };
+    let gs_lines: u64 = match eff_l >= vblank_line {
+        true -> (total_lines -| eff_l) as u64,
+        false -> match vres480_i {
+            true -> (vblank_line -| eff_l) as u64,
+            false -> 1u64
+        }
+    };
+    let gs_raw_rem: u64 = gs_lines *% cyc_per_line;
+    let gs_scan_budget: u64 = match same_phase && (gs_raw_rem > rem_accum) {
+        true -> gs_raw_rem - rem_accum,
+        false -> 0u64
+    };
+    let gs_busy_rem: u64 = match gpu_busy_now {
+        true -> console.board.gpu.busy_until_cycle - now,
+        false -> gs_scan_budget
+    };
+    let gs_budget: u64 = match gs_busy_rem < gs_scan_budget {
+        true -> gs_busy_rem,
+        false -> gs_scan_budget
+    };
+
+    // HBlank-clocked Timer 1 counter (`0x1F80_1110`): exact when synced with GPU & no wrap/IRQ.
+    let t1_mode: u16 = console.board.timers.channels[1u64].mode;
+    let t1_src: u16 = (t1_mode >>% 8u16) & 3u16;
+    let t1_hblank: bool8 = ((t1_src == 1u16) || (t1_src == 3u16))
+        && !console.board.timers.channels[1u64].paused
+        && ((t1_mode & 0x0001u16) == 0u16)
+        && (console.board.timers.last_sync_cycle == console.board.gpu.last_sync_cycle);
+    let t1_reset_tgt: bool8 = (t1_mode & 0x0008u16) != 0u16;
+    let t1_tgt: u64 = console.board.timers.channels[1u64].target as u64;
+    let t1_period: u64 = match t1_reset_tgt {
+        true -> match t1_tgt < 0xFFFFu64 { true -> t1_tgt +% 1u64, false -> 0x1_0000u64 },
+        false -> 0x1_0000u64
+    };
+    let t1_new: u64 = (console.board.timers.channels[1u64].counter as u64) +% lines;
+    let t1_safe: bool8 = same_phase && t1_hblank && (t1_new < t1_period) && (t1_new < 0xFFFFu64) && (cyc_per_line > rem_accum);
+    let t1_budget: u64 = match t1_safe { true -> cyc_per_line - rem_accum, false -> 0u64 };
+
+    // Timer 2 mode (`0x1F80_1124`) & target (`0x1F80_1128`): side-effect-free iff bits 11/12 are 0
+    // and Timer 2 will not hit target or 0x10000 before `t2_mode_budget` cycles from `now`.
+    let t2_ch: |timers|::Ps1TimerChannel = console.board.timers.channels[2u64];
+    let t2_mode_u16: u16 = t2_ch.mode;
+    let t2_flags_clear: bool8 = (t2_mode_u16 & 0x1800u16) == 0u16;
+    let t2_src: u16 = (t2_mode_u16 >>% 8u16) & 3u16;
+    let t2_div: u64 = match (t2_src == 2u16) || (t2_src == 3u16) { true -> 8u64, false -> 1u64 };
+    let t2_elap: u64 = now -| console.board.timers.last_sync_cycle;
+    let t2_sub_tot: u64 = (t2_ch.subcycle_accum as u64) +% t2_elap;
+    let t2_ticks_now: u64 = t2_sub_tot / t2_div;
+    let t2_rem_sub: u64 = t2_sub_tot % t2_div;
+    let t2_old: u64 = t2_ch.counter as u64;
+    let t2_tgt: u64 = t2_ch.target as u64;
+    let t2_raw: u64 = t2_old +% t2_ticks_now;
+    let t2_hit_now: bool8 = (t2_raw >= 0x1_0000u64) || ((t2_tgt > t2_old) && (t2_raw >= t2_tgt));
+    let t2_dt_min: u64 = match (t2_tgt > t2_old) && (t2_tgt < 0x1_0000u64) {
+        true -> t2_tgt -| t2_raw,
+        false -> 0x1_0000u64 -| t2_raw
+    };
+    let t2_mode_budget: u64 = match {
+        !t2_flags_clear -> 0u64,
+        t2_ch.paused -> 0xFFFF_FFFF_FFFF_FFFFu64,
+        t2_hit_now || (t2_dt_min == 0u64) -> 0u64,
+        _ -> (t2_dt_min *% t2_div) -| t2_rem_sub
+    };
+
+    let const_budget: u64 = 0x0000_FFFF_FFFF_FFFFu64;
+    mutable snapshot: |mips_fast|::FastMmioSnapshot = |mips_fast|::empty_mmio_snapshot();
+    // Slot 0: GPUSTAT (highest-frequency polling register -> hits fast_chain's leaf mmio0 fastpath).
+    |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_1814u32, gs_val, gs_budget, false, 2u8);
+    |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_1070u32, |interrupts|::read_i_stat(@console.board.interrupts), const_budget, true, 2u8);
+    |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_1074u32, |interrupts|::read_i_mask(@console.board.interrupts), const_budget, true, 2u8);
+    |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_1110u32, (t1_new & 0xFFFFu64) as u32, t1_budget, true, 2u8);
+    |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_1124u32, t2_mode_u16 as u32, t2_mode_budget, true, 2u8);
+    |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_1128u32, t2_ch.target as u32, const_budget, true, 2u8);
+    let dma_valid: bool8 = (!console.board.dma.spu_dma_active) && (!console.board.dma.mdec_dma_active) && (!console.board.dma.gpu_dma_active);
+    match dma_valid {
+        true -> {
+            |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_10A8u32, console.board.dma.channels[2u64].chcr, const_budget, false, 2u8);
+            |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_10B8u32, console.board.dma.channels[3u64].chcr, const_budget, false, 2u8);
+            |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_10C8u32, console.board.dma.channels[4u64].chcr, const_budget, false, 2u8);
+            |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_10E8u32, console.board.dma.channels[6u64].chcr, const_budget, false, 2u8);
+            |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_10F0u32, console.board.dma.dpcr, const_budget, false, 2u8);
+            |mips_fast|::add_mmio_entry(@mutable snapshot, 0x1F80_10F4u32, |dma|::read_dma_reg_subword(@console.board.dma, 0x74u32, 4u32), const_budget, false, 2u8);
+        },
+        false -> {}
+    };
+    // PS1 BIOS TTY stdout watchpoint (0xA0/0xB0 vector with $t1 == 0x3C or 0x3D).
+    |mips_fast|::set_watch_trap(@mutable snapshot, 0x1FFF_FF00u32, 0u32, 0xFFu32, 0xA0u32, 0xB0u32, 9u8, 0x3Cu32, 0x3Du32);
+    snapshot
+}

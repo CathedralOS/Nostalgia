@@ -2,6 +2,21 @@
 
 Pure, crash-free (`reaches none`, zero `Unsafe`) PlayStation 1 (SCPH-1001 / PU-8) console core, physical peripheral lab, savestate snapshot codec, and Fabrica hardware package migrated from `CathedralOS/Yaroze`.
 
+## CPU scheduling
+
+Start at [console.omg](core/console.omg) for the standard cycle runner,
+Tier 2 host dispatch and Chi handoff. They operate on the same
+[board state](core/board.omg). Each slice processes due events and BIOS
+traps before sampling interrupt lines and choosing a hardware deadline.
+Chi flushes its pending state before entering a BIOS trap.
+
+[Deadlines](core/scheduling/deadlines.omg) determine when the board must
+synchronize and how long CPU polling can reuse an MMIO value.
+The [Tier 1 chain](core/scheduling/chain.omg) runs and lifts cold blocks.
+Its caller determines the retry limit, profiling and when a compiled PC
+must return control to Tier 2 or Chi. Back in the runner, a hardware
+deadline, DMA work, a due event or a newly armed SIO0 forces a sync.
+
 ## Geometry and rasterization
 
 Start at [gte.omg](core/io/gte.omg) for COP2 register access and commands. Follow [transform](https://github.com/CathedralOS/Silicon/blob/main/processors/mips/gte/transform.omg) for vertex and lighting operations, [arithmetic](https://github.com/CathedralOS/Silicon/blob/main/processors/mips/gte/arithmetic.omg) for saturation and flags, and [state](https://github.com/CathedralOS/Silicon/blob/main/processors/mips/gte/state.omg) for the precision cache. The [GPU rasterizer](core/gpu/rasterizer.omg) draws triangles, rectangles and lines.
