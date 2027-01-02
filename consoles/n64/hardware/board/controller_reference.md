@@ -81,7 +81,7 @@ corners and changes mask, stencil and solder wetting requirements.
 | J1 | The socket body extends from Y = 22.4 to 11.5 mm under the board. Its 50 × 10 mm courtyard is on the bottom. Using the source top courtyard in this placement overlaps C13. Preserve tool and land coordinates in either case. |
 | J2 | Contacts 1, 2 and 4 have Ø1 mm drills. Contact 3 is a surface ground termination. F1, F2 and F3 separate cable and local ground, supply and data respectively. Verify part identities and orientation. |
 | J3, J4, J5 | L, R and Z have signal at pin 1, ground at pin 2. J5 rotates −90°. These terminals locate wires. The switch axes have separate mounting datums. |
-| J6 | Pins 1–6 carry XA, VCC, GND, XB, YA, YB. U1 pins 6–9 read XA, XB, YB, YA. |
+| J6 | Pins 1–6 carry XA, VCC, GND, XB, YA, YB. U1 pins 6–9 read XA, XB, YB, YA. See the [unpowered continuity fixture](../../../../tools/n64_mechanics/j6/README.md). |
 | C1, C2, C8 | C1 positive is pin 1. The body center is 1.25 mm to its right. The other two have 7.60 mm pitch. Package heights remain proposals. |
 
 IDs 1–47 preserve the earlier simulation mapping. Here ID 3 is the internal side of

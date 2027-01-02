@@ -16,7 +16,7 @@ Start in [workbench.omg](../workbench.omg) for the host session, media loading, 
 
 ## Qualify the closed view
 
-The [controller board](../../../../consoles/n64/hardware/enclosure/controller/controller_pcba.omg) records a contiguous opaque index span from the first U1 triangle through the last [J1 spring](../../../../consoles/n64/hardware/enclosure/controller/socket/assembly.omg). Vertex compaction preserves index order. The [boot partition](../workbench.omg) places this span at the end of the internal opaque range. Part IDs and transforms stay intact. The substrate, switch electrodes and J1 guides stay in view. Small key openings and near-grazing surfaces can expose samples even with the shell assembled.
+The [controller board](../../../../consoles/n64/hardware/enclosure/controller/controller_pcba.omg) records a contiguous opaque index span from the first [J6 wire](../../../../tools/n64_mechanics/j6/README.md) triangle through the last [J1 spring](../../../../consoles/n64/hardware/enclosure/controller/socket/assembly.omg). Vertex compaction preserves index order. The [boot partition](../workbench.omg) places this span at the end of the internal opaque range. Part IDs and transforms stay intact. The substrate, switch electrodes and J1 guides stay in view. Small key openings and near-grazing surfaces can expose samples even with the shell assembled.
 
 [closed_hero](scene.omg) shortens only the colour draw in WebGPU and WebGL 2. A control input, camera change, workbench, X-ray, cutaway or opened assembly restores the full count. The shadow pass always draws both ranges in full. Use the matching Fabrica host when bundling. The desktop, picking, inspections and exports retain the complete geometry.
 
