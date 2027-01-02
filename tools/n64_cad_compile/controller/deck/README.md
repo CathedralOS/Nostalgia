@@ -829,6 +829,50 @@ grip roots and portions of the lower wings still need attention.
 Inspect the complete pull report, local wall thickness, mass and
 shrinkage before tool design.
 
+### Tall wing return behind the controls
+
+The rear part of each outer wing had a reverse taper on the cavity face.
+The reinforced seam dropped back to the nominal skin over a nearly upright
+wall. At Z = −37 mm the upper core widened by 0.26 mm in a 0.50 mm step
+away from its mouth. The lower widened by 0.15 mm. Keep the archive-based
+exterior and change the runout of the reinforcement inside the shell.
+
+[Form](form.omg) blends the side-grip taper into the wing over |X| = 64…70 mm.
+The shoulder turns in sooner than the handle. Give it a 4 mm reach and
+7.5 mm runout, with a slope of 0.12 on the steep upper wall and 0.05
+below. Ease back to the handle profile over Z = −23…−8 mm. Cut the blend
+weight by a third below the rolled deck land. Carrying the full bead
+through that turn folded an offset face on the trial part.
+
+[WING_CORE](../feature_checks.omg) tests each finished core at integer
+Z = −42…−34 mm. Starting outside at X = ±85 mm, cast inwards every
+0.5 mm from Y = 23.5 to 26.5 on top and 20.5 to 17.5 below. Require
+all 252 first wall spans to contain the 1.8 mm nominal skin in this
+direction. The exit into the cavity must retreat by at least tan(1°)
+per millimetre away from the lip. The prior part passed `GRIP_CORE`
+and failed this independent check. These sections leave the lap and
+the curved ends of the return to the full draw survey.
+
+Run [qualification](../../qualification/README.md) on each version.
+The `shadow-*.json` areas are projected sums over opposing triangle
+pairs, including overlaps. Independent shadows can cover the same point.
+
+| Shell | Prior mm² | Revised mm² | Prior blocked centroids | Revised blocked centroids |
+| --- | ---: | ---: | ---: | ---: |
+| Upper | 168.962 | 111.084 | 2,748 | 2,532 |
+| Lower | 155.423 | 109.142 | 3,370 | 3,214 |
+
+Both shells gain 717 mm³ in total, about 0.75 g at 1.04 g/cm³. Keeping
+the full grip length under the shoulder cost 0.98 g for a similar area.
+The sampled lower PCB edge clearance bound fell from 1.095 to 1.055 mm.
+The fraction below one degree rose from 15.13 to 15.23% on top and from
+18.39 to 18.46% below. Sampled pull blocks changed from 7 to 4 above
+and 3 to 4 below. The stratified wall samples also move. The new lower
+ABS witness at X = −5.70, Z = 74.00 mm reads 1.158 mm and both witness
+triangles are unchanged in the prior STL. All 506 check outcomes remain
+unchanged. The brow, shoulder interface, arches and raised rear marking
+still obstruct straight pull. Resolve or tool these features separately.
+
 ## Parting through the arches
 
 The common elevation grid in [controller_compile.omg](../../controller_compile.omg)
