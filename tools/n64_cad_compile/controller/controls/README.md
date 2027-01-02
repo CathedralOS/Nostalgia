@@ -35,6 +35,8 @@ The [C engraving](legends.omg) sits in the upper deck between four 9.80 mm bores
 
 The front recess, raised word and engraved C use the common +Y pull on their separate inclined lands. [Fabrica's oblique die](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/engrave.omg) adjusts travel to preserve normal depth. In the 3.80 mm trial drawn along local normals, the three markings had 36, 95 and 33 blocked faces in +Y and −Y. Check 5207 counts both obstructions and insufficient draft for each marking after all cuts and cleanup.
 
+[Checks 5208–5209](../../qualification/README.md) also test every tagged triangle along one proposed die direction. In the R44 exports, 1,285 front faces clear +Y and 1,666 rear faces clear −Z with one degree of signed draft. The same rear marks can still trap the Y pull. A separate rear slide would need its own stock, motion and shutoff checks.
+
 The labels are cuts into the body. A and B use closed counters and each arrow follows its switch direction. The Start tooling cuts 0.19 mm into the roof, the other keys 0.27 mm. The shoulder pair uses the same [drafted tooling](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/README.md#drafted-markings) at 0.30 mm. Each cut must reduce material and preserve topology. Use the three `face` views to review the edge transitions. Small engravings need a separate process resolution check.
 
 ## Stick joint
