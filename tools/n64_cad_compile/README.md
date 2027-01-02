@@ -58,21 +58,14 @@ trial=$(mktemp -d)
 mkdir "$trial/build"
 (cd "$trial" && "$compiler" all)
 installed=consoles/n64/hardware/enclosure/assets
-find "$installed" -type f -name 'n64_*_asset.omg' -exec basename {} \; | sort > "$trial/installed"
-find "$trial/build" -type f -name 'n64_*_asset.omg' -exec basename {} \; | sort > "$trial/generated"
-test -s "$trial/installed"
-diff -u "$trial/installed" "$trial/generated"
-while read -r name
-do
-    dst=$(find "$installed" -type f -name "$name")
-    cmp "$trial/build/$name" "$dst"
-done < "$trial/installed"
+(cd ../Fabrica && omega build --offline --build-dir build/verify-files source/platform/headless/report/files/build.omg)
+../Fabrica/build/verify-files/verify_files "$installed" "$trial/build" n64_ _asset.omg
 printf 'Inspected parts in %s/build\n' "$trial"
 ```
 
 `console` rebuilds the seated front plate, its print transfer, both RF shields, the spreader, [rear ports and power fit gauge](console/rear/README.md), the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, the [expansion cover, rocker, cradle and torsion pin](console/expansion/README.md), both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. `harness` exports the laid-out cable and plug. Run it after installing the new FCAD assets so the seating checks use the delivered parts. The compiler exports binary STL and faceted solid STEP. Most parts also supply a runtime FCAD module. The four heat slugs, clamp post and unloaded J1 contact retain the packed geometry check and both physical files. Their workbench counterparts already use the common stock or the loaded spring model, so the compiler writes no duplicate Omega module for them. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
 
-Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
+The [Fabrica file verifier](https://github.com/CathedralOS/Fabrica/tree/main/source/platform/headless/report/files) compares unique basenames across the installed subdirectories and flat generated directory. It rejects missing, extra, duplicate, changed and aliased files. Use an independent clean generation even when no dimensions have changed. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
 For a rejected [accessory receiver](controller/pak_bay.omg), read the
 first `CONTROLLER_FAILED` reason and the preceding `PakSocket` result.
