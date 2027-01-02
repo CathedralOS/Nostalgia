@@ -80,7 +80,7 @@ corners and changes mask, stencil and solder wetting requirements.
 | [U1](layout/controller/cnt_nus.omg) | The 64 land centers retain the 3 µm shift at pins 17–19. Pins 50 and 51 both use D5. Pins 22 and 23 share the internal data net. Pin 60 has C3 to ground. |
 | J1 | The socket body extends from Y = 22.4 to 11.5 mm under the board. Its 50 × 10 mm courtyard is on the bottom. Using the source top courtyard in this placement overlaps C13. Preserve tool and land coordinates in either case. |
 | J2 | Contacts 1, 2 and 4 have Ø1 mm drills. Contact 3 is a surface ground termination. F1, F2 and F3 separate cable and local ground, supply and data respectively. Verify part identities and orientation. |
-| J3, J4, J5 | L, R and Z have signal at pin 1, ground at pin 2. J5 rotates −90°. These terminals locate wires. The switch axes have separate mounting datums. |
+| J3, J4, J5 | L, R and Z have signal at pin 1, ground at pin 2. J5 rotates −90°. [Direct wire terminals](layout/controller/leads.omg) retain plated drills and mask openings, with no package height, paste or BOM part. Locate the switches and solder envelopes separately. |
 | J6 | Pins 1–6 carry XA, VCC, GND, XB, YA, YB. U1 pins 6–9 read XA, XB, YB, YA. See the [unpowered continuity fixture](../../../../tools/n64_mechanics/j6/README.md). |
 | C1, C2, C8 | C1 positive is pin 1. The body center is 1.25 mm to its right. The other two have 7.60 mm pitch. Package heights remain proposals. |
 

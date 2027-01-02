@@ -89,9 +89,9 @@ Run `n64_cad_compile qualify` for the paired shells and the [routed controller b
 
 | Checks | Model | Limiting nominal gap | Gap with allowances |
 | --- | --- | --- | --- |
-| 5180, 5181 | 44 body boxes for 43 parts. Use the switch skirt diameter across each dome. Split J1 into its lower guide and wider wings. | C1 to upper shell 1.0782 mm | J4 to upper shell 0.3371 mm, J1 to lower shell 1.25 mm |
-| 5182, 5183 | 58 terminals sized to the full land, including offset slots. J1 tails extend above the board to the [terminal plane](../../../../consoles/n64/hardware/enclosure/controller/socket/fit.omg). Other leads assume a 1.50 mm maximum trimmed length below the board. | J6 pin 5 to lower shell 0.7361 mm | J3 pin 2 to lower shell 0.3000 mm |
-| 5184, 5185 | 131 surface lands, 35 µm high | Lower shell 4.3392 mm | Lower shell 3.8570 mm |
+| 5180, 5181 | 41 body boxes for 40 populated positions. Three of the 43 footprints are [direct wires](../../../../consoles/n64/hardware/board/layout/controller/leads.omg). Use the switch skirt diameter across each dome. Split J1 into its lower guide and wider wings. | Lower shell 1.60 mm | Lower shell 1.25 mm |
+| 5182, 5183 | 58 terminals sized to the full land, including offset slots. J1 tails extend above the board to the [terminal plane](../../../../consoles/n64/hardware/enclosure/controller/socket/fit.omg). Allow the J3–J5 wire ends 0.60 mm above the board. Retain the full 1.50 mm below the board for all leads except J1. | Lower shell 3.4781 mm | Lower shell 3.0860 mm |
+| 5184, 5185 | 131 surface lands, 35 µm high | Lower shell 1.60 mm | Lower shell 1.25 mm |
 
 For each expanded projection, start with the same in-plane errors as 5171, bound the displacement at all four corners under rotation and translation on H2/H7, then allow another 0.10 mm per side for placement. Increase upper heights by 0.45 mm for board displacement, stock and component placement, and lower depths by 0.35 mm without stock variation. The full box study assumes straight closure around the seated PCB. Leads outside the land, solder fillets, pad lift, board flex, wires and the path to that seat need separate inspection. Confirm package dimensions on the actual parts. The independent switch sweep tests stem and pill overlap, not membrane force.
 

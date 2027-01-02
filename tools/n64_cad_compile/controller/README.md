@@ -111,6 +111,8 @@ centre of the carrier. Inspect both floor sections at X = 0.319 ± 24.50
 for a 2.40 ± 0.02 mm wall. The rear wall must clear the retainer ears
 and the finger scoop must open through the mouth.
 
+During [planar reduction](https://github.com/CathedralOS/Fabrica/tree/main/source/platform/headless/solid), keep new spans on the stock and final lower below 22 mm. The earlier reduction bridged both corner rolls with a 35.08 mm diagonal on a 2.40 mm wall. The finished outline stayed in place, but the end normals influenced most of the passage. Check both the smoothness report and the section through the physical throat.
+
 The inner cut must break through to the board cavity. Its original
 17.20 mm top left a membrane at X = −11.846, Z = −45.774, only
 0.01 mm thick. The revised cutter reaches Y = 18.70 mm.
