@@ -212,6 +212,8 @@ Run `n64_inspect inserts` in a clean writable folder. The [exporter](inserts.omg
 | `p4-insulator` | 6 | Insulating guides in the removable power plug |
 | `p4-sleeve` | 6 | Square-bore sleeves in the guides |
 
+Run `n64_inspect p7-free` to export another twelve STL and STEP pairs under `p7-free-01` to `p7-free-12`. These replace the seated leaves in a withdrawn plug at the same plug datum. Keep the housing and compare the clamped tail before moving the whole plug. The viewer instances one welded seated shape and moves it rigidly with the cable, including in exploded views. Use the [A/V spring study](../../consoles/n64/hardware/enclosure/console/rear/README.md) for loads and motion. Run the [regressions](edge/av_test.omg) with `--group AVLeafTests::run`.
+
 The viewer and export use the same [formed stock](../../consoles/n64/hardware/enclosure/console/rear_contacts.omg). Export rejects open, degenerate or topologically inconsistent pieces. Inspect the metal as inserts within overmould envelopes. Do not subtract the entire insert from a housing and assume it will retain the metal. The assembly lacks fixation hardware for the six anchor positions, as well as a measured spring law, contact pressure, production fits and electrical qualification. Keep the [board and mating trials](../../consoles/n64/hardware/board/supply.md) unpowered.
 
 ## Inspect the plotted copper

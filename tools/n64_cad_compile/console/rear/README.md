@@ -7,6 +7,7 @@
 | Change a mounting axis | [Case datums](../../../../consoles/n64/hardware/enclosure/console/nus001_datums.omg), [drill stations](../../../../consoles/n64/hardware/board/layout/rear_terminals.omg) |
 | Adjust a rib, sill, split or window | [Rear wall](../rear.omg), [shield trim](../shields.omg) |
 | Adjust removable hardware | [Stepped power tray and closure](../brick.omg), [both jack and plug profiles](housing.omg) |
+| Review the A/V plug leaves | [Load and support assumptions](../../../../consoles/n64/hardware/enclosure/console/rear/README.md), [finished lane checks](p7.omg) |
 | Check an insertion | [Solid checks](fit.omg), [contact stock](../../../../consoles/n64/hardware/enclosure/console/rear_contacts.omg), [runtime registration](../../../../consoles/n64/hardware/enclosure/console/rear_io.omg) |
 | Regenerate or export | [Compiler and manifest](../../README.md#regenerate-and-inspect) |
 
