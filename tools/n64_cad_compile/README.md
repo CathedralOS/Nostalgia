@@ -70,7 +70,7 @@ omega build --offline --build-dir build/mechanical-export apps/workbench/nus001/
 build/mechanical-export/nus001_export build/prototype
 ```
 
-Use a fresh directory. Read `parts.json` only after exit code 0. Its individual assembly-coordinate STLs correspond to the following compiler files. The print mask `nus001_jewel.svg` shares its origin with the [front plate](console/apron/README.md). The console-only 3MF rotates to Z up and lays the halves out as separate objects. Inspect the build plate size in the slicer and move the objects to separate beds when needed.
+Use a fresh directory. Read `parts.json` only after exit code 0. The STL names correspond to the compiler files below. The two [front shoes](../../consoles/n64/hardware/enclosure/console/README.md#front-foot-and-lower-band) share one local solid. Add each XYZ vector from `translations_um` (divided by 1000 for mm) to install it on the bench in assembly coordinates. The print mask `nus001_jewel.svg` shares its origin with the [front plate](console/apron/README.md). The console-only 3MF rotates to Z up and lays the halves out as separate objects. Inspect the build plate size in the slicer and move the objects to separate beds when needed.
 
 | Manifest stem | Compiler STEP stem | Compiler STL stem |
 | --- | --- | --- |
@@ -81,6 +81,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus001_av_jack, nus001_av_plug | n64_av_jack, n64_av_plug | n64_av_jack, n64_av_plug |
 | nus001_psu_jack, nus002_gauge_collar | n64_psu_jack, n64_psu_plug | n64_psu_jack, n64_psu_plug |
 | nus001_ext_cover | n64_ext_cover | n64_ext_cover |
+| nus001_shoe | n64_shoe | n64_shoe |
 | nus001_ports_{12,34} | n64_ports_{12,34} | n64_ports_{12,34} |
 | nus001_pins_{12,34} | n64_p{1…4}_{1…3} | n64_pins_{12,34} |
 | nus001_guide, nus001_dust_leaf | n64_guide, n64_dust_leaf | n64_guide, n64_dust_leaf |

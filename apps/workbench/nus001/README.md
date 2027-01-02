@@ -35,7 +35,7 @@ omega build --offline --build-dir build/nus001/export apps/workbench/nus001/expo
 build/nus001/export/nus001_export build/nus001/prototypes
 ```
 
-The [export CLI](export_cli.omg) writes individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, the controller D-pad, L/R shoulders, stick, pivot, upper and lower bearing parts, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
+The [export CLI](export_cli.omg) writes individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, a pair of front shoes (one local part with two translations in the manifest), the controller D-pad, L/R shoulders, stick, pivot, upper and lower bearing parts, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
 
 The keyed Game Pak uses [front artwork and a rear safety label](../../../tools/n64_cad_compile/cartridge/README.md#fit-the-cartridge-labels). Keep `trial_front.svg` and `trial_rear.svg` registered with their matching `_die.svg` files. Each sheet is 64 × 56 mm including trim space. Never connect to a retail console or apply power.
 
