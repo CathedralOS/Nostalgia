@@ -36,7 +36,7 @@ The proposed assembly couples a clear PMMA elbow to a separate neutral grey diff
 
 1. Polish the clear intake, outlet and 45° miter. Leave the reflecting surface exposed to dry air. Keep adhesive and optical grease off the miter.
 2. Insert the 3.60 × 2.35 mm outlet tongue into the diffuser socket from within the assembly. The 3.00 mm engagement leaves 0.15 mm each side for perimeter bonding and a 0.20 mm dry gap across the output window. Fixture both parts parallel during cure. The compiler checks the 4 mm insertion and requires at least 0.10 mm surface separation.
-3. Install the CPU board and five of its screws. Leave the front centre screw out. Lower the bonded pair into the **bottom** shell, 6 mm back from its seat, then slide it along +Z. The 8.10 × 2.12 mm nose fits an 8.80 × 2.80 mm aperture at Y = 21.5 mm. Use removable pressure-sensitive pads at the two 13.60 mm wide flange ends. The proposed clearance is 0.260–0.267 mm at 32 stations. The former 14.4 mm flange could foul the post at X = 12 mm during insertion.
+3. Install the CPU board and five of its screws. Leave the front centre screw out. Lower the bonded pair into the **bottom** shell, 6 mm back from its seat, then slide it along +Z. The 10.00 × 1.82 mm nose fits an 11.20 × 2.35 mm elliptical throat at Y = 20.85 mm. Use removable pressure-sensitive strips across the 13.60 × 4.40 mm flange above and below the opening. The nominal gap is 0.279–0.293 mm at 32 stations across |X| = 0.45–2.85 and 1.40–1.85 mm from the centre height. The former 14.4 mm flange could foul the post at X = 12 mm during insertion.
 4. Install the last centre screw from above, then lower the upper shell. The compiler checks 16 mm of descent followed by 6 mm of insertion, the last 16 mm of shell closure, head envelopes and the roofs of all top-side footprints over the swept region. Nominally the intake sits 0.45 mm above D1. Confirm the gap and diffuser projection with the actual PCB, tape and solder stack.
 5. For service, open the shell and remove that centre screw first. Release the pads, slide the indicator back 6 mm and lift it away before removing the board. The exploded view illustrates this order locally. Other parts separate for inspection without a complete collision-checked teardown sequence.
 
@@ -49,6 +49,24 @@ The [console pose](../../../../consoles/n64/hardware/enclosure/n64_mesh.omg) mov
 The optical check traces 25 rays from five positions on D1 through the finished clear solid. It uses refractive indices of 1.00 for air and 1.49 for PMMA. At the dry miter the critical angle is about 42.2°. The lowest sampled margin in sin² incidence above the critical value is 0.037. Each ray must cross the receiving window, with an axial projection through the front opening. Diffusion, spectral losses, angular distribution, flux and brightness remain unverified. The scene approximates clear PMMA by the glass material and the diffusely transmitting ruby output by a solid colour. Emission tracks the power switch on D1 and on the diffuser while assembled. This display state does not simulate optical transport.
 
 Check adhesive compatibility, crazing, cure shrinkage, mold release, tolerances, heat, shock and lifetime on physical stock. The part geometry and optical test are engineering proposals.
+
+### Window sections
+
+On the [archived lower](https://github.com/CathedralOS/Nostalgia/blob/465c0294/consoles/n64/hardware/enclosure/assets/n64_console_bottom_asset.omg), cast along Z ahead of Z = 73. Keep the first and last Y with no material on a 0.05 mm grid. The empty interval bounds the clear opening through the whole wall. The asymmetry includes coarse, uncalibrated facets. Preserve the separate readings.
+
+| Absolute X (mm) | Left clear Y (mm) | Right clear Y (mm) |
+| ---: | ---: | ---: |
+| 0 | 19.70–21.80 | 19.70–21.80 |
+| 2.4 | 19.60–21.45 | 20.00–22.10 |
+| 4.0 | 19.80–21.20 | 20.30–21.75 |
+| 4.8 | 20.35–21.10 | 20.45–21.25 |
+| 5.2 | 20.60–21.00 | 20.55–21.05 |
+
+The outer rim in a separate frontal view spans about 76 × 19 pixels at a port width of about 142 pixels. With a nominal 21.6 mm rim this suggests roughly 11.6 × 2.9 mm. Perspective, port variant, pixel selection and the uncertain inner edge limit this estimate. The previous 8.8 mm rounded rectangle was too short, flat through the middle and 0.65 mm higher. Use a [common ellipse](light_pipe.omg) at 48 angular stations for the bore, lead, diffuser and flange. The break starts at Z = 91.70. The front surface at Z ≈ 92.10–92.14 leaves an opening of about 12.0 × 3.2 mm. The left and right limits on the archived opening do not establish the bevel angle.
+
+The [finished check](optical_fit.omg) takes the first entering face in each direction from inside the cut at Z = 90.40. Compare both sides with the bilateral mean centres and half heights above. Require less than 0.20 mm centre error and 0.25 mm half-height error. At Y = 20.75 require each half-width to be 5.2–5.8 mm here and 5.7–6.3 mm at Z = 92.06, gaining 0.25–0.55 mm. The old aperture fails even though its own guide passes optical and insertion checks. These thresholds are design comparisons. Recheck the rendered rim, including the powered and disconnected states, and measure a donor before specifying tolerances.
+
+The first 6 mm high mounting flange reached the 0.12 mm insertion limit at 5.975 mm of travel. The 4.40 mm high flange with upper and lower bonding strips reaches the full 6.00 mm. The final surface separation bound is 0.257 mm. Keep the strips off the nose and verify bond strength, peel access and local compression on the actual materials.
 
 ## Front pedestals
 
