@@ -1,4 +1,6 @@
 // Hardware-exact RDP span pixel evaluator (8-bit cvgmask, cvarray derivatives, rgba_correct, z_correct, tcdiv_persp, LOD).
+use rdp/blender/cycle.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use rdp/blender/fallback.omg;
 use rdp/blender.omg;
 use rdp/combiner.omg;
@@ -312,7 +314,45 @@ public machine constant_span(
         true -> smaller(smaller(right_edges[0], right_edges[1]), smaller(right_edges[2], right_edges[3])) >> 3i32,
         false -> -1i32
     };
-    fill(rdp, rdram, hidden, blend_setup, config, pipe, column, count, result.pixel, lower, upper);
+    // For a constant RGBA16 span the two matrix dithers repeat every
+    // four columns. Noise and partial coverage still use the pixel pipe.
+    let enabled: bool8 = valid && count >= 8i32 && column < 4096i32 && rdp.color_format == 0u8 && blend_setup.color_size == 2u8
+        && (blend_setup.rgb_dither_sel & 3u32) != 2u32 && (rdp.color_addr & 1u32) == 0u32;
+    // Compute the interior as an ascending interval even for reverse
+    // spans. Leave the prefix and suffix in traversal order. The fully
+    // covered stores are independent and update the same pipe fields.
+    let low: i32 = match config.flip { true -> column, false -> column -% count +% 1i32 };
+    let high: i32 = low +% count;
+    let begin: i32 = larger(low, lower +% 1i32);
+    let end: i32 = smaller(high, upper);
+    let initial: u32 = match begin >= 0i32 { true -> begin as u32, false -> 0u32 };
+    let address: u64 = ((rdp.color_addr as u64) +% (((config.y *% rdp.color_width +% initial) as u64) *% 2u64)) & 0x7f_ffffu64;
+    let skip: u64 = (0u64 -% address) & 7u64;
+    let offset: u64 = address +% skip;
+    let aligned: i32 = begin +% ((skip >> 1u64) as i32);
+    let width: i32 = (end -% aligned) & -4i32;
+    let size: u64 = match width >= 8i32 && width <= 4096i32 { true -> (width as u64) *% 2u64, false -> 0u64 };
+    let stop: u64 = offset +% size;
+    let ready: bool8 = enabled && low >= 0i32 && high <= 4096i32 && aligned >= low && aligned < end && size != 0u64
+        && stop <= 0x80_0000u64 && stop <= rdram.length && (stop >> 3u64) <= hidden.length;
+    let prefix: i32 = match config.flip { true -> aligned -% low, false -> high -% aligned -% width };
+    let middle: i32 = match ready && prefix >= 0i32 && aligned >= 0i32 && width >= 8i32 {
+        true -> {
+            match prefix > 0i32 {
+                true -> fill(rdp, rdram, hidden, blend_setup, config, pipe, column, prefix, result.pixel, lower, upper),
+                false -> {}
+            };
+            let written: i32 = interior(rdp, rdram, hidden, blend_setup, pipe, aligned as u32, config.y, result.pixel, offset, width);
+            prefix +% written
+        },
+        false -> 0i32
+    };
+    let remaining: i32 = count -% middle;
+    let next: i32 = match config.flip { true -> column +% middle, false -> column -% middle };
+    match remaining > 0i32 {
+        true -> fill(rdp, rdram, hidden, blend_setup, config, pipe, next, remaining, result.pixel, lower, upper),
+        false -> {}
+    };
 
     machine smaller(first: i32, second: i32) -> i32 reaches none {
         transition first < second { true -> first, false -> second }
@@ -354,6 +394,65 @@ public machine constant_span(
         transition left > 1i32 {
             true -> fill(rdp, rdram, hidden, blend_setup, config, pipe, next, left - 1i32, color, lower, upper),
             false -> {}
+        }
+    }
+}
+// The caller excludes noise and clipping. Full coverage always resolves
+// to seven here. Its high bit is the color word LSB and its two low
+// bits invert to zero in hidden memory. Four pixels replace one byte.
+machine interior(
+    rdp: @|registers|::RdpState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    bs: @|blender|::BlenderSetup,
+    pipe: @mutable |blender|::SpanPipeState,
+    first: u32,
+    y: u32,
+    color: |registers|::Rgba8,
+    offset: u64,
+    count: i32
+) -> i32
+    requires count >= 8i32
+    reaches none
+{
+    let memory: |registers|::Rgba8 = |registers|::Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0xE0u8 };
+    pipe.prev_mem_c = memory;
+    pipe.prev_raw_dz = 15u8;
+    let dy: u32 = match rdp.scissor_field { true -> y >> 1u32, false -> y };
+    let chosen: |registers|::Rgba8 = |cycle|::select_bl_clr(bs.p0, color, memory, bs.blend_c, bs.fog_c);
+    let mode: u32 = bs.rgb_dither_sel;
+    let pattern: u64 = pixel(chosen, first, dy, mode) | (pixel(chosen, first +% 1u32, dy, mode) <<% 16u64)
+        | (pixel(chosen, first +% 2u32, dy, mode) <<% 32u64) | (pixel(chosen, first +% 3u32, dy, mode) <<% 48u64);
+    stamp(rdram, hidden, offset, pattern, 0i32, count)
+
+    machine pixel(chosen: |registers|::Rgba8, x: u32, y: u32, mode: u32) -> u64
+        reaches none
+    {
+        let threshold: u32 = |registers|::rdp_dither_val_3bit(mode, x, y, 0u32);
+        let red: u64 = |registers|::rdp_dither_channel_8(chosen.r, mode, threshold) as u64;
+        let green: u64 = |registers|::rdp_dither_channel_8(chosen.g, mode, threshold) as u64;
+        let blue: u64 = |registers|::rdp_dither_channel_8(chosen.b, mode, threshold) as u64;
+        let word: u64 = ((red & 248u64) <<% 8u64) | ((green & 248u64) <<% 3u64) | ((blue & 248u64) >> 2u64) | 1u64;
+        ((word & 255u64) <<% 8u64) | (word >> 8u64)
+    }
+
+    machine stamp(rdram: @mutable [u8], hidden: @mutable [u8], offset: u64, pattern: u64, done: i32, count: i32) -> i32
+        requires done >= 0i32 && done <= count
+        terminates by count - done
+        reaches none
+    {
+        let slot: u64 = offset >> 3u64;
+        let next: i32 = match count - done >= 4i32 && offset <= 0x7ffff8u64 && rdram.length >= 8u64 && offset <= rdram.length - 8u64 && slot < hidden.length {
+            true -> {
+                |bytes|::store_u64_le(rdram, offset, pattern);
+                hidden[slot] = 0u8;
+                done + 4i32
+            },
+            false -> done
+        };
+        transition next > done && next <= count {
+            true -> stamp(rdram, hidden, offset +% 8u64, pattern, next, count),
+            false -> done
         }
     }
 }
