@@ -39,11 +39,17 @@ Across 60 front STL measurements at insets of 0.05, 0.125 and 0.25 mm, the RMS d
 
 Run the [prototype exporter](../../../apps/workbench/nus001/export_cli.omg) to make `trial_front.svg`, `trial_rear.svg` and the matching `_die.svg` cutting silhouettes. Both sides use the same 64 × 56 mm sheet frame for print and cut. Print the [artwork](../../../consoles/n64/hardware/manufacturing/trial_print.omg) at 100% from the outward face. Cut along the die perimeter once. The [mesh](../../../consoles/n64/hardware/enclosure/peripherals/nus01_film.omg) mounts the same runs against the two seats and reverses the rear frame so the text reads from behind. Verify registration, adhesion and edge lift with actual stock.
 
-Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **DO NOT POWER** identification label directly on the flat floors. Total film, print and adhesive thickness is 0.14. The front blank is 55.60 wide from Y 46.90 to the Y 100.30 crown, with R158.10 top and R1.80 corners. The rear is 60.20 × 29.20 about Y 61.00 with R1.10 corners. Both centre on X 0.
+The [unlabelled donor](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/assets/sc64_finished_example.jpg) shows the lip in front of a bare pocket. Use the two published shell STLs in the mouth registration above. At Y = 97, 98 and 99, sample outwards on the front at 0.05 mm pitch. The last X on the 8.80 mm plane is 26.10, 21.35 and 15.05. The previous pocket gave 28.35, 27.75 and 24.75 on its plane, despite following the bend of the cartridge roof.
+
+Use R115 at the cut mouth with a Y = 100.25 peak and tangent R3.20 shoulders. Check the centre and both sides at the donor stations on the [finished pocket](laminate.omg). Each must reach the support plane 0.15 below the donor edge and the outside wall 0.45 above it. The rectangular print field moves 2 mm down the face to fit the new arc. The printed runs keep their original dimensions and colours. All measurements include the 0.14 mm blank only where stated.
+
+Two departures remain intentional. The donor's 0.20 recess would leave just 0.06 between the film and the passing door. Preserve at least 0.15 on both sides. Its rear recess is about 82 wide from Y ≈ 42 to 82. Keep our 62 × 31 rear trial bed clear of the vertical flutes and the warning text within its existing cut. Neither donor label identifies a retail tooling revision.
+
+Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **DO NOT POWER** identification label directly on the flat floors. Total film, print and adhesive thickness is 0.14. The front blank is 55.60 wide from Y 44.40 to the Y 99.35 crown, with R114.10 top and R2.30 corners. The rear is 60.20 × 29.20 about Y 61.00 with R1.10 corners. Both centre on X 0.
 
 | Side | Bed Z | Exposed Z | Flat land at CAD edges | Flat land at full radii | Door plane clearance |
 |---|---:|---:|---:|---:|---:|
-| Front | −27.20 | −27.06 | 0.631 | 0.627 | 0.160 |
+| Front | −27.20 | −27.06 | 0.627 | 0.625 | 0.160 |
 | Rear | −43.80 | −43.94 | 0.646 | 0.637 | 0.160 |
 
 Read both `LAMINATE` lines from the cartridge compiler. [The check](laminate.omg) verifies centre seating, extracts every directed boundary edge of the finished bed and checks the inward half-planes against both the CAD vertices and independently calculated die radii. Each must retain at least 0.60 of flat land, including corners. Every triangle above the bed must also clear the label laterally. A blank cut to the pocket mouth overruns the floor blend.
