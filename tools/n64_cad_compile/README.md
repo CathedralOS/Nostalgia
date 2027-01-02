@@ -19,6 +19,7 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | Change the Game Pak housing | [Cartridge compiler, fit and evidence](cartridge/README.md) |
 | Change the Game Pak guide or dust doors | [cartridge_guide.omg](console/cartridge_guide.omg), [door extrusion](../../consoles/n64/hardware/enclosure/peripherals/nus01_door.omg) |
 | Change the trident housing | [controller_compile.omg](controller_compile.omg), [shape, mating and gauges](controller/README.md) |
+| Measure the clear projection through console openings | [Exported STL](review/README.md#inspect-the-console-grille-on-an-exported-stl), [observations](console/grille_reference.omg), [cutters and gauges](console/grille.omg) |
 | Test a finished STL for premature deck termination | [Regression procedure](review/README.md), [build](trace_build.omg), [measurements](qualification/shape/deck_trace.omg) |
 | Qualify a controller build or submit physical readings | [Inspection procedure](qualification/README.md), [driver](qualification/run.omg) |
 | Probe a cross-section | [axial.omg](axial.omg), [mechanical regression tests](../n64_mechanics/README.md) |
