@@ -1,0 +1,150 @@
+// Tier 1 runs cold blocks until a hardware deadline or a compiled entry.
+// The normal runner profiles lifts. Tier 2 and Chi regain control at their own PCs.
+use board.omg;
+use scheduling/deadlines.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_mips}/fast_chain.omg as mips_fast;
+use {silicon_mips}/registers.omg as mips_regs;
+use {silicon_mips}/tier2_emitter.omg as mips_t2;
+use chi_cluster_hook.omg as chi_cl_hook;
+use tier2_host.omg;
+use io/gte.omg;
+
+public data Caller<'table> [copy] {
+    case Standard;
+    case Tier2(table: @'table |tier2_host|::Ps1Tier2Table);
+    case Chi(table: @'table |chi_cl_hook|::Ps1ChiClusterTable);
+}
+
+public machine interrupt_pending<'mem>(console: @|board|::Ps1Console<'mem>, irqs: |pins|::InterruptLines) -> bool8
+    reaches none
+{
+    let ip2: u32 = match irqs.irq_asserted { true -> |mips_regs|::CAUSE_IP2, false -> 0u32 };
+    let pending_ip: u32 = (console.cpu.cop0_cause & |mips_regs|::CAUSE_IP_SW_MASK) | ip2;
+    let irq_pending: bool8 = ((console.cpu.cop0_sr & |mips_regs|::SR_IEC) != 0u32)
+        && ((pending_ip & console.cpu.cop0_sr & |mips_regs|::SR_IM_MASK) != 0u32);
+    irq_pending
+}
+
+public machine run<'mem, 'table>(
+    console: @mutable |board|::Ps1Console<'mem>,
+    caller: Caller<'table>,
+    horizon: u64,
+    ops_budget: u64
+) -> u64 reaches none {
+    let can_chain: bool8 = !console.cpu.halted && !console.cpu.in_delay_slot
+        && !console.cpu.cop0_irq_delay
+        && !console.cpu.icache_stale
+        && ((console.cpu.cop0_dcic & 0x0380_0000u32) == 0u32)
+        && !|mips_regs|::is_cache_isolated(@console.cpu);
+    let chi: bool8 = caller in Caller::Chi;
+    let chi_ready: bool8 = !chi || ((console.cpu.total_cycles < horizon) && ((console.cpu.pc & 0x1FFF_FF00u32) != 0u32));
+    let retries: u64 = match chi { true -> 4u64, false -> 8u64 };
+    transition can_chain && chi_ready {
+        true -> execute(console, caller, horizon, ops_budget, 0u64, retries),
+        false -> 0u64
+    }
+
+    machine execute(
+        console: @mutable |board|::Ps1Console<'mem>,
+        caller: Caller<'table>,
+        horizon: u64,
+        ops_budget: u64,
+        ops_done: u64,
+        lift_retries: u64
+    ) -> u64
+        terminates by lift_retries
+        reaches none
+    {
+        let snapshot: |mips_fast|::FastMmioSnapshot = |deadlines|::build_ps1_mmio_snapshot(@$console);
+        let result: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
+            console.board.memory.tier1_cache[..],
+            @mutable console.board.code_pages,
+            @mutable console.cpu,
+            @mutable console.gte,
+            @mutable console.board.memory.main_ram[..],
+            @mutable console.board.memory.scratchpad[..],
+            console.board.memory.bios[..],
+            snapshot,
+            horizon,
+            ops_budget,
+            !console.hle.enabled
+        );
+        console.tier1_blocks_executed = console.tier1_blocks_executed +% result.blocks_executed;
+        console.tier1_ops_executed = console.tier1_ops_executed +% result.ops_executed;
+        console.tier1_ff_cycles = console.tier1_ff_cycles +% result.ff_cycles;
+        let compiled_entry: bool8 = match caller {
+            Caller::Standard -> {
+                console.tier1_chain_calls = console.tier1_chain_calls +% 1u64;
+                false
+            },
+            Caller::Tier2 { table } -> |tier2_host|::is_active_ps1_tier2_pc(table, console.cpu.pc),
+            Caller::Chi { table } -> |chi_cl_hook|::is_active_ps1_chi_pc(table, console.cpu.pc)
+        };
+        let total_done: u64 = ops_done +% result.ops_executed;
+        let remaining_ops: u64 = match result.ops_executed <= ops_budget { true -> ops_budget - result.ops_executed, false -> 0u64 };
+        transition result.need_lift && !compiled_entry && (remaining_ops > 0u64) && (lift_retries > 0u64) {
+            false -> total_done,
+            true -> lift_then_resume(console, caller, horizon, remaining_ops, total_done, lift_retries - 1u64)
+        }
+    }
+
+    machine lift_then_resume(
+        console: @mutable |board|::Ps1Console<'mem>,
+        caller: Caller<'table>,
+        horizon: u64,
+        ops_budget: u64,
+        ops_done: u64,
+        next_retries: u64
+    ) -> u64
+        terminates by next_retries
+        reaches none
+    {
+        let pc: u32 = console.cpu.pc;
+        match (caller in Caller::Standard) && console.profile_hot_pcs {
+            true -> |mips_t2|::record_hot_pc(@mutable console.hot_profiler, pc),
+            false -> {}
+        };
+        let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
+            @mutable console.board.memory.tier1_cache[..],
+            @mutable console.board.code_pages,
+            console.board.memory.main_ram[..],
+            console.board.memory.bios[..],
+            pc,
+            !console.hle.enabled
+        );
+        transition lift {
+            |mips_fast|::FastLiftResult::Lifted { op_count } -> populate_and_resume(console, caller, pc, op_count, horizon, ops_budget, ops_done, next_retries),
+            |mips_fast|::FastLiftResult::CacheFull -> flush_and_stop(console, ops_done),
+            |mips_fast|::FastLiftResult::Empty -> ops_done
+        }
+    }
+
+    machine populate_and_resume(
+        console: @mutable |board|::Ps1Console<'mem>,
+        caller: Caller<'table>,
+        pc: u32,
+        op_count: u64,
+        horizon: u64,
+        ops_budget: u64,
+        ops_done: u64,
+        next_retries: u64
+    ) -> u64
+        terminates by next_retries
+        reaches none
+    {
+        let cached_ram: bool8 = (pc < 0xA000_0000u32) && ((pc & 0x7FE0_0000u32) == 0u32);
+        match !(caller in Caller::Chi) || cached_ram {
+            true -> |mips_regs|::icache_populate_ram_block(@mutable console.cpu, console.board.memory.main_ram[..], pc, op_count),
+            false -> {}
+        };
+        execute(console, caller, horizon, ops_budget, ops_done, next_retries)
+    }
+
+    machine flush_and_stop(console: @mutable |board|::Ps1Console<'mem>, ops_done: u64) -> u64 reaches none {
+        |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+        |code_gen|::invalidate_all_code_pages::<512u64>(@mutable console.board.code_pages);
+        ops_done
+    }
+}
