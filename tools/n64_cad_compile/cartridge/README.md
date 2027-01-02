@@ -6,6 +6,7 @@ Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 
 |---|---|
 | Change the capsule, roof, grooves or label pockets | [Body and tools](body.omg) |
 | Check die cut, adhesive support and door clearance | [Laminate checks](laminate.omg), [stock and pocket outlines](../../../consoles/n64/hardware/manufacturing/trial_stock.omg) |
+| Check the installed lip against both archived surfaces | [Opening measurements](opening.omg) and [limits](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) |
 | Check insertion through the roof and guide | [Chute and withdrawal](chute.omg), [guide and hinge travel](../console/cartridge_guide.omg) |
 | Inspect the CPU J1 spring, toe and insertion sweep | [Terminal checks](terminals.omg), [mating dimensions and evidence](../../../consoles/n64/hardware/enclosure/console/edge/README.md) |
 | Move the screw seats or change the probes | [Assembly and release checks](assembly.omg) |
@@ -68,10 +69,10 @@ Use [`n64_inspect loaded`](../../n64_mechanics/README.md) and compare both insta
 
 | View | Landmark RMS | Columns | Model crest | Model base | Excess height |
 |---|---:|---|---|---|---:|
-| [Evan-Amos](../console/controls/README.md), `loaded-unplugged.png`, 1600 × 859 | 7.56 px | 1270–1300 every 10 | 21–23 px above | 8 px above | 13–15 px |
-| [Second camera](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp), `alternate.png`, 800 × 800 | 1.55 px | 410–430 and 565–575 every 5 | 0–1 px below | 8–9 px below | 8–9 px |
+| [Evan-Amos](../console/controls/README.md), `loaded-unplugged.png`, 1600 × 859 | 7.56 px | 1270–1300 every 10 | 21–23 px above | 12–13 px above | 8–10 px |
+| [Second camera](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp), `alternate.png`, 800 × 800 | 1.55 px | 410–430 and 565–575 every 5 | 0–1 px below | 6–8 px below | 6–8 px |
 
-Both views still show too much exposed height. The base moves in opposite directions between the registrations. The [guide floor](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) already ends 0.25 mm below the lip. Measure board height, J1 seating depth and front deck height together on hardware before moving the assembly.
+Before the throat revision the same columns showed 13–15 px of excess height in the Evan-Amos view and 8–9 px in the second view. Both views still show too much exposed height. The base moves in opposite directions between the registrations. The [guide floor](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) already ends 0.25 mm below the lip. Measure board height, J1 seating depth and front deck height together on hardware before moving the assembly.
 
 ## Seated and split views
 

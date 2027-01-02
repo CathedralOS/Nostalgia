@@ -44,13 +44,13 @@ For a plan cross-check, collect both transverse crossings within U ±12.5 at V �
 
 ## Rear approach to each control
 
-The two thumb recesses in the [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) and this [second view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp) end near the shoulder. The long fade of the former design followed the moving cap. The new [roof field](../../../../consoles/n64/hardware/enclosure/console/n64_console_surface.omg) rounds each approach from its own fixed housing centre. A circular pocket rises continuously from its centre, then rounds into the deck on a 1.25 mm radius. The sag is 2.00 mm across a 9.50 mm radial run. The end of the straight portion is 17.10 mm behind the housing centre. Confirm these design choices on a measured case before tooling.
+The two thumb recesses in the [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg) and this [second view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp) end near the shoulder. The long fade of the former design followed the moving cap. The new [roof field](../../../../consoles/n64/hardware/enclosure/console/n64_console_surface.omg) rounds each approach from its own fixed housing centre. A circular pocket rises continuously from its centre, then rounds into the deck on a 1.25 mm radius. The radial run is 9.50 mm. Use a 1.96 mm sag at POWER and 1.74 mm at RESET. End the straight rails 17.10 mm behind the POWER housing centre and 18.20 mm behind RESET. Confirm these design choices on a measured case before tooling.
 
 In the original survey frame above, compare the uppermost Y of each exported FCAD to the [archived Top conversion](https://github.com/CathedralOS/Nostalgia/blob/465c0294/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) in the existing assembly frame. Sample every 2 mm across U = −10…10 and V = 20…30 for POWER or 16…30 for RESET. Reducing the exterior sag from 2.23 to 2.06 mm lowered the RMS difference from 0.320 to 0.275 mm on POWER and 0.539 to 0.472 mm on RESET. A second grid offset 1 mm on both axes within the same bounds improved from 0.308 to 0.267 mm and 0.560 to 0.489 mm. Peak vertical differences on that former design were 0.726 and 1.101 mm respectively. The archive is a reduced mesh. These heights include deck camber and guide registration errors. They do not establish the original tooling depth.
 
 The upper transition to the pitched wing originally started at |X| = 44 mm near the control noses. This lowered the surrounding roof too early. Start it at 60 mm and finish at 76 mm in front, keeping the existing 60…81 mm interval at Z ≤ 21 and interpolating over 20 mm in Z. To check this choice, use U −13…13 every 1 mm at V = −21, −19, 30, 32 and 34, plus U ±13 at V −16…26 every 2 mm. Across those 179 exterior sites per side, RMS for POWER and RESET changed from 0.235 and 0.351 to 0.167 and 0.216 mm.
 
-The [preceding export](https://github.com/CathedralOS/Nostalgia/blob/5c77bc7f/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) used the 2.06 mm sag. Keep the survey frame and sample locations fixed across both exports. The new guide reaches farther back at POWER, where vertical RMS increases despite lower peaks. The mechanical profile bounds still apply.
+The [pre-axial export](https://github.com/CathedralOS/Nostalgia/blob/5c77bc7f/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) used the 2.06 mm sag. Keep the survey frame and sample locations fixed across both exports. The first axial guide (2.00 mm sag and 17.10 mm rails on both sides) reached farther back at POWER, increasing vertical RMS despite lower peaks. The mechanical profile bounds still apply.
 
 | Approach | Points | Prior RMS / peak | Revised RMS / peak |
 | --- | --- | --- | --- |
@@ -58,6 +58,24 @@ The [preceding export](https://github.com/CathedralOS/Nostalgia/blob/5c77bc7f/co
 | POWER offset grid | 50 | 0.267 / 0.669 mm | 0.334 / 0.652 mm |
 | RESET | 88 | 0.472 / 1.101 mm | 0.298 / 0.743 mm |
 | RESET offset grid | 70 | 0.489 / 1.061 mm | 0.303 / 0.715 mm |
+
+### Compare the end turns
+
+The two openings have different lengths. Giving them identical rails put the strongest return on RESET 1.625 mm forward of its witness even though the drawing checks passed. Use the axial housing frames above. Take the uppermost Y in mm and keep each side fixed to its assembly coordinates. Compare the direct conversion with the anonymous `n64_cad_top.stl` export. Round the sampled heights to 0.001 mm.
+
+* On the centreline find the greatest height above a 4 mm chord. Use centres at V = 20…30 every 0.125 mm. Compare Z at this bend and the peak slope angle over a 1 mm chord at the same centres. These slopes include the pitch of the deck.
+* At U = −12…12 every 2 mm, use V = 18…29 for POWER and V = 16…29 for RESET every 1 mm. These grids avoid the open guide and bearing floors. At each witness use [Fabrica proximity](https://github.com/CathedralOS/Fabrica/blob/9870c1e/source/geometry/solid_kernel/relations/proximity.omg) to find the unsigned 3D distance from the archived point to the closest finished triangle. Require a valid result on the exterior. The smallest Y component of the selected normals was above 0.79 in both exports.
+
+| Control | Form | Bend Z, mm | Peak angle | Height above chord, mm | Distance RMS / peak, mm |
+|---|---|---:|---:|---:|---|
+| POWER | Direct conversion | 29.950 | 14.9° | 0.210 | — |
+| POWER | First axial | 29.575 | 24.9° | 0.362 | 0.272 / 0.639 |
+| POWER | Revised | 29.575 | 24.5° | 0.355 | 0.261 / 0.607 |
+| RESET | Direct conversion | 30.100 | 15.8° | 0.230 | — |
+| RESET | First axial | 31.725 | 24.6° | 0.359 | 0.271 / 0.709 |
+| RESET | Revised | 30.600 | 22.0° | 0.313 | 0.237 / 0.544 |
+
+The revision shortens the POWER depth slightly and moves the RESET bend toward the shoulder. Both turns still rise more abruptly than the archived sections. Preserving the switch clearance checks constrains reductions in depth. For example, on the current POWER rail a 1.90 mm sag gives about 1.33 mm drop at V = 22.25, below the 1.35 mm minimum. Survey a complete original with the buttons removed before changing these limits.
 
 For a photographic cross-check, project the old deck on a 1 mm grid in the canted guide frame. Measure from the rear detent, 3.50 mm behind the housing centre for POWER and coincident for RESET. For each row compare the green channel to the row 34 mm back at the same offsets from −15 through +15 mm. Take the largest absolute change among the 31 samples, in 8-bit counts.
 
@@ -68,11 +86,11 @@ For a photographic cross-check, project the old deck on a 1 mm grid in the cante
 
 Treat those changes as clues about the extent of the feature. They also depend on the camera and lighting. Landmark RMS was 9.37 px in the first frame and 2.00 px at 800 × 800 in the second fit. The resulting station uncertainty is several millimetres. Reprojecting the first photo on the earlier quintic roof moves the POWER contrast at 22 mm from 24 to 3 counts without changing a pixel of the source. Neither image establishes pocket depth.
 
-Run `n64_cad_compile console` and inspect both `ramp` records. Probe 0.95 and 4.95 mm behind the opening, preserving the previous offsets from the rear edge. The former 15 mm station lies 0.20 mm inside the longer crown opening. Require drops of 1.70…2.50 mm and 1.35…2.20 mm respectively. The return is now checked in the fixed housing frame on both sides. Require 0.20–1.20 mm drop at 25 mm and recovery to within 0.25 mm at 27.50 mm and at the old POWER probe 25 mm beyond the detent. At the new 27.50 mm probe the [previous roof](https://github.com/CathedralOS/Nostalgia/blob/1a35b45c/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) retained 0.954 mm at POWER and 0.367 mm at RESET. Both failed recovery. The two drops are within 0.001 mm of zero at 27.50 mm.
+Run `n64_cad_compile console` and inspect both `ramp` records. Probe 0.95 and 4.95 mm behind the opening, preserving the previous offsets from the rear edge. The former 15 mm station lies 0.20 mm inside the longer crown opening. Require drops of 1.70…2.50 mm and 1.35…2.20 mm respectively. The return is now checked in the fixed housing frame on both sides. Require 0.20–1.20 mm drop at 25 mm and recovery to within 0.25 mm at 27.50 mm and at the old POWER probe 25 mm beyond the detent. At the new 27.50 mm probe the [previous roof](https://github.com/CathedralOS/Nostalgia/blob/1a35b45c/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) retained 0.954 mm at POWER and 0.367 mm at RESET. Both failed recovery. At 27.50 mm the revised drops are 0.000 mm on POWER and 0.017 mm on RESET.
 
 A second check measures **where the side steepens**. At a fixed 19 mm behind each guide centre, measure height above the bottom of the pocket after subtracting the surrounding camber. On each side the first 4 mm must rise by more than 0.25 mm. From 7 to 9 mm the rise must exceed 0.62 mm and beat the rise from 5 to 7 mm by more than 0.04 mm. These bounds distinguish the intended form. They are design checks pending measurement.
 
-The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The four sections now rise 0.365–0.367 mm at the centre, 0.557–0.559 mm from 5 to 7 mm and 0.752 mm from 7 to 9 mm.
+The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The four sections now rise 0.317–0.359 mm at the centre, 0.483–0.548 mm from 5 to 7 mm and 0.654–0.737 mm from 7 to 9 mm.
 
 The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 4.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The full blank has a 1.825 mm separation bound before machining.
 
@@ -83,15 +101,15 @@ A height-based split before offsetting folded the POWER cavity at X −54.12, Y 
 Run `n64_cad_compile console` and inspect the following records for **both** controls. Coordinates in mm use the new axial housing frame, with U toward +X and V rearward. All tolerances compare the solid to the proposed design.
 
 - `relief` checks every upper face whose centroid is within |U| ≤ 10.50 and V = 0…28. Require height error below 0.030 mm and inclination error at most 3° against the local field gradient. Evaluate the gradient by centred differences at ±0.005 mm. A centroid sample cannot bound departure everywhere inside a face.
-- `rim` requires a mesh edge within 0.020 mm of each of 641 points along the 64.045 mm U, including the rail ends. Use `n64_deck_trace --rims build/n64_cad_top.stl` for the same check on the exported upper. The four-pass height refinement in [R31](https://github.com/CathedralOS/Nostalgia/tree/af03198e) met the old height and slope limits but passed only 0 POWER and 4 RESET stations. Both new tracks pass all 641. These are discrete distances to nearby edges, not a proof of continuity or a survey of an original console.
+- `rim` requires a mesh edge within 0.020 mm of each of 641 points along the U, including the rail ends. Its length is 64.045 mm for POWER and 66.245 mm for RESET. Use `n64_deck_trace --rims build/n64_cad_top.stl` for the same check on the exported upper. The four-pass height refinement in [R31](https://github.com/CathedralOS/Nostalgia/tree/af03198e) met the old height and slope limits but passed only 0 POWER and 4 RESET stations. Both new tracks pass all 641. These are discrete distances to nearby edges, not a proof of continuity or a survey of an original console.
 - `opening` uses 96 circular and 32 straight wall samples at Y = 51 mm, above the 50.15 mm seat and below the lowest approach. Use the drawing in [rim_check](rim_check.omg) and require a nearest triangle within 0.020 mm at every sample. A 7.5° chord on an 8.70 mm radius loses 0.01863 mm. The [former seats](https://github.com/CathedralOS/Nostalgia/blob/5c77bc7f/tools/n64_cad_compile/console/controls/guides.omg) used a narrower guide and splayed axes. The earlier 4° STL missed by 1.088 and 1.094 mm. Both axial openings peak at 0.019 mm on STL readback.
 - `ramp` measures finished Y sections at 41 transverse positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.075 mm departure at each of the 656 samples per control.
 - `lip` makes the same height and stock checks at 176 additional finished sites per control. Take |U| = 8.90, 9.40, 9.90 and 10.40 on both sides of the aperture, retaining the initial 0.20 mm offset from the new wall, and V = 2.25…18 in 0.75 mm steps. Compare 132 transverse chord angles with the corresponding angles of the design. The maximum difference must be below atan(0.075 / 0.50).
 
 | Control | Peak blank angle | Peak rear error | Min rear Y span | Peak lip error | Min lip Y span | Peak lip angle error |
 | --- | --- | --- | --- | --- | --- | --- |
-| POWER | 1.86° | 0.030 mm | 2.174 mm | 0.007 mm | 2.178 mm | 0.82° |
-| RESET | 2.19° | 0.014 mm | 2.173 mm | 0.008 mm | 2.179 mm | 0.88° |
+| POWER | 1.82° | 0.030 mm | 2.180 mm | 0.008 mm | 2.180 mm | 0.87° |
+| RESET | 1.98° | 0.012 mm | 2.185 mm | 0.011 mm | 2.187 mm | 1.29° |
 
 Slope and change of slope describe the recess after subtracting deck camber. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
 
