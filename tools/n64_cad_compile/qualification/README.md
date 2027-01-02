@@ -26,6 +26,7 @@ build/n64-compiler/n64_cad_compile verify
 - `references` checks [the raw paired targets](shape/README.md#check-the-targets-before-fitting-a-symmetric-part) before allocating the CAD workspace. It writes no files. Exit 0 means no conflict detected, 1 means conflicting targets, and 2 means invalid input. The archived deck currently returns 1. Both qualification modes print the same comparison and proceed with the original checks when targets conflict.
 - `qualify [sheet]` exits 0 when it writes a complete report, including failed or unresolved checks.
 - `verify [sheet]` writes the same report and exits 1 with `QUALIFICATION_BLOCKED` unless all obligations are proven and a donor is identified. A single measured article remains sampled. The current prototype is expected to block.
+- Both check the length and SHA-256 of the pinned KiCad and STEP references before writing any part. A missing or changed file prints `QUALIFICATION_INPUT_INVALID` and its path. The report binds the same bytes read at startup. Existing output files may belong to an older run.
 - Both exit 2 on bad input, compilation or output errors. Keep the original measurement log outside `build/`. Discard outputs from an unsuccessful execution.
 - `controller` and `all` still compile geometry without the qualification phase. No checking code or report buffers run in the emulator.
 
