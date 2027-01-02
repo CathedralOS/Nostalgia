@@ -111,6 +111,19 @@ centre of the carrier. Inspect both floor sections at X = 0.319 ± 24.50
 for a 2.40 ± 0.02 mm wall. The rear wall must clear the retainer ears
 and the finger scoop must open through the mouth.
 
+The outer wall continues past the PCB-side stock limit Y = 16.70 to
+Y = 20.43, 0.38 mm short of the retention ears. A separate
+[opposing tool](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/README.md#make-an-opposing-die-for-a-housing)
+removes the extension toward the PCB before union. It spans the full
+X width, with the rear cutting edge at D = 71.30 mm at Y = 16.70,
+opening to D = 73 mm at Y = 21.70 on axis. Each station follows the
+crown, with 15.25 mm and 15.50 mm bow on the full tool width.
+The 7.40 mm outer corner radius rolls the section into the existing
+shoulder stock. This retains the front throat and
+flanks. A single inclined end section changed screw stock and opened
+two unintended passages. Check the [finished transfer](../qualification/shape/README.md#receiver-wall-at-the-cord-seat)
+across both sides of the cord.
+
 During [planar reduction](https://github.com/CathedralOS/Fabrica/tree/main/source/platform/headless/solid), keep new spans on the stock and final lower below 22 mm. The earlier reduction bridged both corner rolls with a 35.08 mm diagonal on a 2.40 mm wall. The finished outline stayed in place, but the end normals influenced most of the passage. Check both the smoothness report and the section through the physical throat.
 
 The inner cut must break through to the board cavity. Its original

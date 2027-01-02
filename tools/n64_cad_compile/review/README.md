@@ -335,3 +335,18 @@ The SHA-256 prefix identifies the reviewed STL. The revised upper also reaches 7
 For the five stations, measure the archived upper as in [metrology.omg](../qualification/shape/metrology.omg). At each fixed Z take the largest outward X over all Y, separately for the left and right. Preserve the original asymmetry. The historical scan derivative supplied some design inputs and has no calibrated uncertainty.
 
 The default standalone exit code covers the front and return traces. It prints the archived rim residuals separately. Full qualification records them under code 6307 with a 0.65 mm regression limit. The revised upper still exceeds that limit by a wide margin. At Z = −27 the left and right rims project 2.387 and 2.466 mm farther out than the archived profiles. Verify these widths and corner sections on independently registered hardware.
+
+## Inspect the accessory wall on the finished lower
+
+Supply only the NUS-005 lower housing in its assembly frame. Keep the
+controller in millimetres. This check has no adjustable alignment.
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+build/trace/n64_deck_trace --receiver build/n64_ctrl_lower.stl
+```
+
+The [same section test](../qualification/shape/receiver.omg) also runs
+in the CAD compiler. Read the worst absolute error, RMS error, reverse step
+and maximum half-millimetre fall in `RECEIVER_WALL`. An incomplete section
+or an out-of-bounds measurement exits 1. A malformed STL exits 2.

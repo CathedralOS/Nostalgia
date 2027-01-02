@@ -10,6 +10,7 @@ Start from the model that will be exported. Y is up and positive Z points toward
 | Do both sides belong to one control surface? | [deck.omg](deck.omg) | Orientation, common component, continuous seam and anchor coverage |
 | Where does the step disappear? | [deck_trace.omg](deck_trace.omg) | Continuous drop on front rails and curvature on side returns, independent of labels |
 | Does the palm rise into each arch? | [roots.omg](roots.omg) | 234 vertical sections, worst station and bounded trial from independent variations |
+| Is the receiver continuous at the cord seat? | [receiver.omg](receiver.omg) | Finished rear sections in assembly coordinates and 32 registered supports |
 | Is the offset locally folded? | [separation.omg](separation.omg) | Unresolved pairs on the upper, lower, rocker and machining blank |
 | How far does the model depart from the archive? | [metrology.omg](metrology.omg) | Fixed sections and projected silhouettes in the original coordinate system |
 
@@ -105,3 +106,35 @@ before interpreting those failures. In R42 the left deck peak is
 3.198 mm and its RMS is 2.193 mm. The inconsistency alone cannot
 explain those errors. Retain the separate checks of the finished
 edges, gaps, thickness and motion.
+
+## Receiver wall at the cord seat
+
+Use the [screw registration](../../pak/README.md#register-the-opening) on the archived
+`ee3d767e` lower. At X = −26, −23, −16, −8, 8, 16, 23 and 26 mm, keep the
+outermost depth D = −Z at Y = 15, 16.75, 19 and 20.5 mm. These 32 supports
+avoid the central cord and both end pockets of the identification field.
+Keep both hands. The archive is an uncalibrated shape comparison.
+
+On the **finished** lower, `RECEIVER_WALL` checks every half millimetre
+from |X| = 6 through 26. Continue to |X| = 31.25 in 0.125 mm steps
+on both corner rolls, stopping before the shoulder openings. Read
+the outermost D at 45 stations on each of these 166 rails from
+Y = 20.5 down to 15 in eighth-millimetre steps. Missing hits fail.
+Limit the 32 absolute residuals to 0.80 mm maximum and 0.60 mm RMS.
+Separately limit the drop over any 0.5 mm to 0.30 mm and recovery
+from any prior minimum to 0.005 mm. These are local design limits for
+the transition into the cord seat. The archive itself has a small
+0.119 mm reversal near X = 6 that would trap a straight tool.
+
+The original Y = 16.70 cut-off passed the flank and accessory checks.
+Replaying its binary STL gives 3.474 mm peak error at X = 8, 1.724 mm
+RMS, 1.702 mm recovery at X = 17 and 0.935 mm drop. The continued
+wall gives 0.667 mm peak, 0.451 mm RMS, zero recovery and 0.260 mm
+drop. The end rolls matter. A flat inner tool left a 0.930 mm reverse
+step at X = 30.125. Following the crown left 0.592 mm at X = 31.125,
+Y = 20.375. Increasing the corner radii through the complete upper
+run carries the end section inside the shell. Changing only the
+last three radii left −0.064 mm of signed clearance and failed the
+full-contour draft check. Inspect the [Pak and cord views](../../../n64_mechanics/README.md)
+as well. This local test does not certify release at the grommet,
+the recessed lettering or the rest of the housing.

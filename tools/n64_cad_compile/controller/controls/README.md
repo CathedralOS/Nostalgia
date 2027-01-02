@@ -238,6 +238,13 @@ shows the placement between finger scoop and cable bore and the longer recessed 
 Its proportions inform the nominal 49 × 7.1 mm field. The product uses its own single
 line of lettering. Dimensions, draft and finish are design choices pending a tool trial.
 
+The registered end pockets near |X| = 23 span approximately Y = 8–14 mm.
+The field centre moves from Y = 1.10 to 10.70 mm to match this placement.
+Above the bore floor the uncut blank is solid. Before cutting the pocket,
+take the back of the full section there. On the finished lower, cast from
+outside along +Z and require a complete inward and outward crossing for
+the first wall at every witness.
+
 Twenty-five measured sections carry the field across the crown, with 0.33 mm nominal
 depth in the middle and 0.68 mm at the two ends. The letters use the same −Z draw
 and follow local secant slopes. [Fabrica's positive dies](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/README.md#drafted-markings)
