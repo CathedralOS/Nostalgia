@@ -21,6 +21,12 @@ Require exit code zero and `N64_CAD_COMPILE_OK`. Keep the case halves with the m
 | Export order and master selection | [publish.omg](publish.omg) |
 | Runtime placement | [joybus_pair.omg](../../../consoles/n64/hardware/enclosure/peripherals/joybus_pair.omg) |
 
+## Thumb roll metrology
+
+[The handpiece profile](../../../consoles/n64/hardware/enclosure/peripherals/n64_plug_solid.omg) follows each 7.5° outward normal on the R10.35 grip or on its R1.50 tangent return. The last two stations span the return tangent and the thumb plane. This keeps the roll sampled as the thumb plane moves down. The grip still uses 48 points per section.
+
+`n64_cad_compile console` reports `grip_roll_mm` at P1 before placing the shared grip. [Inspection](inspection.omg) casts 288 rays on both shoulders at eight axial positions between modelled stations, every 5° starting at 2.5°. The first entry must be within 0.075 mm of the specified arc on every ray. A negative result means invalid metrology. The previous fixed-X chords missed the roll by 0.439 mm on this check. The revised sweep measures 0.060 mm. These are design tolerances for the intended prototype profile. Physical moulding tolerance, shrinkage and agreement with an original handpiece are unverified.
+
 ## Inspect the masters
 
 - The two closed housings each contain six stepped through bores and one open-ended protective tunnel. Their expected Euler characteristic is −12 after finishing. Each terminal has one closed conductor with Euler characteristic 2 and a positive-volume join between strip and turned head. A terminal group has six disjoint bodies. All three forms undergo pairing. The housings and terminal groups also undergo a non-neighbor separation screen.
