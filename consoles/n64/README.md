@@ -16,6 +16,20 @@ and lift count still match. Each batch checks PI timing and reads a
 fresh sample. The path expires on return, including a read watch or
 early exit, and adds nothing to snapshots.
 
+## VR4300 Chi execution
+
+Start at the [core console](core/console.omg). The host invokes the
+provider between preparation and commit. Choose the path by its state buffer.
+
+- For a byte buffer, follow `console_try_stage_chi_frame` and
+  `console_commit_chi_frame` into the [frame hook](core/chi_frame_hook.omg).
+  Check `console_step_fallback_for_chi` when a slot declines a step.
+- For a multi-block cluster, follow `console_load_chi_cluster`,
+  `console_prepare_chi_cluster_call` and `console_commit_chi_cluster_call`
+  into the [cluster hook](core/chi_cluster_hook.omg). Check
+  `console_flush_chi_cluster_state` when returning CPU and dirty cache
+  lines to the board.
+
 ## Signal and display processors
 
 - Start at [rsp.omg](core/rsp/rsp.omg) for single stepping and cached execution. The [scalar decoder](core/rsp/scalar.omg) handles the fallback path. [Vector arithmetic](core/rsp/vu.omg) and [vector memory](core/rsp/vmem.omg) have separate handlers.
