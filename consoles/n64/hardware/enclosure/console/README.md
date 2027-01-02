@@ -528,17 +528,40 @@ mean shear on the shorter bond is 4.91 MPa, below the 300 and 6 MPa
 trial screens. The load estimate combines the smallest radius at rest
 and largest at the open angle with the maximum available travel.
 
-The full nominal swing checked 117 poses per side and reached 90°.
-At that endpoint the measured separation lower bound was 0.160.
-The aperture and side checks cover radial extremes independently.
-These bounds exclude axis bow, thermal expansion, tilt, leaf thickness
-variation, adhesive squeeze and resin warp. A 115.10 long, Ø0.55 bore
-has a length-to-diameter ratio above 209. Verify a split bearing or an
-inserted sleeve, tooling access, concentricity and bond process on a
-coupon before relying on this proposal. Original spring dimensions
-have not been established.
+### From a section to a moving part
 
-Before making parts, establish pin fit, barrel straightness, adhesive compatibility and access, bond-edge stress, stop strength, leaf twist, insertion force, guide retention and a fatigue limit. A 115.10 mm long Ø0.52 bore likely needs an extruded profile. The gap model assumes parallel centered insertion and excludes runout, bow and friction. Check the real guide capture and worst-case tolerance stack before trusting it.
+Use the [same five-edge section](../peripherals/nus01_door.omg) for
+both hands. At X = −57.55 the front axis has Y = 47.20 and Z = −25.96.
+Extrude along +X for 115.10. In section, meet the two parallel faces
+of the 0.50 strip at a distance of 0.60 from the barrel centre, where
+the outside circle of radius 0.65 crosses them. End the strip 9.295
+from the centre. The concentric through bore has radius 0.275.
+
+The [guide check](../../../../../tools/n64_cad_compile/console/cartridge_guide.omg)
+starts at 0.01 rad, just clear of intentional contact with the closed stops,
+and checks reverse interference separately. The previous 117-pose test
+required 0.010 mm between meshes. Inscribed barrel chords can omit up to
+0.013 mm of stock. Reserve that amount throughout the stroke. The default
+128 poses then run out at 1.555 rad on both hands, with a safe next step.
+With a budget of 256 both reach 90° in 130 poses. The endpoint bound is
+0.160 mm for the mesh. After subtracting the barrel reserve from the
+[continuous lower bound](https://github.com/CathedralOS/Fabrica/tree/b24e82ad/source/geometry/solid_kernel/relations#check-rigid-assembly-travel),
+the nominal profile clears by about 0.011 mm or more over the interval.
+See the separate bearing and aperture checks for the radial extremes.
+
+These are design screens. They exclude axis bow, thermal expansion, tilt,
+leaf thickness variation, adhesive squeeze and resin warp. A 115.10 mm
+long Ø0.55 mm bore has a length-to-diameter ratio above 209. Trial a
+continuous extrusion around a mandrel and cut to length. Check die
+weld lines, straightness, bore concentricity and size after conditioning.
+The proposed micrometre tolerances require process trials. If the bore
+cannot hold them, investigate an inserted sleeve or split bearing and
+repeat the clearance and torque checks on the new section.
+
+Before making an assembly, establish pin fit, adhesive access and
+compatibility, bond-edge stress, stop strength, leaf twist, insertion
+force, friction, guide retention and a fatigue limit. Original spring
+dimensions have not been established.
 
 ## Regeneration
 

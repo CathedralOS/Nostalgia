@@ -63,7 +63,30 @@ installed=consoles/n64/hardware/enclosure/assets
 printf 'Inspected parts in %s/build\n' "$trial"
 ```
 
-`console` rebuilds the seated front plate, its print transfer, both RF shields, the spreader, [rear ports and power fit gauge](console/rear/README.md), the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, the [expansion cover, rocker, cradle and torsion pin](console/expansion/README.md), both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. `harness` exports the laid-out cable and plug. Run it after installing the new FCAD assets so the seating checks use the delivered parts. The compiler exports binary STL and faceted solid STEP. Most parts also supply a runtime FCAD module. The four heat slugs, clamp post and unloaded J1 contact retain the packed geometry check and both physical files. Their workbench counterparts already use the common stock or the loaded spring model, so the compiler writes no duplicate Omega module for them. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+`console` rebuilds the seated front plate, its print transfer, both RF shields, the spreader, [rear ports and power fit gauge](console/rear/README.md), the case, both pairs of Joybus sockets and their terminals, the underside EXT cover, the [expansion cover, rocker, cradle and torsion pin](console/expansion/README.md), both caps and links, the Game Pak guide and one common dust leaf. Use two copies of the leaf in the assembly. `cartridge` rebuilds the two Game Pak case halves. `pak` rebuilds the [Controller Pak](pak/assembly.omg) body, cap and card. `controller` also rebuilds the Pak alongside the handset shells, [pivoting shoulders](controller/shoulder/README.md) and remaining fitted controls. `stick` isolates the [input joint](controller/controls/README.md). `controls` isolates the switch components. `harness` exports the laid-out cable and plug. Run it after installing the new FCAD assets so the seating checks use the delivered parts. The compiler exports binary STL and STEP. The dust leaf uses analytic cylinders in STEP. Other solids use faceted boundaries. Most parts also supply a runtime FCAD module. The four heat slugs, clamp post and unloaded J1 contact retain the packed geometry check and both physical files. Their workbench counterparts already use the common stock or the loaded spring model, so the compiler writes no duplicate Omega module for them. Each Joybus terminal bank groups six solids into one FCAD module and STL while retaining separate STEP files per terminal. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+
+### Check an analytic extrusion
+
+For [the dust leaf](../../consoles/n64/hardware/enclosure/console/README.md#from-a-section-to-a-moving-part),
+compare `SECTION_STEP` with `SOLID_EXPORT` from `console`. One
+[section](https://github.com/CathedralOS/Fabrica/tree/9ea1b1a/source/geometry/solid_kernel/sections)
+supplies the analytic boundary and the 136 triangles used for STL and FCAD.
+Open `n64_dust_leaf.step` independently. Require one valid closed solid,
+five planar faces and four cylindrical faces. With the front axis parallel
+to X through Y = 47.20, Z = −25.96, each pair of cylinders has radius
+0.275 or 0.650 mm. Check volume against the section integral in mm³
+
+`115.10 × (π(0.65² − 0.275²) − 0.65² acos(0.60 / 0.65) + 0.60 × 0.25 + 0.50 × (9.295 − 0.60))`
+
+FreeCAD read back 623.892725 mm³, 21 edges and 14 vertices.
+At X = −57.45, 0 and +57.45, sample every 7° from 0° through 357°.
+For each polar direction around the common axis, points 0.0001 mm
+inside the bore must be empty. Points 0.0001 mm beyond the bore
+and 0.0001 mm inside the barrel must be solid. All 468 tests passed.
+The inscribed STL displaces 621.172 mm³. The analytic STEP is 8,414
+bytes against 45,743 bytes for the earlier faceted STEP.
+
+### Compare generated assets
 
 The [Fabrica file verifier](https://github.com/CathedralOS/Fabrica/tree/main/source/platform/headless/report/files) compares unique basenames across the installed subdirectories and flat generated directory. It rejects missing, extra, duplicate, changed and aliased files. Use an independent clean generation even when no dimensions have changed. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
 
