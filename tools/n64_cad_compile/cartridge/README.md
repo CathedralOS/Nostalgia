@@ -23,6 +23,18 @@ The [installed-cartridge photo by Céréales Killer](https://commons.wikimedia.o
 
 Our 114 × 76 × 17.20 body leaves 0.35 lateral and 0.50 front and rear clearance in the lower guide, before tolerances. The 159 radius crown blends into the two faces with a 0.80 radius return. Each half has a 0.18 edge break on the crown. The front bed is 57.40 wide with rounded shoulders. The rear bed is 62 × 31. Both are 0.30 deep. The five-degree draw and three-chord 0.24 floor radius are proposed tooling choices. Six finished sections per half check the transition to the flat bed. The 0.015 allowance is a geometry regression tolerance. Confirm the draw and the transfer fit on physical coupons. Nominal wall thickness is 2.00 away from pockets, grooves, edge breaks and fasteners.
 
+### Measure the rolled ends
+
+The previous intersection trimmed off the round as each broad face turned toward the split. At 85.5° around the end, the crest fell by just 0.003 mm where the [independent front shell](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/shell/sc64_shell_front.stl) fell by 0.167 mm. The [body](body.omg) now carries the door cam and the crown around the capsule in the same 41 sections. Each corner profile meets the local slope of the crown. The station roots spread from the end of the flat face to the split tangent. Use Fabrica’s `loft_turning` here. A fixed diagonal folded one triangle of each terminal band into the split wall despite a successful halfedge check. Check the finished halves for self-intersection after hollowing and trimming.
+
+To repeat the [finished-section check](assembly.omg), read the uppermost and lowest Y at both ends using these plan coordinates.
+
+1. For the donor front use X = ±(49 + r sin θ), Z = −r cos θ with r = 9 − inset. Add 41 to Y to register the mouth. SHA-256 of the binary STL is `f7ffb27e53ab95321665bec0255cc70de8e6329c25c01822331bb97c0b5b4968`.
+2. For the proposed shells use X = ±(48.4 + r sin θ), Z = −35.5 ± r cos θ with r = 8.6 − inset and positive depth toward the front. Sample θ from 4.5° to 85.5° every 9°. Use the same insets on both designs. This compares local curvature independently of the different envelopes.
+3. Compute the departure from the crown as `sqrt(159² − X²) − 54 − Y`. Subtract its value 1.2 mm inboard at the same angle. At 0.125 mm inset the ten donor averages rounded to 0.01 mm are 0.38, 0.35, 0.31, 0.28, 0.25, 0.23, 0.20, 0.19, 0.17 and 0.17. Both proposed halves must stay within 0.09 mm at each end. At the mouth measure the rise from 1.2 to 0.125 mm inset directly. Require 0.30–0.52 mm. The original checks at the X = ±40 door contact lands still apply.
+
+Across 60 front STL measurements at insets of 0.05, 0.125 and 0.25 mm, the RMS difference from the donor went from 0.237 to 0.082 mm and the maximum from 0.440 to 0.154 mm. The comparison includes faceting error near the silhouette. The rear uses the same outer round by design. The donor rear has a different profile. These are prototype checks against an independent design, without OEM tolerance data.
+
 ### Fit the cartridge labels
 
 Run the [prototype exporter](../../../apps/workbench/nus001/export_cli.omg) to make `trial_front.svg`, `trial_rear.svg` and the matching `_die.svg` cutting silhouettes. Both sides use the same 64 × 56 mm sheet frame for print and cut. Print the [artwork](../../../consoles/n64/hardware/manufacturing/trial_print.omg) at 100% from the outward face. Cut along the die perimeter once. The [mesh](../../../consoles/n64/hardware/enclosure/peripherals/nus01_film.omg) mounts the same runs against the two seats and reverses the rear frame so the text reads from behind. Verify registration, adhesion and edge lift with actual stock.
@@ -46,7 +58,14 @@ The earlier board protruded 7.70 below our shell. The recessed edge now seats at
 
 ### Check the exposed height
 
-Compare [Evan-Amos’s installed cartridge](../console/controls/README.md) with [`n64_inspect four-loaded`](../../n64_mechanics/README.md). The seven landmarks use the two cartridge ends at deck level but exclude its crest. The 1600 × 859 fit has 9.37 px RMS error. Across 25 columns from X = 1070 through 1310 at 10 px intervals, the median top edge is about 20 px higher in the model. Its lower silhouette is about 12 px higher. The apparent height is therefore about 8 px greater. The comparison uses the first and last samples in rows 0–284 with alpha above 180 and red in 91–224. Grooves and bright reflections can corrupt individual columns. This is an unresolved visual difference. Use measured seating heights before changing the physical stack.
+Use [`n64_inspect loaded`](../../n64_mechanics/README.md) and compare both installed views. The fitted landmarks include both walls at deck level and exclude the crest. Read first and last neutral samples in the outside wing away from the grooves, decal and specular edges. In the upper 285 rows require alpha above 180, red in 91–224 and an absolute red to blue difference under 23. The observations below use the single-sample images.
+
+| View | Landmark RMS | Columns | Model crest | Model base | Excess height |
+|---|---:|---|---|---|---:|
+| [Evan-Amos](../console/controls/README.md), `loaded-unplugged.png`, 1600 × 859 | 7.56 px | 1270–1300 every 10 | 21–23 px above | 8 px above | 13–15 px |
+| [Second camera](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp), `alternate.png`, 800 × 800 | 1.55 px | 410–430 and 565–575 every 5 | 0–1 px below | 8–9 px below | 8–9 px |
+
+Both views still show too much exposed height. The base moves in opposite directions between the registrations. The [guide floor](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) already ends 0.25 mm below the lip. Measure board height, J1 seating depth and front deck height together on hardware before moving the assembly.
 
 ## Seated and split views
 
