@@ -130,6 +130,14 @@ Repeat the paired cold runs above on R34 and R35. In this replay the two medians
 
 The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
 
+### R37 plate export and idle replay
+
+[This build](https://github.com/CathedralOS/Nostalgia/tree/f53c120e) shares mesh staging space and reconstructs the render packet after plate export. The 8,518,950-byte page carries a 6,142,170-byte module. Session storage fell from 149,461,032 to 147,282,088 bytes. The full assembly uses 257,421 vertices and 278,793 triangles, with only 627 vertices left. Plate export restored all 836,379 indices in order. The optimized and original modules agreed on expanded triangles, 20 texture generations and all three simulation board downloads.
+
+Ten quiet seconds without a gamepad produced zero callbacks and draws in the host replay. Drag submitted all 15, 30 and 36 frames at simulated 60, 120 and 144 Hz. The replay includes fallback, pause, resume and both audio paths. These are scheduler checks. They do not measure power or GPU cost. In 13 alternating startup pairs the R36 and R37 medians were 445 and 436 ms. R37 ranged from 354 to 539 ms and only 5 runs finished below 400 ms. Shared CPU load limits the comparison.
+
+The native scene check still fails on 23,602 near and 38,024 far depth candidates and 30,006 unclassified turns. The board visibility, rear travel, support and plate checks passed.
+
 ### R36 controls, shoes and idle replay
 
 [This assembly](https://github.com/CathedralOS/Nostalgia/tree/1cff1228) uses the profiled shoulder tool, the J6 continuity trial, the moved front receiver and two exported shoes. It reaches 256,991 vertices and 278,133 triangles. At peak there are 1,057 spare vertices. The revised index split leaves room for 2,141 opaque triangles and 2,373 X-ray triangles. The closed comparison omits 37,008 interior indices with identical pixels. The 8,498,812-byte page reserves 149,461,032 bytes of session storage.
