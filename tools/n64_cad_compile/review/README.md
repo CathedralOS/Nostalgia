@@ -40,6 +40,64 @@ build/trace/n64_deck_trace --verify-ports "$dir/bottom.b64" "$dir/top.b64"
 build/trace/n64_deck_trace --verify-ports "$dir/extra-byte.b64" "$dir/bottom.b64"
 ```
 
+## Inspect the rear foot turns
+
+Use [sole_rings.omg](sole_rings.omg) after a raw Gate 14 review. Both
+[rear feet](../../../consoles/n64/hardware/enclosure/console/README.md)
+roll up to a conical flank and meet the floor at a deliberate corner.
+The [drawing](../../../consoles/n64/hardware/enclosure/console/nus001_datums.omg)
+specifies the toe, roll and slope. The archived 1–5 mm contours constrain
+the outside profile. They do not supply the inside radius.
+
+Run on a fresh binary STL, or replay the unquoted base64 literal from
+a packed solid asset. The second path uses the production STL writer
+and checks position parity. The input limit for a packed literal is 1 MiB.
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+build/trace/n64_deck_trace --sole-rings build/n64_cad_bot.stl
+dir=$(mktemp -d)
+for rev in 17b3b4a7 02e1dbe5
+do
+  git show "$rev:consoles/n64/hardware/enclosure/assets/n64_console_bottom_asset.omg" |
+    sed -n 's/^    "\([A-Za-z0-9+\/=]*\)"$/\1/p' | tr -d '\n' > "$dir/$rev.b64"
+done
+build/trace/n64_deck_trace --sole-fcad "$dir/17b3b4a7.b64"
+build/trace/n64_deck_trace --sole-fcad "$dir/02e1dbe5.b64"
+```
+
+The earlier flat floor at `02e1dbe5` returns 1 with all four arcs missing.
+The `17b3b4a7` result matches its STL. With the 2.20 mm parallel offset,
+[sole.dish](../console/sole.omg) intersects the two planes as follows.
+
+| Surface | Plane Y | Radius | Paired chords | Peak radial departure |
+|---|---:|---:|---:|---:|
+| Left inside | 7.80 | 13.491 | 21 over 233.925° | 0.065 mm |
+| Right inside | 7.80 | 13.491 | 32 over 360° | 0.065 mm |
+| Each outside | 5.60 | 14.196 | 32 over 360° | 0.068 mm |
+
+The power sill truncates the left inside circle at X −88.40 and Z −55.10.
+Require exact connectivity, ±0.002 mm at the station plane, ≤0.030 mm
+at the two trimmed ends, ≤0.075 mm radial departure and ≤0.1° error in
+each face and the turn. These are drawing checks. The declared slope
+of 1.4 mm radial travel per mm rise predicts 35.538°. The actual chords
+project that to 35.669°. The normal separation of the two faceted flanks
+is about 2.196 mm.
+
+For the loaded `17b3b4a7` witness, subtract the lower-shell triangle
+offset 133674 from scene pair 143141/145696. Lower triangles 9467/12022
+share the edge from (−73.46044, 7.80, −48.46044) to (−75.50481, 7.80,
+−46.78266). The opposite altitudes are 32.19177 and 7.55947 mm at
+fractions 0.784960 and 0.771287 along that edge. Fabrica's raw chord
+rise is 3.67747 mm, with 3.66634 mm on a common section. It spans
+the plane and the cone. The maximum departure from the circular rim
+is a separate reading and may occur on another chord.
+
+Keep both results. Moving the second triangle's opposite point from
+Y 3.392106 to 3.000 mm leaves the entire arc paired but fails by a
+2.342° angular error. Omitting the first triangle leaves only 20 of
+21 chords paired. Neither test exempts other edges from raw review.
+
 ## Inspect the console grille on an exported STL
 
 Run these checks from the Nostalgia root with the upper shell in assembly
