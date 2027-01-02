@@ -115,6 +115,22 @@ Run `../inspect/n64_inspect optics` beside the two ordinary `reference` images. 
 
 At revision 23 the height corrections reached 1.249 mm on C-Up. The grey fit improved from 1.84 to 1.19 px RMS and the blue fit from 0.55 to 0.52 px. The three grip ends remain outside the solve. In the blue image the plastic extends 19.6, 16.9 and 16.8 px below the observed ends at the best control fit. At 280 mm the corresponding excesses are 13.1, 11.1 and 10.8 px for an almost identical 0.54 px control fit. The grey view gives mixed signs. Check these against `shared` and independent sections before changing the handle lengths. Use the bottom two rows of each opaque tip for the comparison, allowing for a 16–24 px wide tangency in X.
 
+### Check features outside the control fit
+
+Read each `HOLD` line beside the three `TIP` rows in `optics`. Deltas are predicted minus observed, positive right and down in the 800 × 800 reference. The comparison uses three further points outside the eight control centres.
+
+| Feature | Physical point in the model | Grey observation, px | Blue observation, px |
+| --- | --- | --- | --- |
+| Gate | Centre of the upper edge of the widest ring of the fixed skirt | 368, 377 | 402, 445 |
+| Stick | Centre of the widest ring of the moving cap at rest | 365, 348 | 399, 448 |
+| Badge | Upper surface at the centre of the lettering recess | 473, 209 | 400, 156 |
+
+The [survey](view/optics.omg) reads the two turned FCAD solids in controller millimetres and checks the upper shell by ray at the [lettering datum](../n64_cad_compile/controller/controls/legends.omg). The image positions are visual estimates of the projected centres. Perspective, edge roll, the lighting of the recess and stick motion can shift the apparent centres by several pixels. Use the fixed gate as the primary witness near the stick.
+
+Each `OMIT` row fits seven measured controls and reports the excluded key plus the same three witnesses. Indices 0 through 7 follow D-pad, START, B, A, C-up, C-down, C-left and C-right. A smaller training error alone can hide a large discrepancy elsewhere.
+
+At `c39a3d1e` the grey gate missed vertically by +13.93 px with the old heights and +10.34 px with measured heights. It remained +10.31 to +10.80 px across the depth sweep and +8.85 to +11.38 px when omitting each key. The blue gate missed by +0.68 px with measured heights. Lens distance or a single suspect key cannot explain the grey residual in this model. Check control and rim heights together on a physical donor before moving the module. These observations supply no dimensional tolerance.
+
 ## Inspect and export a switch coupon
 
 Two vertical probes within the clear centre of the D-pad bearing measure the finished rocker and laminate from opposite directions. The proposed resting separation is 0.200 mm. This checks the assembled nominal geometry. The [bearing and switch report](../n64_cad_compile/qualification/joints/README.md) treats manufactured tolerances and the open margin separately.
