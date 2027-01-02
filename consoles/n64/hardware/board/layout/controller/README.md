@@ -7,10 +7,14 @@
 | Place components, terminals and named signals | [population.omg](population.omg) |
 | Set CNT-NUS origin, package dimensions and lead mapping | [cnt_nus.omg](cnt_nus.omg) and [tests](cnt_nus_test.omg) |
 | Verify switch travel and exposed electrodes | [key_contacts.omg](key_contacts.omg) |
+| Place J3–J5 plated wire pairs and check both terminals against U1 | [leads.omg](leads.omg) and [mechanical evidence](../../../../../../tools/n64_cad_compile/controller/shoulder/README.md#wire-terminals-on-the-main-board) |
+| Check L and R release and take-up with a backed switch | [shoulder_contact.omg](shoulder_contact.omg) and [fit evidence](../../../../../../tools/n64_cad_compile/controller/shoulder/README.md#backed-contact-study) |
+| Trace the two upright coupons to J3 and J4 | [shoulder_card.omg](shoulder_card.omg) and [bare-board export](../../../../../../tools/n64_mechanics/shoulder/README.md) |
 | Check the separate rear Z switch coupon against keeper play | [rear_contact.omg](rear_contact.omg) |
 | Route the Z daughterboard to J5 and inspect the two wires | [rear_card.omg](rear_card.omg) and [CAM](../../../../../../tools/n64_mechanics/rear/README.md) |
 | Check the proposed six-wire J6 breakout against the chip terminals | [stick_card.omg](stick_card.omg) and [CAM](../../../../../../tools/n64_mechanics/j6/README.md) |
 | Reserve the mounting and bearing areas | [seats.omg](seats.omg) |
+| Check the fourteen underside support lands after routing | [backing.omg](backing.omg) and [joint evidence](../../../../../../tools/n64_cad_compile/qualification/joints/README.md#switch-support). These checks run separately from the five router exclusions. |
 | Load generated copper at boot | [route_asset.omg](route_asset.omg) through [nus_ctrl_pcb.omg](../../nus_ctrl_pcb.omg) |
 | Map controller and motherboard laminate into the same atlas | [laminate.omg](laminate.omg) |
 

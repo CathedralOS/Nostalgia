@@ -29,11 +29,26 @@ Run [ControllerPackageTests](../../board/layout/controller/cnt_nus_test.omg) wit
 
 ## Bench placement
 
-[compute_nus005_rest_pose_from_lower](n64_controller_loft.omg) sends all lower shell vertices to [Fabrica’s pitch solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md). The clamshell decoder shares a prepared pose across each shell half. Positions receive the desk offset in millimetres before conversion to scene centimetres. Normals receive only the rotation and normalization. The Controller Pak sits 0.40 mm inside the sleeve mouth. Its disassembly travel follows the tilted local Y axis. The control joints expect zero roll. The nominal centre of mass (0, 14, −12) mm is an assumption. A physical assembly needs a mass and balance test.
+[seat_supports](n64_controller_loft.omg) supplies [Fabrica’s pitch
+solver](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/mechanics/README.md)
+with all lower shell vertices and, when fitted, the removable service
+cap. The [revised cap](../../../../../tools/n64_cad_compile/pak/README.md)
+stands proud of the inclined sleeve. Solving from the lower shell alone
+can drive the cap through the desk.
 
-With the [inclined sleeve](../../../../../tools/n64_cad_compile/controller/README.md#controller-pak-sleeve) the fitted bench plane has 12.71° pitch and 11.265 mm lift, with or without the accessory. The lower STL touches at X ≈ ±63.52, Y ≈ −5.80, Z ≈ 25.49 and X ≈ 0.319 ± 15.36, Y ≈ −27.61, Z ≈ −71.20 mm. The installed Pak clears the bench by 0.437 mm. The [earlier palm sections](../../../../../tools/n64_cad_compile/controller/deck/README.md#lower-palm-sections) touched farther out at Z ≈ 32.60. Before the change the level mouth set a 16.29° pitch. The archived lower shell at `ee3d767e` gives about 13.75° when sampled in 1 mm X sections. Compare the support locations separately. The archived rear support is farther forward near Z = −54 mm.
+The decoder applies the same rigid motion to each installed part.
+The desk offset uses millimetres before conversion to scene centimetres.
+Normals receive only the rotation and normalization. The Pak withdraws
+along the tilted local −Y axis. The control joints expect zero roll.
 
-On r5 the bench touches the socket at X = −23.589 and +24.227, Y = −24.500, Z = −37.843 mm, and the middle grip near (0, 11.507, 69.640) mm. Pitch is 18.521° and vertical translation is 11.210 mm. The [hardware regression](../../tests_audit.omg) tests all three witnesses and reverses the decoded vertex order. Earlier builds sampled by vertex index and could return supports several millimetres above the desk. The fourth corner of the socket sketch also missed its final tangent point, leaving only two contacts at zero roll.
+Run the [loaded support check](../../../../../tools/n64_mechanics/README.md#find-a-board-opening)
+after any shell, harness or accessory change. Inspect the actual rest
+angle, lift, gap at the cap and shell, shoe clearance around the screw
+bores and minimum reaction fraction. The [regression](../../tests_audit.omg)
+also permutes the decoded vertices. Supports must remain independent
+of mesh order. The centre of mass (0, 14, −12) mm is an assumption.
+Weigh the assembled handset and measure its balance before relying on
+the reaction estimates.
 
 ## Physical review
 
@@ -77,7 +92,7 @@ The r6 [connected sections](../../../../../tools/n64_cad_compile/controller/deck
 
 The [workbench rig](../n64_mesh.omg) moves the face controls in the pitched controller frame. The [view check](../../../../../apps/workbench/nus001/view_check.omg) exercises the solved transforms at full diagonal input, independent C-button actuation and release. These stops are design assumptions. Repeat the checks after every change to the shell or controls.
 
-- **Stick.** The pivot is (0.55, 29, 6) mm. See the [split bearing and continuous tilt test](../../../../../tools/n64_cad_compile/controller/controls/README.md). The X/Z tilt pair is limited to 0.45 rad in Euclidean length, including diagonals. The new bearing and moving shaft supersede the earlier sampled well test.
+- **Stick.** The pivot is (0.55, 27, 6) mm. See the [split bearing and continuous tilt test](../../../../../tools/n64_cad_compile/controller/controls/README.md). The X/Z tilt pair is limited to 0.45 rad in Euclidean length, including diagonals. The new bearing and moving shaft supersede the earlier sampled well test.
 - **D-pad.** The pivot is 31 mm above the Y origin on the SW1–SW4 centroid. The radial limit is 0.069 rad with 0.20 mm axial travel. The [rocker](../../../../../tools/n64_cad_compile/controller/dpad.omg) has 0.32 mm arrow recesses and a 0.48 mm central thumb well. The shell cutter and extended guide share rounded tips with the cap. At rest the nominal gaps are 0.56 mm at each tip and 0.61 mm at the sides. The compiler probes the finished opening and checks the continuous rocking envelope. Insert the rocker from below the panel before fitting the membrane. The 1.25 mm thick retaining flange overlaps the opening by 1.40 mm at each tip and 1.35 mm at the sides when centered. These are nominal gaps and overlaps. Check pull-out, pivot retention, tolerance buildup and binding at the break before manufacturing.
 - **Face buttons.** A, B, Start and each C button move 1 mm along the bore, leaving 0.8 mm between stem and contact. Align each [flange tab](../../../../../tools/n64_cad_compile/controller/controls/README.md#seven-captive-keys) with the matching pair of rails before insertion. The nominal rubber geometry stays at rest in the scene. Measure force, compression and return with actual membranes.
 - **L/R.** Each key has its own exported solid, paired journals and actuator bit. See the [measured clearances and remaining trials](../../../../../tools/n64_cad_compile/controller/shoulder/README.md).

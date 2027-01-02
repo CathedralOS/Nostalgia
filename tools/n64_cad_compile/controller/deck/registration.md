@@ -36,8 +36,8 @@ Y =  0.026192    x + 0.992124    y − 0.122487    z + 0.55
 Z =  0.009484130 x + 0.122277070 y + 0.992450688 z − 4.803278
 ```
 
-The +0.55 mm Y translation fixes a provisional origin near the rear
-posts. It does not establish the board seating height. Rotating the cover alone
+The +0.55 mm Y translation approximately places the rear posts at
+the board surface. It remains uncertain. Rotating the cover alone
 would displace the rear of the shell by several millimetres and
 break the mating assumptions for the PCB, grip joint and cord.
 A mechanical redesign would require simultaneous measurements of
@@ -51,28 +51,28 @@ and [wing height allowance](README.md#transverse-camber-between-the-knuckles).
 Use this same rigid transform for all the archive sections below.
 Leave the built part in its native coordinates.
 
-## Check the mechanical frame
+### Inspect a mechanically registered part
 
-Reproduce the [independent survey](../../review/README.md#register-archived-shells-against-the-controller-board) before using these poses. The historical fit above accepted connected components. The [new extraction](../../review/centers.omg) uses [Fabrica section loops, axis fitting and rigid registration](https://github.com/CathedralOS/Fabrica/tree/64ec6cf/source/design/datum). It requires a unique mutual endpoint match within 0.000001 mm at both ends of every edge in a loop. Unused edges across the whole part are reported for every survey. They cannot supply missing contour evidence. Component matching is limited to the specified size and proximity windows. The target windows limit which holes the survey can discover.
+For current builds the design coordinates above are the drawing frame.
+[The assembly fixture](../fixture.omg) rotates both shells around X and
+translates the result to the board datum. The Y origin below the PCB
+differs from the candidate frame above. Apply the same fixture to every
+drawing station that needs a physical measurement. Never determine a
+second best fit from the candidate.
 
-* POST uses 104 raw Y cuts from −16.13 to 35.37 mm at 0.50 mm pitch. The same seven windows return 29, 28, 36, 36, 34, 12 and 20 sections. Require 5 mm span per post. The common slopes are 0.026707 and −0.123073 with 0.039 mm radial RMS and 0.205 mm peak. Project only the last two mean points against H1 and H6. The measured pitch is 70.020 mm and the drill pitch is 69.950 mm. Leave the 0.035 mm residual at each anchor. Keep the provisional +0.55 mm for comparisons in this survey.
-* PIN uses 135 cuts from Y 23.173 to 36.573 mm in 0.10 mm steps. Hold out the six small pins and both large J1 registration features. Find unique section centres within 1 mm of the projected holes, with widths in [1.4, 2.5) or [3.3, 4.9) mm respectively. As for POST and SUPPORT, reject absolute differences in width and depth of 0.4 mm or more. Require 2 mm span on each pin. The 540 centre samples give residual slopes of +0.001972 and −0.002380 relative to the post frame, with 0.053 mm RMS about their own tracks. The larger residuals against actual hole locations below matter for assembly.
+**Grip, arch and ledge sections** read a diagnostic copy of the finished
+part through the inverse fixture. Later machining, including openings and
+the shoulder pockets, remains present. Profile and core rays in this
+frame are regression checks. They cannot establish tool release along
+the mechanical axis. [Qualification](../../qualification/README.md)
+keeps draw and shadow checks in the assembly frame.
 
-| Holdout | H2 | H3 | H4 | H5 | H7 | H8 | J1 left | J1 right |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Radial offset in mm | 0.193 | 0.161 | 0.082 | 0.107 | 0.247 | 0.376 | 0.128 | 0.115 |
-
-For example, a 2.2 mm hole cannot accept a circular pin larger than 1.448 mm at the measured H8 offset without interference. The archive is too coarse to certify diameters or clearances. The current design locates from the lower shell at H2 and H7. The archive features descend from the upper.
-
-For SUPPORT, first shift only the archived lower by −2.616 mm in raw Y to account for its stored separation. Apply the upper registration unchanged. Use 89 cuts from Y 19.073 to 27.873 mm at 0.10 mm pitch. Accept centres within 1 mm of the switch datums and widths in [5.5, 6.35) mm, or [18, 20) mm at the D-pad. Require 4 mm span on every track. The fit fails even with 349 observations. The last row below is a separate maximum over actual vertices within 3.5 mm in plan, or 10.4 mm at the D-pad. START contributes only to this last measurement.
-
-| Lower | A | B | C-up | C-down | C-left | C-right | D-pad | START |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sections | 57 | 54 | 38 | 71 | 53 | 62 | 14 | — |
-| Span in mm | 5.6 | 5.3 | **3.7** | 7.0 | 5.2 | 6.1 | **1.3** | — |
-| Local peak Y in mm | 27.533 | 27.511 | 27.111 | 27.197 | 27.482 | 27.175 | 27.482 | 27.336 |
-
-The peaks span 0.422 mm and give an experimental seating range. A trial board underside of Y = 27.2 maps to the current 22.4 mm by shifting both shells −4.8 mm in mechanical Y. Some peaks would intrude by 0.33 mm. Keep the raw residuals. The actual bearing plane under preload and switch stack heights still need independent measurement.
+**Parting clearance** is the upper minimum minus the lower maximum
+along assembly Y at each registered station. The signed height check
+uses the midpoint transformed back into the drawing. On an early
+pitched shell the X = 66, Z = 43.4 station measured 0.168 mm between
+intersections along drawing Y and 0.180 mm along assembly Y. Keep
+the 0.010 mm gap budget along the direction of the parting cut.
 
 ## Check the actual ledge
 
@@ -156,3 +156,86 @@ triangle. Across 1,800 hits including both wings the minimum distance
 is 1.96 mm on both shells. Oblique rays can intersect the fastener
 stock. Keep the independent wall, draft and non-neighbor checks
 before considering manufacture.
+
+## Following the split through both finger arches
+
+At the parting cut, straight spans between the original meridians
+produced a visible corner near |X| = 45 mm. A 0.5 mm step on either
+side gave a 30° change in the X,Z chord angle at the upper left.
+Changing vertex normals cannot move that edge.
+
+Use the two uncalibrated `ee3d767e` parts in the drawing frame.
+Translate the lower by −2.616 mm in Y as in the [palm study](../../review/README.md).
+For finished parts, undo the [assembly placement](../fixture.omg) before
+sampling. Take the outermost +Z intersection of the opposing split
+faces at |X| = 23…49 mm on both sides every 0.1 mm. Select triangles
+facing down on the upper and up on the lower with signed Y component
+above 0.80 in the corresponding direction. Restrict to the web, Y =
+14…30 mm and Z = −20…25 mm. Average the four Z readings to reduce
+roll and opening bias. Retain the four separate profiles for assessing
+local turns. The Z residual near the outer arm includes the high slope
+of a nearly vertical flank. It does not measure normal wall thickness.
+
+The [plan section](survey.omg) uses the inner flank, straight inclined
+land and wing flank suggested by those measurements. Round both
+transitions with independent circular arcs. [Register](tips.omg) the
+common rim to the closest point on that finite section before fitting
+the upper arch. Carry each shift through the neighboring rows of the
+shared master, easing back to zero at the upper tangent and palm.
+Both the cavity and the two lips then follow the same adjustment.
+
+The split passes through different rows at the two radii. Divide the
+three curved intervals on rows 2–4 toward the wing and on rows 5–6
+toward the stem on each side. The extra 30 master points continue
+across the split. A broader 66-point trial put 830 extra triangles
+into the final parts. It exceeded the then available exposure budget.
+Inspect the actual exported edges alongside the grip, core and offset
+checks. Neither the silhouette nor the width of the gap alone detects
+these corners.
+
+### Elevation across the web
+
+The plan curve leaves a second problem in the elevation of the joint.
+The parting mask connects opposite corners of each rectangle along a
+fixed diagonal. On a twisted cell a mirrored pair of arches crosses
+that diagonal at different points. The previous blend from the center
+grip to the wing had an abrupt change of inclination near X = +26 mm.
+Both halves could follow the same kink while retaining their clearance.
+
+Use the same 261 stations and average the four **Y** readings of the
+archive to estimate a nominal midpoint. The left and right midpoints
+alone differ by as much as 2.408 mm. Compare the new solid on each
+side separately, averaging its two opposing lip readings. For a local
+inclination take atan2(ΔY, √(ΔX² + ΔZ²)) in degrees on either side
+of each sample with ΔX = 0.4 mm, ascending in |X|. Subtract those
+angles. Using the actual plan lengths accounts for the steep flanks.
+
+Fit the nine mirrored [web controls](survey.omg) in the drawing frame
+before [pitch registration](../fixture.omg). For the trial, hold Z at
+the four-way mean on the rebuilt plan curve. Intersect the registered
+parting field at those stations, following the same cell diagonal as
+the split operation. Minimize the sum of squared height errors in mm
+plus 0.005 times squared inclination changes in degrees and 2.5 times
+the sum of squared changes to the nine initial ordinates in mm.
+Try axis steps of ±0.4, 0.2, 0.1, 0.05, 0.02 and 0.01 mm, two
+sweeps per step in increasing Z then increasing |X| within each row.
+Round to 0.01 mm before rebuilding. The [joint](../blank.omg) blends
+back to the grip and shoulder profiles over one grid interval beyond
+the survey. No exterior triangles or shading normals are displaced
+after the cut.
+
+On the paired export, the elevation fit reduced RMS midpoint error
+against the archive mean from 0.205 to 0.113 mm on the left and
+0.195 to 0.109 mm on the right. The right stem's largest inclination
+change (23 ≤ |X| ≤ 32 mm) fell from 13.58° to 8.61°. The corresponding
+left change increased from 4.88° to 5.02°. A residual corner remains
+on the right at |X| = 23.8 mm. Across the whole interval both maxima
+occur on the outer flank, 7.42° and 9.25°. These exceed the respective
+archive peaks of 5.53° and 5.32° and merit further investigation.
+
+Verify the lip clearance independently. At each X in this series,
+locate the outermost split point on the assembled upper. Move 0.5 mm
+toward −Z and measure the distance along assembly Y from the highest
+lower surface to the lowest upper surface. All 522 samples on these
+STLs give 0.180 mm to three decimals. This checks the nominal cut.
+It says nothing about shrinkage or required production tolerances.

@@ -4,7 +4,7 @@ Run the [CAD compiler](../main.omg) with argument `controller` from the Nostalgi
 
 | Input | Responsibility |
 | --- | --- |
-| [Upper cage](upper_cage.omg) and [lower cage](lower_cage.omg) | Editable controls derived from revision `d047fe99`. One 124-quad disk has 105 interior controls and a 40-point cyclic rim. The back supplies the other 105 interior stations. The source scans, metrology and license for external manufacture require independent confirmation. |
+| [Upper cage](upper_cage.omg) and [lower cage](lower_cage.omg) | Editable coordinates and topology recovered from Nostalgia revision `d047fe99`. Each fit has 145 control points and 124 quads. The source scans, metrology and license for external manufacture require independent confirmation. |
 | [Switch centers](../../../consoles/n64/hardware/board/controller_buttons.omg) | CFS8120-200010-00 button placement. Controller Z is the negative of face Y. |
 | [Fastener datums](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) and [fastener stack](fastener_stack.omg) with [axial probes](../axial.omg) | Seven coaxial receivers, driver recesses, bearing faces, and shank paths. H1 and H6 clamp the board. H2 and H7 locate it. |
 | [Socket wall and collar](pak_bay.omg), [Pak datums](../../../consoles/n64/hardware/enclosure/controller/pak_datums.omg) | J1 tongue and socket positions, cartridge opening and cap. |
@@ -22,11 +22,18 @@ Both halves use the same curved 16 × 16 cell parting surface. [Fabrica's split]
 
 Feature 53 must survive on both sides. The compiler tests axial closure over the last 3 mm to 0.001 mm before post contact, checking seats separately. The old butt joint exposed the main controller board from a low rear angle in the isolated `visibility` run. Verify the assembled housing, the corner behind each lever and both board reports after changing any rim station. This does not prove dust or moisture sealing.
 
-[The blank](blank.omg) uses [paired.close](https://github.com/CathedralOS/Fabrica/blob/64479f22/source/geometry/subd/paired.omg) to share the rim and reverse the face winding on the back. The lower interior stations include the historical +2.8965 mm Y translation. The shared rim records the old midpoint once. Before merging the control nets, the two input rims differed by 3.129 mm RMS and up to 7.978 mm after translation. These are coarse control differences, not a physical seam measurement. Changing one station no longer translates the opposite grip. The [shoulder layout](shoulders.omg) still adjusts the common rim and orders the two tangent rows before subdivision.
+[The blank](blank.omg) uses [paired.close](https://github.com/CathedralOS/Fabrica/blob/64479f22/source/geometry/subd/paired.omg) to share the rim and reverse the face winding on the back. The lower interior stations include the historical +2.8965 mm Y translation. The shared rim records the old midpoint once. Before merging the control nets, the two input rims differed by 3.129 mm RMS and up to 7.978 mm after translation. These values describe the control cage. Measure the physical seam separately. Changing one station no longer translates the opposite grip. The [shoulder layout](shoulders.omg) still adjusts the common rim and orders the two tangent rows before subdivision.
 
-Keep double precision through the fit. Rounding the recorded coordinates to five decimal places changed triangle ordering after downstream booleans. The original doubles reproduce all 78 outputs from [the two-disk compiler](https://github.com/CathedralOS/Nostalgia/tree/581843bb/tools/n64_cad_compile) with the same kernel. Extra digits preserve reproducibility. They do not establish measurement accuracy.
+Keep double precision through the fit. Rounding the recorded coordinates to five decimal places changed triangle ordering after downstream booleans. At revision f5a74afd the original doubles reproduced all 78 outputs from [the two-disk compiler](https://github.com/CathedralOS/Nostalgia/tree/581843bb/tools/n64_cad_compile) with the same kernel. Extra digits preserve reproducibility. They do not establish measurement accuracy.
+
+The [grip saddle](grip.omg) uses the [assembly fixture](fixture.omg) for both subdivision and fitting. Select paired edges longer than 3.45 mm across the saddle, then edges over 1.70 mm near the bead on the refined mesh. [Fabrica](https://github.com/CathedralOS/Fabrica/pull/385) returns their midpoints in the original drawing. Only then fit the local section heights. The number of vertices entering the grip depends on the wing and deck. It cannot identify which refinement pass to run.
 
 The grip cut follows [independent section fits](deck/README.md#parting-through-the-arches). The cage keeps the upper and lower tangent rows near the common rim in plan. The cut height alone cannot change where the outside of either grip rolls over. Refit the tangent rows and verify the offsets together. The rear station leaves clearance for the two extreme corners of the controller PCB. Keep the archived sections and the board frame fixed during review.
+
+The [assembly fixture](deck/registration.md#inspect-a-mechanically-registered-part)
+places both shell halves in the board frame before cutting the joint.
+Use the fixed inverse pose for exterior profile regressions. Check
+closure, axial clearance, pilots and board supports in the assembly.
 
 ## Inspect the continuous deck
 
@@ -78,23 +85,47 @@ H2 and H7 locate the board independently on two short pins from the lower half. 
 
 Each post root samples the original wall through its center and 32 radial stations, then extends into the wall before union. Rotating the triangulation of consecutive cutters prevents coincident radial edges. The finished shells must pass axial and eight-sector probes for the shaft, bearing surface, pilot and shoulder. Each face control and the Pak connector must also have a clear centerline. The volume test applies to a whole batch. Inspect each relief separately when the cutter layout changes.
 
+Drill the head and shank paths **after** the sleeve union. [Fabrica's counterbore gauge](https://github.com/CathedralOS/Fabrica/pull/388) checks all seven on the finished part. It requires the full head and shank radii plus 0.12 mm, a seat tolerance of 0.01 mm and at least 1.00 mm of continuous backing between radii 1.65 and 2.25 mm. Cutting before the union left the sixth screw axis and the reference height intact but put 19 faces in the driver path. Retain the radial samples for pilot depths and inter-part contacts.
+
 If a final shell or blank fails finishing, inspect `FINISH_FAILED` in the compiler log. Multiple closed components can leave zero open edges. The [diagnostic](../qualification/shape/separation.omg) reports the smallest component's bounds in millimetres and a zero-based face number when the halfedge table is usable. Check the Boolean stock in those coordinates. An earlier sleeve left a sealed void smaller than 0.6 mm in two directions inside the rear left corner.
 
 ## Controller Pak sleeve
 
 The [receiver](pak_bay.omg) shares the [NUS-004 insertion frame](../pak/README.md). Inspect the [empty sleeve in the rear view](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/5.jpg) for the flaring sides, finger opening and wall running into the cable seat. The cable itself was modified on that specimen. All sizes here are design proposals or measurements of our solids.
 
-In the lower shell at revision `24c2534a`, the rear depth at X = 24 changed from 73.30 to 71.18 mm between Y = 13.49 and 13.60. A straight socket ran into the sloping skin and left a shelf. To recover the shoulder, use the existing shell at Y = 16 as a guide. At X = 5.5, 15 and 24 its depths are 75.18, 74.69 and 72.46 mm. The [formed crown](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/sections/README.md) follows that section into a 63.8 mm wide root. The mouth steps down to 57.6 mm. The finished root must change less than 0.10 mm across the old shelf on each flank.
+Read the [section measurements](../pak/README.md#register-the-opening) and
+[common dimensions](../../../consoles/n64/hardware/enclosure/controller/pak_datums.omg)
+together. The donor's raw axes gave a slope near 0.24. After aligning
+the screw direction with the board normal the mouth rises by about
+0.13 mm per millimetre of Z. Insert along +Y. At Z = −57.80 the lip
+is at Y = −22.70. The removable cap bears directly on this incline
+and stands 2.70 mm proud. Recompute [bench support](../../../consoles/n64/hardware/enclosure/controller/README.md#bench-placement)
+with the cap installed.
 
-The mouth slopes 0.24 mm in Y per mm in Z. A longitudinal section at X = +27 in the archived lower mesh (`ee3d767e`) gives Y ≈ −24.06, −22.42 and −21.30 mm at Z = −54, −48 and −44 mm. At X = −28 the same readings are about −22.45, −20.88 and −19.94. The inclination is evident on both sides but registration and the exact intercept remain uncertain. Use a symmetric incline through Y = −23.60 at Z = −54.50. Ease it into the outer wall and keep the J1 floor level. At X = 0.319 ± 27.7 the finished lip must reach Y = −22.04 and −25.16 at Z = −48 and −61.
+The 52.00 × 16.60 mm entry has 1.40 mm corners and a 0.30 mm lead-in.
+It tapers to 50.70 × 14.80 at Y = 11.40. Keep the floor level at the
+[J1 receptacle](../../../consoles/n64/hardware/enclosure/controller/socket/README.md).
+Its 38.00 × 11.00 passage is centred at X = 0.319, Z = −58.55. The
+card follows this contact plane, 0.75 mm toward the cable from the
+centre of the carrier. Inspect both floor sections at X = 0.319 ± 24.50
+for a 2.40 ± 0.02 mm wall. The rear wall must clear the retainer ears
+and the finger scoop must open through the mouth.
 
-The larger straight cartridge needs more depth than that archive. At X = 22, Y = −20 the old rear reaches Z ≈ −63.09, compared with −71.07 here. The old inner wall there runs near Z = −58.81, crossing the proposed card location. Reassess the entire socket and insertion direction with a physical cartridge before reducing that depth. The archive is a comparative mesh and does not certify interchangeability.
+The inner cut must break through to the board cavity. Its original
+17.20 mm top left a membrane at X = −11.846, Z = −45.774, only
+0.01 mm thick. The revised cutter reaches Y = 18.70 mm.
+[PAK_THROAT_CLEAR](pak_bay.omg) requires an empty prism across
+the flat throat, 42 × 6 mm in plan from Y = 13.82 to 18.45 mm.
+The floor check alone accepts both designs.
 
-The joint now reaches Y = 16.70. Cut the relief for the [cord retainer](controls/README.md#controller-cord-capture) on the cable centreline, 0.319 mm left of the connector. Its rear limit follows the boot’s inner stop. Fuse the receiver before boring the cord exit. The pocket behind the floor removes 9,890 mm³ before cutting the 38 × 9.2 mm J1 opening. The floor must measure 2.40 ± 0.02 mm at both probes. A conical cutter opens the finger grip through the rim. Check the centre and both cheeks on the finished shell.
-
-Read `PAK_BAY` during a controller build. The minimum signed exterior setback is about 0.127 mm over 5.8 mm, above the 1° target. For an inclined run the draft test uses the largest endpoint separation over the projected profiles, with a further allowance for the sloping plane. The pocket also requires 1°. Before cutting the scoop, the entry lip and collar ledge measure at least 1.14 and 1.36 mm in their section planes. These checks cover discrete draw profiles. The straight internal guides, blend into the grip, cut surfaces, retained thickness near the cord and potential sinks still need process review. In the paired-shell draw survey the incline reduced low-draft area from 9,547 to 9,365 mm², while projected blocked area increased from 269.9 to 274.3 mm². The lower had 3,406 blocked face samples in that survey.
-
-`PAK_INSERTION` compares swept sections against the completed lower shell. The carrier requires more than 0.25 mm and the tongue including contact plating requires more than 1 mm. Stop the collar 0.01 mm before seating and check for loss of clearance with 0.05 mm overtravel. Verify the stop plane independently on both sides. These checks cover a straight, aligned insertion into the sleeve. Check connector pressure, board registration and tolerance extremes separately.
+Read `PAK_BAY` for draft and land widths on the receiver profiles.
+`PAK_INSERTION` then compares the carrier, plated tongue and collar
+with the finished lower. Carrier clearance must exceed 0.25 mm and
+tongue clearance 1.00 mm. Stop 0.01 mm short of seating and require a
+positive gap. Then overrun by 0.05 mm and require contact. The separate
+[interior sweep](../pak/README.md#check-the-fit) covers the card and
+component envelopes. Confirm pressure, retention, production tolerances
+and donor compatibility on hardware.
 
 ### Where the sleeve meets the shoulder
 
@@ -123,15 +154,19 @@ plane instead cleared the two side bands but raised total lower projected
 blockage to 278.70 mm², adding an obstruction around the rear corner.
 
 Run [controller qualification](../qualification/README.md) and look for
-`PAK_FLANK filled_columns=450`. At Z = −47.2 through −55.2 in 1 mm
-steps, sample both sides at 30.83 through 32.03 mm from X = 0.319
-every 0.05 mm. On each column the first material interval must reach
-both surface extrema within 0.005 mm. Check for the top of the sleeve
-at the inboard end and the exposed shoulder floor at the outboard end.
-The old lower splits 87 of these columns. To repeat the negative
-control, restore the old build of the sleeve in `pak_bay.omg` while
-retaining `junction` and its caller. The first failure is at
-X = −31.211, Z = −47.200. The revised lower clears all 450.
+`PAK_FLANK filled_columns=1700`. Sample both flanks from Z = −47.2
+to −63.2 at 1 mm intervals. On each side use 50 columns at 0.05 mm
+intervals from 30.83 to 33.28 mm off the X = 0.319 axis. The first
+material interval must reach both surface extrema within 0.005 mm.
+The inner witness must reach the sleeve. The outer one crosses the
+screw boss, the sloping shoulder floor and the key pocket in turn.
+Check at least 1.8 mm of material on the sloping floor.
+
+These columns include the previous 450 witnesses through Z = −55.2.
+The old lower split 87 of that subset. Its first failure was at
+X = −31.211, Z = −47.200. Preserve the independent shoulder sweep
+and the counterbore checks. A filled column alone cannot establish
+clearance or insertion.
 
 The finished [draw report](../qualification/README.md) still blocks
 straight pull. Feature 12 has 164 blocked face centers and 10.42 mm² of
@@ -206,9 +241,21 @@ the tessellation. Compare fixed-location columns as well.
 
 ## Optical stick and rear Z button
 
-The upper shell carries an annular boss under the 32.30 mm gate opening. A 27.0 mm throat lets the module barrel pass. The 31.70 mm skirt bears on the annular ledge at Y = 34.8 mm.
+The [seat tool](controls/seat.omg) joins an inclined annular boss to
+the pitched upper. Its flat ledge is at mechanical Y = 30.80 mm. The
+32.30 mm counterbore accepts the 31.70 mm skirt, and the 27.00 mm
+throat clears the bearing pilot. Check [retention and tilt](controls/README.md#proposed-fit-in-millimetres)
+about (0.55, 27.00, 6.00). The [J6 coupon](../../n64_mechanics/j6/README.md)
+tests unpowered continuity. The optical sensors and return mechanism
+remain unverified.
 
-The [rear paddle](controls/paddle.omg) uses a 15.92 × 24.32 mm through-opening centred at Z = −7 mm, a flat inner seat at Y = 17.75 mm and 0.75 mm nominal travel. The earlier superellipse ended before the rear edge of the shell opening. Two oblique rays reached the board. [Paddle checks](controls/README.md#rear-paddle) include retention and switch stroke.
+The [rear paddle](controls/paddle.omg) runs through a rounded opening
+centred at X = 0.40, Z = −15.50. Its face follows an inclined plane.
+The retaining flange rests on a level ledge at Y = 17.75 and the
+moving paddle travels 0.75 mm along +Y. The [switch board](controls/rear/README.md)
+is centred separately at X = 0, Z = −13.50. Inspect the exposed face,
+the seat and the carrier through the whole stroke. The slope of the
+button face does not set its direction of travel.
 
 ## Limits
 
@@ -224,12 +271,14 @@ The retaining flange stops an oblique view along the gap from a rounded tip to a
 
 Repeat [rocker and keyholes](../../n64_mechanics/README.md#inspect-key-openings) on the finished assembly, then compare checks 4200 and 4201 against the 0.13 mm requirement on the full moving and fixed solids. Under the modelled free plunge the new retainer cleared the shell by at least 0.250 mm. The displacement and wall limits need confirmation on manufactured parts.
 
-The upper land follows the inclination of the well while the contact lands remain parallel to the board. To reproduce the fit, cast 16 vertical rays equally spaced around the D-pad at a radius of 14.50 mm, starting at +X and turning toward +Z. Use the highest surface of the finished upper. For each direction cosine, multiply the 16 heights by that cosine and divide their sum by 8 × 14.50. A constant Y displacement cancels. The gradients on the upper at `bf08a6dd` were +0.1222 along X and +0.1040 along Z, with a 0.149 mm RMS residual. For the registered upper at `ee3d767e` they were +0.1007 and +0.1285, with 0.084 mm RMS. The local inclinations agree within 0.2° in magnitude. Neither measurement establishes the shape of the original key. The rocker scan remains unverified.
+[Fabrica's ring fit](https://github.com/CathedralOS/Fabrica/pull/392) measures 16 equally spaced points around the opening in the **finished, installed** upper shell. The radius is 14.50 mm. The fixture starts at +X and turns toward −Z. Convert the second slope back to +Z. The nominal crown center lies 3.45 mm above the fitted mean. That stand-off is a design choice. The membrane and bearing keep their board datum.
+
+In the registered trial the mean was 32.340 mm with gradients +0.12145 along X and −0.01887 along Z. The RMS residual was 0.149 mm and the largest residual was 0.250 mm. Applying the old slopes (+0.122, +0.104) after changing the fixture produced a 2.635 mm longitudinal mismatch. Checks 4202 and 4203 independently compare opposite pairs of land and rim probes on the exported parts. The fitted crown gave 0.034 and 0.118 mm against a 0.40 mm target. These are internal alignment checks. The shape of the production rocker remains unverified.
 
 The annular wall rises toward the deck. The prior 0.25 mm cutter rise over the last 0.40 mm left a sharp outer ridge. The [revised cutter](face_wells.omg) takes a steeper ramp inside the well and feathers into the deck with a final 0.021 mm rise over 0.35 mm. A steeper, deeper first trial brought the narrowest vertical section to 1.030 mm. The chosen inner floor preserves 1.131 mm or more on a polar survey of the exposed shell from 8 to 17 mm at intervals of 0.10 mm and 1.875°. Vertical samples cannot certify the shortest wall, especially beside an opening.
 
 Repeat the 16-ray survey at radii 15.25, 16.25 and 17.00 mm. The mean heights in the registered archive at the first two stations are 0.352 and 0.110 mm below the third. Check 4204 compares these differences on the finished model. The largest discrepancy fell from approximately 0.136 to 0.004 mm. The 0.08 mm comparison limit is a design target. The archival surfaces carry no calibrated manufacturing uncertainty.
 
-Use the local slopes rounded to 0.122 and 0.104. Project the crown and engraving stations along the mold axis, then index stock and tools together for the cuts. The center of the thumb well remains 0.64 mm below the land. A 0.20 mm draw on the stem and 0.04 mm on the retaining edge give a minimum measured draft of 1.153°. Each draft allowance applies on both sides. The retaining edge keeps its full dimensions at the widest station.
+Project the crown and engraving stations along the mold axis, then index stock and tools together for the cuts. The center of the thumb well remains 0.64 mm below the land. A 0.20 mm draw on the stem and 0.04 mm on the retaining edge give a minimum measured draft of 1.153°. Each draft allowance applies on both sides. The retaining edge keeps its full dimensions at the widest station.
 
 The [rocker, opening and guide](dpad.omg) share a rounded cross sketch. A 0.90 mm round carries the thumb surface to the side, with a 0.58 mm radius at each inside root. The 1.20 mm corner fillets of the rocker grow to 1.76 mm on the opening. The 1.35 mm guide wall projects down to Y = 28.885 mm, above the retainer's swept envelope. The cavity cutter preserves that stock before the final bore cut. The compiler checks each arm at its tip, both sides and both corner diagonals by casting vertical rays 0.05 mm either side of each nominal boundary. It checks wall depth and the guide's lower extent as well. It also bounds motion of the ideal profile over all commanded tilts, reserving at least 0.13 mm to the bore and 0.60 mm from the arms and flange to the contact plane. Substituting the earlier 12.85 and 4.45 mm half-dimensions fails this check. The final solid must also pass depth checks at the four engraved arrows, center well and surrounding land. The [continuous surface check](../qualification/joints/README.md) covers the housing at independent and coupled plunge. The [continuous motion analysis](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/rocking.omg) projects the swept triangle pairs onto the opening chords, including oblique walls. A turned spherical stop, integral with the underside, is centered at Y = 31 mm with a 6.80 mm radius. Its tip is at Y = 24.20 mm at rest, 0.20 mm above nominal substrate. At a full digital tilt an explicit ring of the working profile seats at the same nominal plunge. The tapered root clears all four webs. See the [routed patch and seat checks](../qualification/joints/README.md#rocker) for the allowed motion and limitations. The pivot profile, substrate wear, pull-out strength, switch force and tolerances still require physical trials. This solid prototype has thick sections between the thumb land and pressure faces. Before injection tooling, evaluate coring, sink and cooling with the selected material.

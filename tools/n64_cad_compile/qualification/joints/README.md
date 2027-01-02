@@ -11,6 +11,7 @@
 | What happens to remote contacts? | [position.omg](position.omg) projects loose seating and rotation onto SW1–SW11. [Tests](position_test.omg) include a printable pair that seats and loses registration. |
 | Does the whole board clear both shells? | [perimeter.omg](perimeter.omg) sweeps the closed profile between the stock faces and repeats with assembly tolerances. |
 | What limits closure around the full PCB population? | [population_fit.omg](population_fit.omg) sweeps the [assembly envelopes](#populated-board) against both halves. |
+| What supports each switch under load? | [Lower load lands](#switch-support) and [verification](backing.omg). |
 | Where must the copper clear posts and rocker? | Supply [seats.omg](../../../../consoles/n64/hardware/board/layout/controller/seats.omg) to the router and repeat the bearing checks after routing. |
 | How can the spacing be checked on a physical part? | [fixture.omg](fixture.omg) emits the GO and NO-GO gauge. |
 | Does the D-pad avoid the shell as it moves? | [rocking.omg](rocking.omg) checks the finished pair over the tilt and plunge envelope, the routed seating area and all four switch webs. |
@@ -43,7 +44,30 @@ Check 5122 holds H2 centered during insertion. The proposed 2.20 ±0.05 holes an
 
 Use [trial rows](../trial.omg) 8136–8151 for the worst readings across both pins, H1/H6 and all controls. Measure the two drill diameters used for registration and the two clearance diameters relative to their own targets. Use the H2/H7 line as the board datum. Bound hole and contact center errors in that frame by 0.05 mm. With the assembly torqued, check 0.10 mm maximum frame displacement at each screw and control station, including rotation. Measure control placement within 0.10 of its local datum. Record the final offset between every contact and its skirt. Capture overlaps and clearances under clamp load with actual stock thickness within 1.60 ±0.10 and maximum bow change 0.15. Include uncertainty in all measurements.
 
-Run `omega build --offline --compare-tests --group ControllerAlignmentTests::run tools/n64_cad_compile/build.omg` from the Nostalgia root. The counterexamples include a directly printed Ø1.96 pair that can jam and a Ø1.44 pair whose modeled seating leaves excessive possible rotation.
+Run `omega build --offline --compare-tests --psi-work-budget 1000000000 --group ControllerAlignmentTests::run tools/n64_cad_compile/build.omg` from the Nostalgia root. The counterexamples include a directly printed Ø1.96 pair that can jam and a Ø1.44 pair whose modeled seating leaves excessive possible rotation.
+
+## Switch support
+
+The [board layout](../../../../consoles/n64/hardware/board/layout/controller/backing.omg) locates fourteen load lands on the underside of the board. Feature IDs 31–41 follow SW1–SW11. ID 42 supports the rocker pivot. The extra lands 43 and 44 support SW4 and START across traces that would run through a centred foot. Placing either load at the switch centre fails the [routed board test](position_test.omg). Check these patches again after every routing change.
+
+These are replacement load paths. To compare the archived lower from `ee3d767e`, subtract 2.616 mm from raw Y, apply the [mechanical frame](../../controller/deck/registration.md#establish-two-frames), then subtract 4.80 mm from assembly Y. The two shifts are estimated from the seam and board datums. The tessellation and its vertical registration are uncalibrated. Read the highest shell Y on vertical lines centred on each switch, at radii 0 to 8 mm in 0.5 mm steps and 64 directions. Every donor neighbourhood has material at Y 22.10–22.70. The earlier pitched lower had none at ten switches. The sole exception was the nearby clamp at SW7.
+
+| Contact axis | Earlier lower Y | Registered archive Y | Board underside Y |
+|---|---:|---:|---:|
+| SW5 START | 16.226 | 22.515 | 22.400 |
+| SW6 B | 17.048 | 22.636 | 22.400 |
+| SW9 A | 16.280 | 22.519 | 22.400 |
+| SW10 C down | 13.075 | 22.299 | 22.400 |
+| Rocker pivot | 16.426 | 22.391 | 22.400 |
+
+[Lower stock](../../controller/backing.omg) carries hexagonal posts with a 0.032 mm circumradius increase per mm towards each locally inclined root. The six corners must embed in the measured wall. Each R1.30 land has 4.39 mm² nominal area. Paired R0.70 START lands have 1.27 mm² each. Their board offsets in mm are (+2.125, −0.250) and (−2.500, +2.375). Both centres lie within the nominal R3.60 plunger projection. Their offsets leave space for the installed leads, moving Z flange and H2 cutter. The [joint checks](backing.omg) verify the following.
+
+- 5192 checks the feature and face height, stock under the central 80% of the radius, air above, radial extent and a through-section at the root on both the finished shell and the pin blank.
+- 5193 projects H2/H7 movement to each land against a 0.760 mm alignment allowance.
+- 5194 checks the routed underside within the land radius plus that allowance, 0.125 mm radial stock error and 0.075 mm mask expansion. Keep bottom copper, drills, component envelopes and the PCB edge outside.
+- 5195 bounds each continuous [Z lead](../../../../consoles/n64/hardware/enclosure/controller/rear/lead.omg) against the finished lower, including the support roots. It charges the full 0.275 mm jacket radius through both stripped ends and requires an additional 0.150 mm forming allowance plus 0.130 mm keeper lift. The earlier R1.00 lands at ±3.00 mm along X passed copper clearance but intercepted both jackets. The left one also blocked the H2 cutter. [Regression tests](position_test.omg) replay both wire conflicts on tapered coupons.
+
+Heights assume coplanar lands and flat stock. Gauge every land against the H1/H6 clamp plane, machine as needed and measure again after torque. Record the worst support gap in trial 8108 and change in bow in 8107. Validate contact pressure, deflection under key load, wear and creep on an unpowered assembly. No stress or cycle-life rating follows from the section checks.
 
 ## PCB perimeter
 
@@ -79,9 +103,9 @@ Use `seats.routing(250, 150)` to leave a further 250 µm at the rocker and 150 �
 
 ## Rocker
 
-The [rocker](../../controller/dpad.omg) preserves the board coordinates, proposed pivot and membrane plane. With its inclined land and 1.25 mm retaining flange, checks 4200 and 4201 give a conservative 0.2506 mm lower bound to the upper for both independent and proportional plunge over the ±0.069 rad tilt disk and 0–0.209 mm plunge. A bound below the required 0.13 mm leaves clearance unresolved. On the earlier straight key at `bf08a6dd` the two lower bounds were 0.2222 mm.
+The [rocker](../../controller/dpad.omg) preserves the board coordinates, proposed pivot and membrane plane. With its inclined land and 1.14 mm retaining flange, checks 4200 and 4201 give conservative 0.2501 and 0.2506 mm lower bounds to the upper for independent and proportional plunge over the ±0.069 rad tilt disk and 0–0.209 mm plunge. A bound below the required 0.13 mm leaves clearance unresolved. On the earlier straight key at `bf08a6dd` the two lower bounds were 0.2222 mm.
 
-Check 4202 compares the rise across the finished key at ±11.20 mm along X with the rise across the aperture rim at ±14.50 mm, scaled to the same 22.40 mm span. Check 4203 repeats along Z. The proposed 0.40 mm difference limit corresponds to about one degree of misalignment. The flat key at `bf08a6dd` still cleared the aperture yet failed both checks at 2.7719 and 2.4541 mm. The inclined key on the blended recess gives 0.0333 and 0.1237 mm. This comparison measures the relationship between parts. It establishes neither thumb comfort nor historical fidelity.
+Check 4202 compares the rise across the finished key at ±11.20 mm along X with the rise across the aperture rim at ±14.50 mm, scaled to the same 22.40 mm span. Check 4203 repeats along Z. The proposed 0.40 mm difference limit corresponds to about one degree of misalignment. The flat key at `bf08a6dd` still cleared the aperture yet failed both checks at 2.7719 and 2.4541 mm. The registered key gives 0.0337 and 0.1175 mm. Checks 4250 and 4251 also measure the stand-off at both ends relative to the interpolated rim chord. Each end should lie 3.45 ±0.40 mm above it. Use the separate height check to catch a translated key with the right slope. This comparison measures the relationship between parts. It establishes neither thumb comfort nor historical fidelity.
 
 Both sweeps apply X then Z rotation and translate in −Y. The 0.25 mm subdivision target controls how far to refine the bound. The sample column counts triangle pairs after culling. Witness coordinates identify a limiting moving subtriangle at rest. Verify initial seating independently. The model omits deformation, as-built play, membrane hysteresis and thermal expansion.
 
