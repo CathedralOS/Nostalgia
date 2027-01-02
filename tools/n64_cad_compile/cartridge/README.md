@@ -74,6 +74,51 @@ Use [`n64_inspect loaded`](../../n64_mechanics/README.md) and compare both insta
 
 Before the throat revision the same columns showed 13–15 px of excess height in the Evan-Amos view and 8–9 px in the second view. Both views still show too much exposed height. The base moves in opposite directions between the registrations. The [guide floor](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) already ends 0.25 mm below the lip. Measure board height, J1 seating depth and front deck height together on hardware before moving the assembly.
 
+### Separate exposed height from insertion depth
+
+For a second reading of the same views, follow each vertical flute from its top shoulder to the deck. Use the single-sample images with the three visible port marks at Y = 31.40, as in the comparison above. Coordinates start at pixel (0, 0) in the top left. At three columns either side of each point, find the last descending crossing of the red threshold within ten rows. Interpolate between adjacent rows, average the two readings and subtract top from bottom. Use top and bottom thresholds 153 and 70 on the first photo, 125 and 70 on the second, 169 and 104 on the renders.
+
+| View | Left top → bottom | Right top → bottom | Left / right span (px) |
+|---|---|---|---:|
+| Evan-Amos | (1049,58) → (1050,188) | (1261,134) → (1260,264) | 126.31 / 128.25 |
+| `loaded-unplugged.png` | (1050,40) → (1054,178) | (1269,113) → (1268,253) | 140.03 / 141.43 |
+| `heldout.png` | (1047,37) → (1051,180) | (1270,109) → (1270,253) | 144.22 / 145.49 |
+| Second photo | (440,196) → (434,254) | (561,200) → (550,255) | 58.34 / 57.02 |
+| `alternate.png` | (439,193) → (431,258) | (561,196) → (549,260) | 66.32 / 66.26 |
+| `heldout-alternate.png` | (438,195) → (431,259) | (560,196) → (549,260) | 65.57 / 65.31 |
+
+Moving the columns two through six pixels from centre and shifting both thresholds by −5, 0 and +5 leaves over 8.5 px excess on the first view and 6.6 px on the second. The [four pinhole fits](../../n64_mechanics/landmarks.omg) project a 1 mm drop from (±34, 100.922, −27.1) as 3.05–3.18 px and 1.45–1.49 px respectively. Dividing the nominal excesses by those local scales gives roughly 4–6 mm. This estimates the size of a visible discrepancy. Reflections, perspective, the shape of the opening, lens distance, and the shared walls used to fit these cameras can all affect it.
+
+The [populated OpeN64 comparison](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/images/FullyAssembledComparison.jpg) gives a useful counterexample. In its 3343 × 1735 frame the two slot centres are near (858.5, 438) and (2549.5, 422). Assume each lies normal to the [drill midpoint](../../../consoles/n64/hardware/board/motherboard_reference.md#what-the-available-data-establishes) at drawing (137.85, 46.065). Register each board independently to the same eight planar holes and vary the assumed image centre and distance. Solve for height along that normal by minimizing image distance to each slot centre.
+
+| Assumed principal point | Focal lengths (px) | Drill RMS (px) | Apparent lip heights above PCB (mm) |
+|---|---|---|---|
+| (1791, 787) | 2100, 2102 | 1.86, 1.08 | 14.30, 13.91 |
+| (1671, 867) | 2674, 2673 | 2.50, 1.38 | 22.57, 15.62 |
+| (1831, 947) | 3050, 3053 | 1.44, 0.87 | 21.77, 22.49 |
+
+Each pair reprojects the slot centres within 1.8 px. The left board is a different revision. The crop, lens distortion, drill match, bracket height and internal stop depth remain unverified. Even an accurate lip height would leave insertion depth unknown.
+
+<details>
+<summary>Repeat the parallax comparison</summary>
+
+Use [Fabrica registration](https://github.com/CathedralOS/Fabrica/blob/main/source/rendering/diagnostics/registration.omg) with drawing (u, v) mapped to (u, 0, v). Subtract the principal point's offset from (1671, 867) from every observed pixel. Start at (137.85, 0, 94) with back direction (0.03, 1, −0.09). Fix near, initial and far distances at the same value. In the three rows above use 220, 280 and 320 mm respectively for the left board. Multiply each by 1.0142 for the right to approximate the same focal length. These are three sensitivity trials. The image contains no camera calibration.
+
+| Drawing mm | Left board px | Right board px |
+|---|---|---|
+| 63.00, 53.09 | 184.8, 522.3 | 1787.8, 514.4 |
+| 212.85, 52.98 | 1647.5, 510.9 | 3219.4, 488.3 |
+| 62.96, 103.84 | 219.4, 1012.7 | 1795.2, 994.5 |
+| 212.85, 103.66 | 1655.1, 991.8 | 3205.3, 969.8 |
+| 152.88, 154.07 | 1103.6, 1466.5 | 2634.0, 1439.9 |
+| 212.88, 132.59 | 1660.0, 1258.1 | 3195.0, 1238.0 |
+| 212.90, 59.93 | 1648.0, 577.9 | 3219.0, 555.1 |
+| 85.93, 36.22 (slot midpoint) | 400.0, 351.3 | 2003.0, 348.8 |
+
+</details>
+
+Measure the receiving board surface, blade carrier, tongue stop, guide floor, hinge and deck on one assembled donor. In the trial fixture these Y values are 16.80, 37.00, 30.50, 28.75, 47.20 and the measured local roof height. The keyed collar reaches 37.95. The [jaw](../../../consoles/n64/hardware/enclosure/console/edge/assembly.omg) already stops the tongue. Lowering the case alone by 0.25 would spend the entire lip gap. Lowering the complete receiver relative to the PCB requires new jaw shoulders, altered tails to the 16.835 pad plane and a new guide. Keep the [hinge](../../../consoles/n64/hardware/enclosure/console/README.md#dust-door-fit-trial) tied to the roof. A 5 mm lower seat would change first door contact from 18.45 to 23.45 mm of lift. Recheck full insertion and withdrawal, wiping contact, the anti-reversal bridge, label clearance and folded leaves before accepting any shift.
+
 ## Seated and split views
 
 The two shells use a shared local coordinate system. Each FCAD contains paired visibility with and without the opposite half, estimated from 32 hemispherical samples per corner up to 9 mm away. [Pose setup](../../../consoles/n64/hardware/enclosure/peripherals/n64_cartridge_mesh.omg) switches channels when the fasteners release and the halves separate. The calculation omits the board and guide. Use the [independent tracer](../../n64_mechanics/README.md) for the assembled view. Check groove and bed dimensions on the STEP or STL, which are independent of the visibility calculation.
