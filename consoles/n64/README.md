@@ -9,6 +9,13 @@ the scheduler checks faults, RSP wakeups, GPU flushes and read watches.
 Only a continuing batch can [repeat a stable PI or VI poll](core/scheduling/polls.omg).
 The completed step counts against the grant before any poll repeats.
 
+The standard frame runner keeps one Silicon `MaskedPollPath` on the
+stack while it owns both CPU caches. A PI status loop can reuse its
+block layout between batches when the PC, instruction-cache generation
+and lift count still match. Each batch checks PI timing and reads a
+fresh sample. The path expires on return, including a read watch or
+early exit, and adds nothing to snapshots.
+
 ## Signal and display processors
 
 - Start at [rsp.omg](core/rsp/rsp.omg) for single stepping and cached execution. The [scalar decoder](core/rsp/scalar.omg) handles the fallback path. [Vector arithmetic](core/rsp/vu.omg) and [vector memory](core/rsp/vmem.omg) have separate handlers.
