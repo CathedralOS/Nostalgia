@@ -38,6 +38,24 @@ build/trace/n64_deck_trace --registered "$dir/lower.b64" build/n64_ctrl_lower.st
    the same half to its reflection at each signed X. In R42 the upper
    at X = ±56 has 0.277 mm common RMS and 0.213 mm differential RMS.
    At ±48 the common peak reaches +1.989 mm at Z = +2.
+5. Read the two `SURFACE` rows below each `DECK` row. For each
+   registered source point, [Fabrica](https://github.com/CathedralOS/Fabrica/tree/main/source/geometry/solid_kernel/relations#measure-a-point-against-a-surface)
+   finds the nearest point on any triangle of the candidate. These
+   distances are unsigned because the STL reader keeps independent
+   vertices. Each must be at most the absolute vertical residual plus
+   0.00001 mm for numerical error. At the largest distance on each side,
+   inspect the returned point, its normal and the zero-based triangle
+   index. A nearest point can belong to another feature or to the inner
+   skin. Check the location before editing a profile.
+
+On the [revised shell](https://github.com/CathedralOS/Nostalgia/tree/381d310f/tools/n64_cad_compile/controller/deck),
+X = 48 and Z = 2 give a +2.688 mm vertical residual but the nearest
+triangle is only 0.930 mm away at (47.135, 23.258, 2.327) mm. Its
+normal is (−0.929, −0.115, 0.351). The corresponding R42 distance was
+also 0.930 mm despite its larger vertical discrepancy of 2.948 mm.
+Examine the flank and both parts of the joint before lowering the face.
+The 374 distances apply only to these sampled points on the archive.
+They do not bound the opposite direction or the rest of the surface.
 
 A final `REGISTERED` line and exit 0 signify a complete comparison.
 Ignore partial output on exit 2. Try swapped shells, truncated files,
