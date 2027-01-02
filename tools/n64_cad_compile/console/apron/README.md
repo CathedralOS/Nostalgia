@@ -22,7 +22,7 @@ For a separate contour check, start at |X| = 12 and step outward in 0.40 mm incr
 
 ### Backing and fit
 
-Cutting a 2.05 mm recess into a 2.20 mm blank alone would leave only 0.15 mm of nominal stock at the centre. Fuse a chamfered backing to the inside before cutting. Taper it from 1.40 mm at the seat datum by 0.0075 mm per millimetre of local rise. The first 1.50 mm constant-thickness trial left only about 0.15 mm between the backing and the upper screw tower at X = 12, Z = 82.30. A narrow connecting web would leave two similarly restricted passages. The taper preserves both the existing screw and a wider passage.
+Cutting a 2.05 mm recess into a 2.20 mm blank alone would leave only 0.15 mm of nominal stock at the centre. Fuse a chamfered backing to the inside before cutting. Taper it from 1.40 mm at the seat datum by 0.0075 mm per millimetre of local rise. The first 1.50 mm constant-thickness trial left only about 0.15 mm between the backing and the upper screw tower at X = 12, Z = 82.30. A narrow connecting web would leave two similarly restricted passages. The revised screw at Z = 78.00 retains the taper and leaves room for core access.
 
 Check the passage with a physical sample before selecting a manufacturing process. It opens up again above the backing. Verify wash access and complete resin removal for a print. For moulding, review the undercut, core access, shrinkage, sink and stress around the post. The nominal gaps below exclude process tolerances.
 
@@ -30,7 +30,7 @@ Check the passage with a physical sample before selecting a manufacturing proces
 |---|---|
 | `BADGE_PROFILE` | 14 sections per side with RMS below 0.20 mm and peak below 0.40 mm. Left and right RMS fell from 0.771 and 0.786 on [the 0.68 mm pocket](https://github.com/CathedralOS/Nostalgia/tree/46e00a0a/consoles/n64/hardware/enclosure/assets) to 0.053 and 0.042 mm. Peak errors fell from 1.362 and 1.407 to 0.098 and 0.079 mm. |
 | `BADGE_LAND` | Project the widest plate section into the narrowest cutter section. Require at least 0.20 mm normal to each edge and at least 0.50° of cutter draft. The minimum inset was 0.219 mm and the minimum taper was 0.053 mm in 3.00 mm. |
-| `BADGE_BACKING` | Keep the full backing at least 0.30 mm ahead of the [upper post](../fastener_stack.omg) before forming their unions. The Z intervals give 0.348 mm of separation. |
+| `BADGE_BACKING` | Keep the full backing at least 0.30 mm ahead of the [upper post](../fastener_stack.omg) before forming their unions. The Z intervals give 4.648 mm of separation. |
 | `BADGE_STOCK` | 97 additional normal sections on the finished shell. Trace the centre, all corners of a profile 0.03 mm inside the cutter allowance, and the midpoints. The first continuous wall must exceed 1.20 mm. The measured minimum was 1.286 mm. |
 | `JOYBUS badge` | Screen each finished two-port housing against the plate. The [plug tests](../../joybus/inspection.omg) also reserve 0.35 mm outside its X extent along all four extraction paths. |
 | `TRANSFER_FACE` | Require every finished stroke to lie at least 2.00 mm inside the flat face. Check its contact plane and 0.08 mm dry height within 0.001 mm. The measured minimum inset was 5.362 mm. |
