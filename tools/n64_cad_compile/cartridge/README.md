@@ -9,6 +9,7 @@ Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 
 | Check the installed lip against both archived surfaces | [Opening measurements](opening.omg) and [limits](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions) |
 | Check insertion through the roof and guide | [Chute and withdrawal](chute.omg), [guide and hinge travel](../console/cartridge_guide.omg) |
 | Inspect the CPU J1 spring, toe and insertion sweep | [Terminal checks](terminals.omg), [mating dimensions and evidence](../../../consoles/n64/hardware/enclosure/console/edge/README.md) |
+| Compare assembled heights above the PCB | [Portable slot and cartridge registration](seating.md) |
 | Move the screw seats or change the probes | [Assembly and release checks](assembly.omg) |
 | Change the mounting pattern | [Board drills](../../../consoles/n64/hardware/board/layout/cartridge.omg), [shared datums](../../../consoles/n64/hardware/enclosure/console/nus001_datums.omg) |
 | Change the RF sheets, fasteners or spacers | [Sheet punches](../../../consoles/n64/hardware/enclosure/peripherals/nus01_shield.omg), [turned parts](../../../consoles/n64/hardware/enclosure/peripherals/nus01_fasteners.omg) |
