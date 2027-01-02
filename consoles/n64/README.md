@@ -29,6 +29,10 @@ provider between preparation and commit. Choose the path by its state buffer.
   into the [cluster hook](core/chi_cluster_hook.omg). Check
   `console_flush_chi_cluster_state` when returning CPU and dirty cache
   lines to the board.
+  Pair the hook with a cluster emitter that records `CHI_W_LAST_DELAY`.
+  The last completed instruction can be a delay slot even when there
+  is no pending branch. On a fault before slot completion, the hook
+  restores the pending target and the branch PC for exception handling.
 - Flush cluster state before falling back. A caller using the ordinary
   frame scheduler can pass the remaining 1 to 256 instructions of its
   current interval to `console_step_scheduled_for_chi`. Start each frame
