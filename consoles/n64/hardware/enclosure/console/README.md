@@ -295,17 +295,33 @@ Follow the break from the centre at Z ≈ 18.5 to the wings at Z ≈ −1.5, in 
 To inspect the inputs and repeat the profile checks, use the assembly frame without re-scaling any archive.
 
 1. Take the uppermost Y hit on each side of the direct conversion. Sample Z = −9 to +25 in 0.125 mm steps. Separate the slots from the outer lands. Follow the rapid loss of slope, then take a 4 mm chord across it. In [the grille check](../../../../../tools/n64_cad_compile/console/grille.omg), `y` is the average of the two crest heights and `sag` is the average height above that chord. Compare the finished part against both quantities on **each** side. For example at |X| = 3.1, Z = 18.5, the two heights above the chord measure 2.402 and 2.219 mm. At |X| = 49, Z = 3.0 they measure 0.339 and 0.390 mm. These are registration targets from a triangulation. They do not establish the original radius.
-2. Fit the station coordinates with the subdivided surface in place. Preserve the measured arc and the transverse crown. Vary Y and the seven interior Z values at fixed X. Penalize changes from the sampled profile, errors in crest height and sag, and large individual dihedrals. The saved sections are design inputs. Three decimals preserve the resulting triangulation. They do not imply scan accuracy.
+2. Fit the station coordinates with the subdivided surface in place. Preserve the measured arc and transverse crown. The refit moves only the fourth through eighth (Z,Y) pairs at fixed |X| ≤ 40.5. Evaluate the bend on the resulting triangles, including the shoulder at Z − 4. Penalize errors in crest height and signed rise, large individual dihedrals and excursions from the legacy lands. Keep the same core, openings and 562 subdivisions per skin. Three decimals preserve the resulting triangulation. They do not imply scan accuracy.
 3. Compile with `n64_cad_compile console` and compare `GRILLE_CRESCENT`, `GRILLE_TURN`, `GRILLE_HOLDOUT`, `GRILLE_SHEET` and `CASE_BLANK`. Inspect a fresh `four-vents` and `loaded` capture in [the mechanical inspector](../../../../../tools/n64_mechanics/README.md). Check the outer end as well as the centre. A short shadow or a low dihedral peak cannot identify a misplaced edge.
 
 | Finished upper, same X and Z | Crest RMS / peak mm | Height above chord RMS error mm | Smallest fraction of reference rise | Legacy RMS / peak mm |
 |---|---:|---:|---:|---:|
 | 581843bb | 0.649 / 0.780 | 0.782 | 0.029 | 0.127 / 0.521 |
-| Revised | 0.144 / 0.218 | 0.494 | 0.385 | 0.414 / 0.960 |
+| 7febbb15 | 0.144 / 0.218 | 0.494 | 0.385 | 0.414 / 0.960 |
+| Shoulder refit | 0.141 / 0.218 | 0.394 | 0.410 | 0.423 / 0.950 |
 
-Keep the older sixty land heights at X = ±9.3, ±21.7, ±35.5 and ±41.0. This legacy comparison with ee3d767e gets worse as the crest better follows 465c0294. The two meshes are different reductions of the same source, with neither calibrated to a particular mold. A height above a 4 mm chord measures local bending and cannot establish the true fillet radius. The edge is still softer than the archive in places. At X = 9.3 and Z = 14 the exported surface remains about 1.83 mm higher than the mean of the two sides in the direct reduction. Confirm the curvature and available stock from physical sections before committing to a mold.
+The 7febbb15 upper passed the previous 0.50 mm rise RMS and 20% minimum fraction limits. At |X| = 9.3 the crest height was within 0.02 mm of the direct target, yet the shoulder at Z = 14 stood 1.83 mm above the two-side mean. The new shoulder reduces this to 1.46 mm. Its rise across the 4 mm chord is 1.654 mm against a target of 2.119 mm. Some loss of curvature remains. Require all 20 signed readings, crest height RMS below 0.30 mm and peak below 0.50 mm. Require rise RMS below 0.43 mm and more than 40% of the reference rise in **every** section. These are regression limits on the design. A chord cannot establish the true fillet radius.
 
-Check the whole uncut blank for a lower bound on skin separation. The finished shell uses the projected sheet check through the opening bank and a separate normal survey on both sides between Z = 8 and 24. The latter reports 1,836 opposed exits with a minimum of 2.093 mm, 136 grazing exits, zero misses and zero ambiguous exits at this revision. Grazing exits are reported separately because the two faces differ by more than 30°. The normal survey covers the selected triangle centroids.
+Track position separately in `GRILLE_LOCATION`. Call [Fabrica’s bend locator](https://github.com/CathedralOS/Fabrica/blob/97a1eb6/source/geometry/reference/README.md#locate-a-moving-ridge-or-hollow) on 57 consecutive vertical hits at 0.125 mm pitch. Compare the largest positive rise over a 4 mm chord at 25 centres spanning Z ± 1.5 mm. Require complete coverage, an interior maximum and a positive lead over the next sample. Keep the two sides of 465c0294 separate. Their strongest bends can occur at different Z even when the mean height looks right.
+
+The 20 offsets have 0.435 mm RMS error on the refit. The largest is 1.250 mm on the left at X = −30.0. That peak lies 1.125 mm before the nominal station in the reference and 0.125 mm after it on the part. The new rise improves without resolving this offset. These are discrete estimates, sensitive to ties and the triangulation of the archive. Report displacement for review and avoid inferring a physical tolerance from these samples.
+
+Keep the sixty land heights at X = ±9.3, ±21.7, ±35.5 and ±41.0 as regression constraints. A trial improving rise RMS to 0.456 mm missed the legacy peak limit at 1.017 mm. Another reached 0.446 mm but left essentially zero reserve at X = 21.7, Z = 7. The final refit leaves 0.050 mm there. The direct and reduced conversions share a source and neither is calibrated to a particular mold.
+
+For an additional check between fitted columns, sample the uppermost Y on both sides of 465c0294 and each exported upper. Use the paired (|X|, Z) stations below, in mm. These stations were excluded from the fit.
+
+```text
+|X|   2.1    4.5     7.5    10.5    13.5  16.5    19.5   22.5   25.5    28.5    31.5  34.5    36.8    38.0   39.5
+ Z   18.5   18.375  18.125  17.875  17.5  17.125  16.75  16.25  15.625  14.875  14.0  12.875  11.875  11.25  10.5
+```
+
+From Z − 4 to Z + 2 at 0.125 mm pitch, measure each direct hit to the nearest segment of the exported YZ section within ±2 mm in Z, sampled at the same pitch. Never connect across missing hits. All 30 sections improve in RMS and peak. Across 1,470 points, RMS falls from 0.435 to 0.362 mm and peak from 2.625 to 2.435 mm. Keep the worst reading at X = −4.5, Z = 14.5 visible. The direct mesh has a gap immediately before it and changes height by 1.67 mm over the following 0.25 mm. Confirm the slot ends, curvature and available stock on physical sections before tooling.
+
+Check the whole uncut blank for skin separation. The lower bound is 1.825 mm. The projected sheet check through the opening bank measures 2.118–2.999 mm. The separate normal survey on both sides between Z = 8 and 24 reports 1,808 opposed exits with a minimum of 1.963 mm, 170 grazing exits, zero misses and zero ambiguous exits. The previous minimum was 2.093 mm with 136 grazing exits. Grazing exits are reported separately because the two faces differ by more than 30°. The normal survey covers the selected triangle centroids.
 
 In the [loaded camera](../../../../../tools/n64_mechanics/README.md), compare the 1600 × 859 photograph at a dark threshold of 20/255 against projected opening centrelines. The camera registration residual is 9.37 px. Adjacent lands supplied heights for the endpoints, with about 1.6 mm uncertainty and no correction for occlusion. These are image checks only.
 
@@ -317,17 +333,17 @@ In the [loaded camera](../../../../../tools/n64_mechanics/README.md), compare th
 | Penultimate length in px | 28–29 | 25–26 | 37 |
 | Outer length in px | 12–17 | 12 | 30–31 |
 
-Run the `console` compiler and compare `GRILLE_HOLDOUT` and `GRILLE_TURN` on the finished upper. For the 60 withheld heights on solid lands the compiler requires less than 0.50 mm RMS, less than 1 mm peak error and more than 1.80 mm of vertical material. It checks the change in Euler characteristic after opening all 19 paths. At each opening it requires air 0.10 mm inside and 1.80–3.20 mm of stock 0.10 mm outside each of four edge midpoints.
+Run the `console` compiler and compare `GRILLE_HOLDOUT` and `GRILLE_TURN` on the finished upper. For the 60 legacy heights on solid lands the compiler requires less than 0.50 mm RMS, less than 1 mm peak error and more than 1.80 mm of vertical material. It checks the change in Euler characteristic after opening all 19 paths. At each opening it requires air 0.10 mm inside and 1.80–3.20 mm of stock 0.10 mm outside each of four edge midpoints.
 
 `GRILLE_TURN` compares the geometric normals on both sides of each edge at Y = 45…72. Include diagonals and require both normals to have a +Y component of at least 0.01, excluding vertical punch walls and the underside. These local design budgets catch a steep, irregular break between apparently acceptable height samples. The right and left shoulders are tested separately. The comparison below uses the same punches and stock checks before and after changing the upper grid.
 
-| Finished part check | Earlier grid (5df9c30b) | Registered sections | Limit |
+| Finished part check | Earlier grid (5df9c30b) | Shoulder refit | Limit |
 | --- | ---: | ---: | ---: |
-| Withheld heights, RMS / peak mm | 0.211 / 0.760 | 0.127 / 0.521 | 0.50 / 1.00 |
-| Trough, abs(X) ≤ 57 and Z = −15…6 | 14.26° | 9.58° | 10° |
-| Crest, abs(X) ≤ 37 and Z = 6…24 | 43.75° | 9.50° | 10° |
-| Each shoulder, abs(X) = 37…57 and Z = 6…24 | 31.90° | 9.06° | 10° |
-| Long slots, abs(X) ≤ 36 and Z = −9…6 | 11.19° | 7.31° | 8° |
+| Legacy heights, RMS / peak mm | 0.211 / 0.760 | 0.423 / 0.950 | 0.50 / 1.00 |
+| Trough, abs(X) ≤ 57 and Z = −15…6 | 14.26° | 9.27° | 10° |
+| Crest, abs(X) ≤ 37 and Z = 6…24 | 43.75° | 9.29° | 10° |
+| Each shoulder, abs(X) = 37…57 and Z = 6…24 | 31.90° | 9.39° | 10° |
+| Long slots, abs(X) ≤ 36 and Z = −9…6 | 11.19° | 7.65° | 8° |
 
 The grille also has a local sheet inspection. Within |X| ≤ 54, Y = 45…70 and Z = −10…8, test every triangle centroid whose normal is within 45° of either vertical direction. Each probe must see air outwards and one opposing skin 1.80–3.20 mm away inwards along Y. The mean uses projected area. Straight slot walls can acquire tiny slopes when quantized. Limit the total projection of excluded faces to a 0.001 mm strip around the bounding rectangles of the 19 full-size punches. This is a sampled axial measurement. Check wall thickness normal to the surface separately.
 
