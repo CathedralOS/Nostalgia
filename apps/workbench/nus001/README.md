@@ -136,6 +136,14 @@ Repeat the paired cold runs above on R34 and R35. In this replay the two medians
 
 The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
 
+### R47 spring motion and arch lips
+
+[The R47 assembly](https://github.com/CathedralOS/Nostalgia/tree/40eb8373) uses [Fabrica 44478da](https://github.com/CathedralOS/Fabrica/tree/44478da), Silicon 0eedb87 and the [browser inputs above](#browser-bundle). Inspect [J1 in motion](#moving-j1-contacts), [the door limits](../../../consoles/n64/hardware/enclosure/console/README.md#bearing-clearances-at-assembly-limits) and [remaining arch stock](../../../tools/n64_cad_compile/controller/deck/registration.md#refining-the-split-outline). All 59 packed assets matched regeneration. The three unpowered PCB downloads match their native archives.
+
+The page is 8,849,213 bytes including 6,385,433 bytes of Wasm. Session storage is 147,086,008 bytes. The scene has 265,431 vertices and 292,067 triangles. The plate round trip restored all 876,201 indices. The browser 3MF is 4,065,975 bytes. Native checks still report 23,972 near and 38,340 far depth candidates and 31,280 unclassified edges. There were zero reported pinches, clearance flags or PCB hits on the tested closed views. The lower arch silhouette and process margin need further work.
+
+In two alternating runs with 26 starts per version, R46 and R47 median wall times were 416 and 389 ms. Median calling thread times were 384 and 372 ms. Only 14 R47 starts finished within 400 ms. The slowest was 1,186 ms under concurrent builds. The instrumented browser hosts submitted no frames during ten idle seconds with no gamepad, then 15, 30 and 36 frames during 250 ms of dragging at 60, 120 and 144 Hz. Audio resumed after long pauses on both tested adapters. Real GPU timing and the Metal wait during contact movement remain unmeasured.
+
 ### R46 cartridge and guide seating
 
 [The R46 assembly](https://github.com/CathedralOS/Nostalgia/tree/27dc527d) uses [Fabrica c4b73d7](https://github.com/CathedralOS/Fabrica/tree/c4b73d7) and Silicon 0eedb87. [Seat measurements](../../../tools/n64_cad_compile/cartridge/seating.md#installed-trial) place the mouth 8.50 mm above the CPU board. The guide and A/V housing now share clearance. All 59 assets matched both complete regenerations, and all three unpowered board archives matched the native exports.
