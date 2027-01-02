@@ -265,17 +265,27 @@ tests before assessing tolerance, assembly and cable routing on a prototype.
 
 Run `n64_inspect joints` and `n64_inspect trace-joints` in separate directories using [the assembled inspector](../../../n64_mechanics/README.md). Check both shoulder recesses at rest and pressed. The older 34.25 mm blade let both side cameras see through the split. A 32.10 mm blade and overlap starting at |X| = 66.18 mm passed those views and the original two stations. The mirrored oblique camera still saw 9 pixels of the board at rest, 8 pressed, at the left end wall. The first sightline ran through the 0.18 mm parting gap near X = −64.17, D = 47.56 mm.
 
-Start the step at |X| = 62.15 mm. [Finished measurements](return.omg) retain X = ±66.4, D = 47.4 and 48.7 mm, and add 39 stations on each return parallel to the actual board bevel at 0.10 mm pitch. Each of the 80 pairs must meet both clearance targets within 0.005 mm and give at least 0.35 mm positive vertical overlap. Restoring the old start and 32.10 mm blade to the first stepped build failed `SHOULDER_RETURN_FAILED`. The geometry checks and the camera views are independent. They sample the joint and do not establish closure from every possible angle.
+Cut the switch opening to |X| = 60.00 mm. Start the mating step 0.35 mm farther inboard, before applying the side allowance. [Finished measurements](return.omg) retain X = ±66.4, D = 47.4 and 48.7 mm, and add 64 stations on each return parallel to the actual board bevel at 0.10 mm pitch. Each of the 130 pairs must meet both clearance targets within 0.005 mm and give at least 0.35 mm positive vertical overlap. Restoring the old start and 32.10 mm blade to the first stepped build failed `SHOULDER_RETURN_FAILED`. The geometry checks and the camera views are independent. They sample the joint and do not establish closure from every possible angle.
+
+### Inspect the outer end with the electronics installed
+
+Compare the [outer bend](../../review/README.md#inspect-the-outer-bend-of-a-shoulder) on both exported halves with ee3d767e. The grip used to turn into a straight side too early. Advancing the cage corner from D = 55.45 to 51.85 mm lowered the RMS half-width error over D = 38…55 from 1.379 to 0.396 mm on the upper and 1.065 to 0.284 mm on the lower. The reference for these numbers is the mean of the archived sides. They informed this fit and cannot certify dimensional accuracy. Keep the tangent at 75.313 mm and station 10 of the upper guide at 31.60 mm. A narrower trial brought the upper wall within 0.003 mm of the expanded board envelope against a 0.10 mm requirement.
+
+Check the geometry under the switch as well. At yaw +130° and pitch −10°, the old grip with the opening at |X| = 62.50 mm showed 18 pixels of the J6 stick card at rest. The revised contour with that same cut exposed 113. Ending the opening at 61.00 mm still exposed 36. The 60.00 mm cut initially hid that view at rest, but yaw 128° still exposed three samples. A deeper 2.48 mm ramp with the cut at 59.80 mm passed the five original views in each pose. The extended survey found nine locations below 18 mm near the new end and 77 exposed pixels at a shallower pitch. Use the full 116-view test and inspect additional angles after changes.
+
+The [switch passage](solid.omg) has three height zones. The switch mouth reaches |X| = 57.325 mm. Carry the actuator clearance through 57.50 mm. In the local passage frame, the mouth reaches T = 7.069 mm, the card 8.182 and the guide lip 8.446. Keep full roof relief over the lip to 8.60 mm. Start the sill ramp at 8.00 mm, leaving 2.754 mm relief at the lip. Check the board and wire sweeps separately. The outer chamfer on the guide reaches |X| = 59.351 mm at D = 53.791. The nominal switch opening begins 0.649 mm farther out. This single-axis difference alone cannot establish clearance.
+
+The card uses the same selection ID as the upper shell. Check its emitted triangle range independently with [shoulder-paths](../../../n64_mechanics/README.md). Repeat the installed checks after changing the key, return, wiring or stick keeper.
 
 ### Check the lateral path as well
 
 The extended lip cleared the rear camera but created an open path along the joint. At rest the left and right views then showed 5 and 13 board pixels. A short perpendicular turn in the return left the side path open. A diagonal turn thinned the tongue below the 1 mm stock limit after allowance.
 
-[Both halves](../../controller_compile.omg) now split on a shared ramp under the actuator. [Its height field](return.omg) falls by 2.08 mm at |X| = 59.375, at depths 45.00 through 56.25. It returns to the previous surface at the adjacent grid stations, 11.875 mm away along X and 11.25 along D. The nominal joint gap and lever stroke stay unchanged.
+[Both halves](../../controller_compile.omg) now split on a shared ramp under the actuator. [Its height field](return.omg) falls by 2.32 mm at |X| = 59.375, at depths 45.00 through 56.25. It returns to the previous surface at the adjacent grid stations, 11.875 mm away along X and 11.25 along D. The nominal joint gap and lever stroke stay unchanged.
 
 The [Fabrica fan](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/parting.omg) tests 17 outside stations per side from D = 48.92 to 50.92 at |X| = 68.35. Each looks inwards 2.70 mm with five offsets up to ±0.432 along the depth axis. Allow a vertical slope of ±0.01 along each sightline. Require at least 0.10 mm remaining overlap and both 0.18 mm axial gaps within ±0.005. This is a geometric reserve. Assess shrink, warpage and registration separately.
 
-To reproduce the previous failure, keep the extended lip and set the ramp height to zero. The first paths have signed reserves of −0.181 and −0.204 mm. A 1.28 mm fall cleared the original cameras with only 0.029 mm on the right. At 1.76 mm that reserve rose to 0.139. At 2.08 mm the revised left and right minima are 0.291 and 0.185. Read both indexed minima on the `SHOULDER_FAN` line.
+To reproduce the previous failure, keep the extended lip and set the ramp height to zero. The first paths have signed reserves of −0.181 and −0.204 mm. A 1.28 mm fall cleared the original cameras with only 0.029 mm on the right. At 1.76 mm that reserve rose to 0.139. At 2.08 mm the earlier left and right minima were 0.291 and 0.185. With the new opening and the 2.32 mm ramp they are 0.278 and 0.280. Read both indexed minima on the `SHOULDER_FAN` line.
 
 ### Inspect the hinge end
 
@@ -293,16 +303,16 @@ roof by 0.02 mm per mm from Y = 18.40 mm. Move the
 30.54 mm step with the long uniform slot kept the board clear
 but left 0.779 mm of lower wall after finishing allowance.
 
-Check `SHOULDER_RETURN_OK stations=80 filled_columns=112`. On each
+Check `SHOULDER_RETURN_OK stations=130 filled_columns=162`. On each
 side measure the upper at |X| = 29.375 and D = 60.125…65.375 in
-0.25 mm steps. For the outer end measure at |X| = 62.60…65.90 in
+0.25 mm steps. For the outer end measure at |X| = 60.10…65.90 in
 0.10 mm steps at 1.175 mm rearward of the bevel of the finished
 board. At each station compare the first material span from below
 to both extrema within 0.005 mm. Require entry between Y = 18.00
 and 20.00 and a roof at or above 25.50 mm after transforming the
 endpoints back into the exterior frame. Repeating this with the
-upper STL at `43189045` found split sections on all 112 columns. The revised
-STL fills all 112. In the original frame the first right hinge
+upper STL at `43189045` found split sections on all 112 original columns. The revised
+STL fills all 162. In the original frame the first right hinge
 section was continuous at Y = 18.400…30.178 mm.
 
 Read `HINGE_FAN` after `SHOULDER_FAN`. Each end has 17 outer stations spanning D = 62.50–66.50, with five yaw choices travelling 1.10 mm inward, advancing 1.925 ± 0.40 mm toward the board. Bound both signs of pitch up to a tangent of 0.115 and require at least 0.100 mm nominal reserve. The opposite-side rays measure the actual upper leaf and lower floor. Two rays from above would hit a disconnected skin about 8 mm higher.

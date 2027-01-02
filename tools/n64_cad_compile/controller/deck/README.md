@@ -839,7 +839,7 @@ exterior and change the runout of the reinforcement inside the shell.
 
 [Form](form.omg) blends the side-grip taper into the wing over |X| = 64…70 mm.
 The shoulder turns in sooner than the handle. Give it a 4 mm reach and
-7.5 mm runout, with a slope of 0.12 on the steep upper wall and 0.05
+7.5 mm runout, with a slope of 0.13 on the steep upper wall and 0.05
 below. Ease back to the handle profile over Z = −23…−8 mm. Cut the blend
 weight by a third below the rolled deck land. Carrying the full bead
 through that turn folded an offset face on the trial part.
