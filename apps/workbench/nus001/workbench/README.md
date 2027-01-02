@@ -21,3 +21,11 @@ The [controller board](../../../../consoles/n64/hardware/enclosure/controller/co
 [closed_hero](scene.omg) shortens only the colour draw in WebGPU and WebGL 2. A control input, camera change, workbench, X-ray, cutaway or opened assembly restores the full count. The shadow pass always draws both ranges in full. Use the matching Fabrica host when bundling. The desktop, picking, inspections and exports retain the complete geometry.
 
 Run [view_check](../view_check.omg) after a package, aperture or camera change. [check_closed_draw](../view_review.omg) checks eligibility, removes precisely the recorded suffix from a scratch copy of the raw opaque indices and compares both complete RGBA images at the default resolution. The `CLOSED_DRAW` line reports the full internal and omitted index counts. This is a sampled raster check. Also compare full and shortened browser frames with multisampling, including high resolution and control motion. Mesh generation and the index upload should remain constant as the workbench opens and closes.
+
+## Inspect one assembly
+
+[Studio assembly](../../../../consoles/n64/hardware/enclosure/n64_mesh.omg) records compacted boundaries around each independent group. [Visibility](../../../../consoles/n64/hardware/enclosure/visibility.omg) maps console, controller and cartridge isolation to those spans. The console keeps the fitted cartridge, power supply and mains lead. The controller keeps its complete captive lead and plug.
+
+Only [select_unit](scene.omg) changes the resident packet. It restores the previous spans, exchanges the requested spans in place, repartitions the active indices and advances the mesh generation once. Camera motion, animation, export and ordinary workbench opening keep the generation. Joints, board textures, connector datums and state remain live. The controller package range is relative to the full studio, so rebase it before partitioning a controller-only packet.
+
+The portions beyond the active counts contain displaced studio geometry. Preserve them until restoration. [view_review](../view_review.omg) compares retained part counts with the kinematic visibility filter, repeats selections and checks all packed studio indices after returning.
