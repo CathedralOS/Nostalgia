@@ -50,6 +50,12 @@ provider between preparation and commit. Choose the path by its state buffer.
   and leaves two COP0 Count ticks before Compare. Recheck the timer
   at the next entry, including when Count has wrapped. Use Silicon's
   `fixed_compare_grant` for the same calculation on custom paths.
+  Register Chi and Tier 2 code pages with Silicon’s
+  `retain_vr4300_rdram_span`. Include both pages if the span crosses
+  a page boundary.
+  A write can leave all instructions unchanged. Even after the current
+  mask passes validation again, the next write must trigger another
+  check, including a write that restores the original bytes.
   Pair the hook with a cluster emitter that records `CHI_W_LAST_DELAY`.
   The last completed instruction can be a delay slot even when there
   is no pending branch. On a fault before slot completion, the hook
