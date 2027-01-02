@@ -92,6 +92,37 @@ uncertain heights, placement and camera assumptions still affect the result.
 Keep using [independent sections](../n64_cad_compile/console/controls/README.md#opening-registration)
 for dimensions. Use the seven-point views above to reproduce earlier comparisons.
 
+### Check the port faces without fitting to them
+
+Inspect the four `PORTS` lines in `loaded`. Each camera uses just the two caps
+and two lower cartridge ends. The forward and rear hypotheses move one
+training mark, so each has its own camera. Project the three visible
+bezel centres at [FACE_Z](../../consoles/n64/hardware/enclosure/peripherals/joybus_contacts.omg)
+and report their offsets from the photo and the RMS over those three points.
+Moving the face centres must leave each training error and camera distance unchanged.
+
+The earlier registration used the contact axis at Y = 31.40. The old
+[case window](../../consoles/n64/hardware/enclosure/console/port_fit.omg)
+was centred 1.15 higher. Treating that window as the face would give
+Y = 32.55. The circular pilot at Y = 29.60 has concentric face and contact
+datums. The observations estimate the centres of the outer light rims.
+Pin tips sit behind the faces and the tilted case lies on a different plane.
+
+| Rear detent | Four-anchor RMS (px) | Camera distance (mm) | Faces RMS at Y = 31.40 | At 32.55 | At 29.60 |
+|---|---:|---:|---:|---:|---:|
+| Evan-Amos | 6.62 | 2197 | 4.44 | 6.32 | 6.09 |
+| Alternate | 0.54 | 858 | 2.15 | 3.12 | 2.39 |
+
+Repeat the comparison by varying only the Y of the three socket marks in
+[`observations`](landmarks.omg), keeping the original pixel readings.
+Using all seven points and the forward detent instead, Y = 31.40 → 29.60
+reduces fitted RMS from 7.56 to 7.27 px and 1.55 to 1.14 px.
+In those fits the three faces themselves constrain the camera. With only
+four nearly coplanar training marks, small changes to their location or
+the assumed lens can shift the held-out projections appreciably.
+Use these discrepancies for review and the measured aperture sections for
+placement. Keep the `facade` camera fixed across revisions.
+
 ### Inspect the pair
 
 Run `pair` for the [two products in that same photograph](landmarks.omg). The seven console observations fix the camera. Settle the populated controller on its lower shell and solve only for its translation on the desk and yaw from eight button centres. Keep both devices at assembly scale. This view omits the flexible lead and plug. Use `connected` for the workbench harness and P1 inserted. Report samples of both boards before any reduction. The same commands support `four-` and `trace-` prefixes.
