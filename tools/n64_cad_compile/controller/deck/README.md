@@ -967,6 +967,142 @@ remain in force. The draw problem remains open. In this comparison the
 upper blocked centroid count increased from 2,060 to 2,073 even as the
 other blocked pull count fell from five to four. Keep both reports.
 
+## Follow the turn into each wing
+
+The straight arch check ends at |X| = 46. Its last chord can pass
+while the neighbouring wall curves back on itself. The upper tangent
+at |X| = 46.821, Y = 24.232 stood at Z = 1.813. Its radial distance
+from the centre of the 5.5 mm rim fillet was 4.97 mm. The next
+station at |X| = 44.798, Y = 25.720 lay 5.72 mm from the same centre.
+This reversal carried through the bevel and caught a sharp highlight.
+
+Use +Z hits on both sides of the upper from `ee3d767e` in the
+[registered drawing frame](registration.md#establish-two-frames).
+At the first station the right and left hits are −0.218 and 0.092 mm.
+At the second they are −1.604 and −1.731 mm. Project the paired
+mean at each X onto the radius from (42.663, 4.527) in X,Z.
+Subtract 5.5 mm and divide by the height above the shared rim at
+Y = 20.588 and 20.015 respectively. This gives radial slopes of
+0.190 and 0.185. Repeating at the same coordinates in the unregistered
+file gives 0.074 and 0.072. Keep the old chord tests in that frame.
+The radial slopes depend on registration and the assumed rim.
+
+- [Survey](survey.omg) extends the fillet upward from the land.
+  Use 0.073 from the initial land fit. A 0.185 trial inverted an
+  offset facet before the cavity was cut. Moving the upper tangent controls
+  alone made a 46.05° turn on the exposed wing. Neither trial
+  satisfies the original mechanical checks.
+- [Common rows](tips.omg) keep X fixed across the fillet and follow
+  the flank normal on the adjacent straight. Ease in above the 0.70 mm
+  lap over 2.50 mm. Bisect the same angular spans up to row one,
+  sharing row zero with the deck loft. Form the cavity afterwards.
+- [The outer loft](loft.omg) carries the web and bevel subdivision
+  through meridian 57, the last wing section before the straight
+  arch. The two final roll chords also use the smoother diagonal.
+  Refining sampling alone left the tilt error at the witness above 17°.
+
+### Check the released upper
+
+Use the 900 × 600 arch pose in [the workbench review](../../../../apps/workbench/nus001/view_check.omg).
+Take its pixel rays before distortion, with the controller at an X
+rotation of 0.155539 rad and lift 16.368 mm. Undo this pose to get
+assembly coordinates. Reflect each ray in X for the other side.
+Transform the archived upper by the fixed mechanical registration
+with 4.8 mm subtracted from Y. Keep the candidate FCAD in assembly
+coordinates. For each ray use Fabrica's `ring.patch` with radius
+1.10 mm and 12 points, then `ring.deviation`. Compare the outermost
+crossings, fitted normals and signed centre sag. Positive offset
+means the new hit is closer to the eye.
+
+Take X = 125…341 and Y = 231…339, every 9 pixels. The same 590
+of 650 rings are complete on both candidates. Exclude the 60
+incomplete rings from both summaries. The arch data informed
+the design, so this is a regression study on a reduced donor mesh.
+
+| Paired views | Previous | Revised |
+| --- | ---: | ---: |
+| RMS offset along the ray, mm | 0.695 | 0.586 |
+| Peak absolute offset, mm | 1.714 | 1.014 |
+| RMS tilt error | 10.139° | 6.887° |
+| Peak tilt error | 26.966° | 22.612° |
+| RMS sag error, mm | 0.114 | 0.092 |
+| Opposite vertical slope sign, out of 533 with absolute reference slope above 0.1 | 42 | 4 |
+
+At (215,294) the left and mirrored tilt errors drop from 18.412°
+and 21.232° to 9.420° and 7.579°. Offsets remain +0.936 and +0.743 mm.
+The left 2.25 mm ring gets worse, 7.734° to 8.728°. Of the 590
+complete 1.10 mm rings, 38 get more than 1° worse. The largest
+increase is 1.625° to 11.797° at (215,321). Inspect the wider
+blend and the far end of the arch with grazing light.
+
+The [STL trace](../../review/trace.omg) gives another view at |X| = 48.
+The largest nearest-triangle distance from the registered cross
+section falls from 0.459 to 0.420 mm on the left and 0.930 to
+0.547 mm on the right. At X = 48, Z = 2 the vertical discrepancy
+is still 2.344 mm. The wall normal there has a vertical component
+of −0.054. Check both depth and nearest surface at grazing angles.
+
+### Compare the center grip end
+
+The wall and crown errors have opposite signs in the arch camera.
+On the uncut upper, cast +Y rays at unit drawing stations. All 99
+paired points at |X| = 24…32 and Z = −14…−4 lay 0.304…0.400 mm
+below the registered reference mean (average 0.351 mm). At |X| =
+18…20, Z = 5…10 the 18 points were low by 0.434…0.478 mm.
+
+The [survey](survey.omg) raises the crown table by up to 0.36 mm
+and eases the correction toward the stick seat. Over Y = 34…37 the
+arch rolls back 0.60 mm in Z at its junctions. This approximates
+the reference departure above the old straight section. It retains
+the original raw-depth and chord checks. Their worst errors move
+from 0.165 to 0.207 mm against 0.30 and from 0.143 to 0.138 mm
+against 0.15. The largest measured bow grows from 0.006 to 0.136 mm
+against 0.25.
+
+At the end of the circle, continue along a tangent parallel to
+the center grip land. The plan slope d|X|/dZ follows the two
+land points (24.15, 0.78) and (20.35, 20.80). Over meridians
+65…69, blend the original two wall slopes continuously.
+Previously the wall at 67 received no taper from either neighbor.
+
+For a separate axial check cast +Z rays at |X| = 23…32 in millimetres
+and Y = 34…37 every 0.25 mm. Across these 260 positions, measured
+against each side of the registered upper, RMS offset drops from
+0.765 to 0.478 mm. The two adjacent sections at |X| = 21 and 22
+turn nearly parallel to these rays. Keep their 52 readings visible.
+RMS offset there is still 1.277 mm, down from 2.806 mm.
+The RMS 0.45 mm ring tilt falls from 11.966° to 4.219°.
+
+For the same 52 stations also measure the distance from each donor
+hit to the nearest triangle in the revised shell and vice versa.
+The two RMS distances fall from 0.503 and 0.469 to 0.265 and 0.217 mm.
+These distances include all faces, even inner walls. The adjacent
+480 stations at |X| = 23…32 and Y = 28…33.75 improve a little in
+depth (0.776 to 0.763 mm RMS) but get worse in tilt (3.814° to 4.141°).
+
+Repeat the camera test at X = 480…880 and Y = 65…295 every 10 pixels.
+The same 1,953 of 1,968 rings are complete. RMS offset drops from
+0.858 to 0.540 mm, tilt from 10.318° to 5.498° and sag from 0.168 to
+0.105 mm. At (640,95) tilt drops from 32.162° to 12.690°. At
+(760,175) it falls from 12.629° to 8.162°. The peak rises from
+33.524° to 35.321°. Tilt gets more than 1° worse at 605 stations.
+The worst regression, 0.244° to 9.881°, is in the reflected view
+at (600,135).
+
+In plan, take the least |X| above 35 mm over both halves on each side
+in assembly coordinates, with the archive's −2.616 mm lower correction
+before registration. At Z = 2.125…35.875 every 0.25 mm the right edge
+RMS falls from 0.301 to 0.255 mm and left from 0.201 to 0.187 mm.
+The worst paired mean falls from 0.655 to 0.398 mm.
+
+**Draw risk increased.** Upper projected obstruction area along
+assembly +Y rises from 43.472 to 46.075 mm² and lower area along −Y
+from 109.200 to 109.549 mm². The offset shared master changes both
+halves. The upper gains 78 triangles and lower loses four. Rebuild
+the D-pad, A and START from the same crown. All 609 qualification
+verdicts remain unchanged, including 26 failures and 88 unknowns.
+The remaining conflicts preclude a straight-pull tooling release.
+
 ## Parting through the arches
 
 The common elevation grid in [controller_compile.omg](../../controller_compile.omg)
