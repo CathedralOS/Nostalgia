@@ -156,6 +156,40 @@ For the rear marking, assess a tool opening toward the rear. For the
 cord exit, check a joint through the bore axis or a transverse core
 against the grommet seat. Neither tool action has been qualified.
 
+### Side-action study
+
+After the [brow return](deck/README.md#inside-the-brow-above-the-cable),
+the paired Y survey still reports blocked regions. Check possible
+directions from the exported shells in their common millimetre frame.
+A die insert must clear both opposing walls and have room to withdraw.
+
+1. Weld each binary STL exactly and rebuild the half-edge pairs. Run
+   Fabrica's `shadow.inspect` on +Y. Join the exit and entry face indices
+   to the ranges in `features.json`.
+2. For each pair cast from its unrounded witness along +Y. Include in
+   the direct-gap column only pairs where the predicted entry face is
+   the first hit. The all-pair sum retains further overlaps. Projected
+   triangle intersections can double-count a region.
+3. At fractions 0.0001, 0.5 and 0.9999 of the gap cast 255 mm in each
+   candidate direction. Use −Z, +Z and the outboard X direction. Require
+   all three rays clear and the outward normals at **both** ends to
+   have dot product at least sin(1°) with that direction. Sum projected
+   areas of the corresponding direct pairs in mm².
+
+| Feature pair | All pairs | Direct gap | Pass −Z | Pass +Z | Pass outboard X |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lower rear field or legend, either face 54…56 | 42.702 | 28.738 | 28.738 | 0 | 6.597 |
+| Upper shoulder exit 26 or 27 | 25.794 | 25.762 | 0 | 0 | 0 |
+| Lower Pak sill 12 against base 0 | 15.420 | 15.420 | 0 | 0 | 0 |
+
+The crowned rear marking is a candidate for a −Z slide. A midpoint
+alone would also suggest +Z for 20.54 mm² at the shoulder, but access
+closes near the opposing walls. Review the shoulder and Pak sill as
+captured features needing a different parting surface, split insert or
+redesign. The three sampled directions cannot rule out an oblique tool.
+The screen leaves slide thickness, shutoffs, travel and whole-tool
+interference unverified. It changes no qualification result.
+
 ## Optical stick and rear Z button
 
 The upper shell carries an annular boss under the 32.30 mm gate opening. A 27.0 mm throat lets the module barrel pass. The 31.70 mm skirt bears on the annular ledge at Y = 34.8 mm.
