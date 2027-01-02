@@ -24,6 +24,8 @@ Run `--group GamePakContactTests::run` for the [CPU J1 connection](../../console
 
 The `loaded` capture also checks the actual opaque terminal mesh. It selects the gold material on the edge connectors, groups triangles by shared edges in the resolved scene and requires eight connected components supported to within 0.002 mm of the CPU pad plane. The earlier exposed-land model in `d23dc134` left eight components unsupported by 6.465 mm. An injected break across the new eight tails left eight unsupported upper pieces. The compiler separately checks the footprint, contact shape and spring motion.
 
+Check the three `JOYBUS_STACK` rows in `loaded`. The [contact stack](view/contact_stack.omg) calls [Fabrica seating.layer](https://github.com/CathedralOS/Fabrica/blob/62e8c8b/source/design/assembly/seating.omg) on the resolved opaque triangles before the cartridge replaces the board record. Each row reports the largest absolute error over both faces and all 60 columns at the [CPU-04 lands](../../consoles/n64/hardware/board/motherboard_reference.md#check-the-seated-foil). A stale pair of terminal assets at the old 16.800 mm floor must fail the last row by 0.035 mm. Retain the 0.002 mm readback limit even when the same asset passes the shell and plug clearance checks.
+
 ## Inspect the assemblies
 
 Build the native [inspector](inspect.omg) from the same checkout and assets as
@@ -77,6 +79,7 @@ positive right and Y positive down. Each pair gives predicted minus observed
 pixels. POWER and RESET centres use nominal heights of 55 and 54 mm. The
 first view also compares the actual scene's highest POWER rib vertices
 against the observation at (805, 282). The second lacks a separate rib reading.
+The following baseline used socket X = ±63.20 and ±35.00 at Y = 31.40.
 
 | View | Anchors RMS | Forward POWER | Rear POWER | RESET | Rib forward | Rib rear |
 | --- | ---: | --- | --- | --- | --- | --- |
@@ -104,24 +107,28 @@ Moving the face centres must leave each training error and camera distance uncha
 The earlier registration used the contact axis at Y = 31.40. The old
 [case window](../../consoles/n64/hardware/enclosure/console/port_fit.omg)
 was centred 1.15 higher. Treating that window as the face would give
-Y = 32.55. The circular pilot at Y = 29.60 has concentric face and contact
+Y = 32.55. The circular pilot at Y = 29.67 has concentric face and contact
 datums. The observations estimate the centres of the outer light rims.
 Pin tips sit behind the faces and the tilted case lies on a different plane.
 
-| Rear detent | Four-anchor RMS (px) | Camera distance (mm) | Faces RMS at Y = 31.40 | At 32.55 | At 29.60 |
-|---|---:|---:|---:|---:|---:|
-| Evan-Amos | 6.62 | 2197 | 4.44 | 6.32 | 6.09 |
-| Alternate | 0.54 | 858 | 2.15 | 3.12 | 2.39 |
+| Rear detent | Outer / inner axis X (mm) | Four-anchor RMS (px) | Distance (mm) | Faces RMS at Y = 31.40 | At 32.55 | At 29.67 |
+|---|---|---:|---:|---:|---:|---:|
+| Evan-Amos | ±63.20 / ±35 | 6.62 | 2197 | 4.44 | 6.32 | — |
+| Evan-Amos | ±64 / ±36 | 6.62 | 2197 | 5.12 | 6.64 | 6.75 |
+| Alternate | ±63.20 / ±35 | 0.54 | 858 | 2.15 | 3.12 | — |
+| Alternate | ±64 / ±36 | 0.54 | 858 | 2.37 | 3.36 | 2.37 |
 
-Repeat the comparison by varying only the Y of the three socket marks in
-[`observations`](landmarks.omg), keeping the original pixel readings.
-Using all seven points and the forward detent instead, Y = 31.40 → 29.60
-reduces fitted RMS from 7.56 to 7.27 px and 1.55 to 1.14 px.
-In those fits the three faces themselves constrain the camera. With only
+For each pair of X stations, vary only the Y of the three socket marks in
+[`observations`](landmarks.omg), keeping the yaw, face depth and pixel
+readings. At the revised X and Y the held-out RMS increases in both views
+relative to the original pin registration. With all seven points and the
+forward detent, the same change reduces fitted RMS from 7.56 to 7.37 px and
+1.55 to 1.12 px. In those fits the faces constrain the camera. With only
 four nearly coplanar training marks, small changes to their location or
 the assumed lens can shift the held-out projections appreciably.
 Use these discrepancies for review and the measured aperture sections for
-placement. Keep the `facade` camera fixed across revisions.
+placement. The [PCB comparison](../../consoles/n64/hardware/board/motherboard_reference.md#what-the-available-data-establishes)
+supplies a separate check on X. Keep the `facade` camera fixed across revisions.
 
 ### Inspect the pair
 

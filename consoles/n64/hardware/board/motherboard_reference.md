@@ -63,16 +63,41 @@ The dimensions below are in millimetres. Read the Gerber X coordinates directly 
 | Edge.Cuts bounds | X 58.68–217.61, Y 31.14–157.47 | X 0–218, Y 0–137 |
 | Width × depth | 158.93 × 126.33 | 218 × 137 |
 | Side mounting examples | Ø3.30 PTHs (62.96, 103.84) and (212.85, 103.66), X span 149.89 | Front outer Ø3.20 NPTHs (20, 6) and (198, 6), X span 178 |
-| Four Joybus middle contact X values | 74.06, 101.93, 173.89, 201.76 | 45.80, 74, 144, 172.20 |
-| Outer Joybus span | 127.70 | 126.40 |
+| Four Joybus middle contact X values | 74.06, 101.93, 173.89, 201.76 | 45, 73, 145, 173 |
+| Outer Joybus span | 127.70 | 128.00 |
 | Power and reset footprint X origins | 74.80 and 200.14, span 125.34 | 27 and 191, span 164 |
 | Cartridge location holes | Ø9.25 NPTHs (90.82, 46.10) and (184.88, 46.03), X span 94.06 | Ø2.60 guide holes (73, 108) and (145, 108), X span 72 |
 
 The two mounting patterns serve different stacks. No one-to-one correspondence is implied. A single scale factor cannot reconcile these dimensions. Scaling the reference to 218 mm would turn a 127.70 mm Joybus span into 175.16 mm. The 2.50 mm cartridge and approximately 4 mm Joybus pitches independently confirm the units. The authored board is **59.07 mm wider and 18.67 mm deeper** than the reproduction. Its front mounting pair by itself spans 19.07 mm more than the entire reference width.
 
-For a rough translation, centre on the two Ø9.25 holes at X = 137.85 and Y = 46.065. Align their midpoint with the authored cartridge slot at X = 0 and Z = −35.5. The resulting transform is X = drawing X − 137.85, Z = drawing Y − 81.565. This places the four Joybus middle contacts at X = −63.79, −35.92, 36.04, 63.91. The corresponding authored values are −63.20, −35, 35, 63.20. The largest lateral difference is 1.04 mm. The reference power and reset footprint origins now lie at X = −63.05 and 62.29, near the proposed case cap centres at −63 and 63.20. The authored PCB switches sit at ±82. The comparison does not locate switch stems or establish connector heights.
+For a rough translation, centre on the two Ø9.25 holes at X = 137.85 and Y = 46.065. Align their midpoint with the authored cartridge slot at X = 0 and Z = −35.5. The resulting transform is X = drawing X − 137.85, Z = drawing Y − 81.565. This places the four Joybus middle contacts at X = −63.79, −35.92, 36.04, 63.91. The authored values are −64, −36, 36, 64. The largest lateral difference fell from 1.04 to 0.21 mm. The reference power and reset footprint origins now lie at X = −63.05 and 62.29, near the proposed case cap centres at −63.45 and 63.60. The authored PCB switches sit at ±82. The comparison does not locate switch stems or establish connector heights.
 
 The reference's long rear edge changes Y by 0.568 mm. Its SW2 footprint has two coincident Ø1.70 plated hits at (197.12, 133.59). KiCad's project rules set hole clearance to ignore and co-located holes to warning. KiCad 10.0.9 with project rules reported zero errors and no opens. Rechecking the identical PCB without its project produced 499 clearance and nine hole clearance errors. These totals depend on the rules, fabrication process and omitted warnings. Inspect drill output independently.
+
+## Check the four Joybus footprints
+
+Select the twelve Ø2.00 plated drills between drawing Y = 150 and 153 in the [reference drill export](#reproduce-the-measurements). Keep the four groups of three in increasing X order. The following compares them with the [formed leads](../enclosure/peripherals/joybus_board.omg) and our top copper. The socket axes use the middle lands in X. Yaw affects the socket noses.
+
+| Port | Reference drill X (mm) | Trial board X (mm) | Trial minus registered X (mm) |
+|---|---|---|---|
+| P1 | 70.08, 74.06, 77.96 | 41, 45, 49 | −0.23, −0.21, −0.11 |
+| P2 | 97.89, 101.93, 105.86 | 69, 73, 77 | −0.04, −0.08, −0.01 |
+| P3 | 169.95, 173.89, 177.91 | 141, 145, 149 | −0.10, −0.04, −0.06 |
+| P4 | 197.81, 201.76, 205.77 | 169, 173, 177 | +0.04, +0.09, +0.08 |
+
+The [package tests](layout/packages_test.omg) compare all twelve trial land centres to the registered X positions within 0.25 mm. This regression limit rejects all twelve earlier positions, with errors up to 1.10 mm. The trial lands are at board Y = 19.20 or case Z = 53.30, **16.045–17.555 mm farther back** than the reference drills. Our feet use surface pads. The donor uses through holes. Neither positional agreement in X nor an electrical continuity check qualifies a replacement.
+
+Run `MotherboardPackageTests::run` to check the emitted 1.00 × 1.20 top copper, 1.15 × 1.35 mask openings and 1.00 × 1.20 paste apertures. The [simulation ZIP](../manufacturing/exports.omg) omits paste. Export KiCad IPC-D-356 separately and find J_P1 through J_P4. Pin order is VDD33, the matching JOYBUS_P1 through JOYBUS_P4 signal, then GND. The centres decode to the table above, allowing 0.00127 mm rounding from 0.1 mil units. A nominal 0.64 × 0.70 foot leaves 0.18 lateral and 0.25 end margin at each land. Confirm copper thickness, solder allowance and full lead formation separately. Keep the copper-free fit gauge separate from these simulated nets.
+
+### Check the seated foil
+
+[Board stock](../enclosure/console/nus001_datums.omg) spans Y = 15.20–16.80 mm. CPU-04 uses a nominal 35 µm of top copper beyond the laminate. The two [moulded supports](../../../../tools/n64_cad_compile/joybus/inspection.omg) per socket bear on the 16.80 mm surface. Each [formed terminal](../enclosure/peripherals/joybus_board.omg) meets the 16.835 mm exposed land at its own patch of 0.448 mm². Raising the foot shortens the rise under the bend. The socket axis, turned tip, overlap and pad centres stay fixed.
+
+The [connector lands](../enclosure/console/contact_lands.omg) follow the actual board rectangles and refuse any intersecting drill. They stay with the PCB. The [face atlas](layout/controller/laminate.omg) excludes these surfaces. Use the [loaded assembly check](../../../../tools/n64_mechanics/view/contact_stack.omg) to verify both sides of the laminate, lands and 0.30 mm feet at the centre and near the four corners of every contact. The 0.002 mm readback limit covers numeric mesh conversion only.
+
+The Gerbers specify artwork in the board plane. The KiCad drawing declares 1.600 mm general thickness without a copper stack drawing. Confirm whether a fabricator quotes core or finished thickness, then measure the pressed laminate, finished copper and mask under the supports. ENIG finish thickness, solder height, stencil thickness, lead springback and housing warpage remain unqualified. Measure the formed feet and run a soldering trial before releasing a drawing. A printed plastic fit sample cannot validate this metal stack.
+
+The same CPU-04 foil assumption feeds the ICs, cans and J1. The rear contacts use plated holes. The board display still places the D1 and R31 end strips on bare stock, 0.035 mm below their nominal copper seat. Recheck the light pipe and optical gap when those parts receive raised lands. Switches, expansion housing and remaining passive envelopes alone cannot establish solder joints.
 
 ## Rear connector drills
 
