@@ -29,6 +29,14 @@ provider between preparation and commit. Choose the path by its state buffer.
   into the [cluster hook](core/chi_cluster_hook.omg). Check
   `console_flush_chi_cluster_state` when returning CPU and dirty cache
   lines to the board.
+- Flush cluster state before falling back. A caller using the ordinary
+  frame scheduler can pass the remaining 1 to 256 instructions of its
+  current interval to `console_step_scheduled_for_chi`. Start each frame
+  run with a fresh `MaskedPollPath` and reuse it within that run. Honor
+  `stop_batch` and synchronize the RCP at the same boundaries as
+  `run_n64_until_frame`. This permits the same stable VI and PI reads
+  as the board. Keep `console_step_fallback_for_chi` for short grants
+  when the host needs more frequent opportunities to try a slot.
 
 ## Signal and display processors
 
