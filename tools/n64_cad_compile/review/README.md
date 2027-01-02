@@ -17,6 +17,21 @@ For each hand, find the front edge of the downward land in the grip region at 26
 
 A trial before the [elevation fit](../controller/deck/registration.md#elevation-across-the-web) held 0.180 mm everywhere. It still failed at X = +25.9 mm with a 13.275° change at the midpoint. The revised right joint peaks at 9.066° at X = +23.8 mm. These readings follow the assembled upper land. The independent drawing-frame study uses the mean outline of both lips and reports slightly different positions. These are local design checks. They do not establish a physically measured tolerance.
 
+## Inspect the outer bend of a shoulder
+
+Use the same trace executable on each finished shell. For an archived STL already in the exterior frame, select `--drawing-shoulder-rims` instead of undoing the controller pitch twice.
+
+```sh
+build/trace/n64_deck_trace --shoulder-rims build/n64_ctrl_upper.stl
+build/trace/n64_deck_trace --shoulder-rims build/n64_ctrl_lower.stl
+```
+
+The 56 `SIDE` rows sample drawing Z from −18 to −73 mm inclusive. Read Z, left and right outward distances from the centre, left and right Y, then the two zero-based triangle indices. An extreme can jump between faces along an almost vertical wall. Inspect the triangles before attributing a jump in Y to a change in width. Exit 2 on a bad STL or a missing side. Zero indicates a complete survey.
+
+Compare the bend at Z = −38 through −55 mm with the two sides of the same archived half. Preserve the individual measurements and report the RMS difference from the mean half-width. Check both at-rest and held key views separately. Improving this silhouette once opened a line of sight past the outer end of the lever.
+
+The controller form and the [console vent](../../../consoles/n64/hardware/enclosure/console/README.md) both use [Fabrica’s fixed columns](https://github.com/CathedralOS/Fabrica/blob/f49ab74/source/geometry/reference/README.md#sample-a-column-once). Each hit keeps its source triangle. Missing expected material makes the column incomplete.
+
 ## Register archived shells against the controller board
 
 This read-only mode uses the [archived FCAD reductions](../controller/README.md#face-and-grip-reference) and the [drill datums](../../../consoles/n64/hardware/board/controller_profile.omg). It does not load a current generated part. Use a checkout with the history of `ee3d767e`. Keep each file as a single base64 string without whitespace. The driver checks SHA-256 before decoding each file.
