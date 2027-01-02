@@ -36,17 +36,17 @@ For a photographic cross-check, project the old deck on a 1 mm grid in the cante
 
 Treat those changes as clues about the extent of the feature. They also depend on the camera and lighting. Landmark RMS was 9.37 px in the first frame and 2.00 px at 800 × 800 in the second fit. The resulting station uncertainty is several millimetres. Reprojecting the first photo on the earlier quintic roof moves the POWER contrast at 22 mm from 24 to 3 counts without changing a pixel of the source. Neither image establishes pocket depth.
 
-Run `n64_cad_compile console` and inspect both `ramp` records. The 15 and 19 mm probes remain relative to the rear detent. The return is now checked in the fixed housing frame on both sides. Require 0.20–1.20 mm drop at 25 mm and recovery to within 0.25 mm at 27.50 mm and at the old POWER probe 25 mm beyond the detent. At the new 27.50 mm probe the [previous roof](https://github.com/CathedralOS/Nostalgia/blob/1a35b45c/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) retained 0.954 mm at POWER and 0.367 mm at RESET. Both failed recovery. The two drops now measure −0.006 mm at 27.50 mm.
+Run `n64_cad_compile console` and inspect both `ramp` records. The 15 and 19 mm probes remain relative to the rear detent. The return is now checked in the fixed housing frame on both sides. Require 0.20–1.20 mm drop at 25 mm and recovery to within 0.25 mm at 27.50 mm and at the old POWER probe 25 mm beyond the detent. At the new 27.50 mm probe the [previous roof](https://github.com/CathedralOS/Nostalgia/blob/1a35b45c/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) retained 0.954 mm at POWER and 0.367 mm at RESET. Both failed recovery. The two drops now measure −0.001 mm at 27.50 mm.
 
 A second check measures **where the side steepens**. At a fixed 19 mm behind each guide centre, measure height above the bottom of the pocket after subtracting the surrounding camber. On each side the first 4 mm must rise by more than 0.25 mm. From 7 to 9 mm the rise must exceed 0.62 mm and beat the rise from 5 to 7 mm by more than 0.04 mm. These bounds distinguish the intended form. They are design checks pending measurement.
 
-The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.401–0.410 mm near the centre, 0.626–0.642 mm from 5 to 7 mm and 0.778–0.829 mm from 7 to 9 mm.
+The [previous 3 mm flat and 8 mm quintic return](https://github.com/CathedralOS/Nostalgia/blob/a67e9f2f/consoles/n64/hardware/enclosure/console/n64_console_surface.omg) passed the end probes. Its POWER centre rises only 0.148 and 0.154 mm in the first 4 mm. On both sides its steepest interval comes too early. The new four sections rise 0.406–0.408 mm near the centre, 0.625–0.627 mm from 5 to 7 mm and 0.840–0.841 mm from 7 to 9 mm.
 
-The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 3.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The assembled blank retains at least 1.86 mm of stock in the separation check.
+The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/source/geometry/solid_kernel/sections/profile.omg) uses tangent circular arcs. The cavity reference follows the same stations with a 9.85 mm run, 2.25 mm sag and 3.50 mm return radius. The exposed return would be too tight for a constant-thickness inside offset. Compare the normals before cutting, then check stock between both surfaces. The full blank has a 1.825 mm separation bound before machining.
 
 ## Recess sampling and acceptance
 
-The interior and exterior share sample positions through the offset check. Then cut out the selected exterior patch. The [track](https://github.com/CathedralOS/Fabrica/blob/32cb4e6/source/geometry/solid_kernel/sections/recess_track.omg) has 14 intervals on each straight rail and 36 on the semicircular end. Ten angular steps follow the bowl and six follow the tangent return. Keep the rim and an extra row 1.25 mm beyond it. Join this last row to the retained roof by replacing diagonals only within the connecting annulus. Changes to a single height-error threshold cannot recover that connectivity.
+The interior and exterior share sample positions through the offset check. Then cut out the selected exterior patch. The [track](https://github.com/CathedralOS/Fabrica/blob/32cb4e6/source/geometry/solid_kernel/sections/recess_track.omg) has 14 intervals on each straight rail and 36 on the semicircular end. Ten angular steps follow the bowl and six follow the tangent return. Keep the rim and an extra row 1.25 mm beyond it. Use another 1.25 mm beyond the outer row for [patch selection](approach.omg). This gives a 12 mm replacement window radius. The old 11.4 mm window failed to join the [corrected deck](../../../../../consoles/n64/hardware/enclosure/console/README.md#front-rise-and-nose-roll). Join this last row to the retained roof by replacing diagonals only within the connecting annulus. Changes to a single height-error threshold cannot recover that connectivity.
 
 Run `n64_cad_compile console` and inspect the following records for **both** controls. Coordinates in mm use the canted housing frame, with U transverse and V rearward. All tolerances compare the solid to the proposed design.
 
@@ -57,8 +57,8 @@ Run `n64_cad_compile console` and inspect the following records for **both** con
 
 | Control | Peak blank angle | Peak rear error | Min rear Y span | Peak lip error | Min lip Y span | Peak lip angle error |
 | --- | --- | --- | --- | --- | --- | --- |
-| POWER | 2.09° | 0.021 mm | 2.208 mm | 0.016 mm | 2.219 mm | 1.66° |
-| RESET | 2.16° | 0.021 mm | 2.208 mm | 0.015 mm | 2.226 mm | 1.65° |
+| POWER | 2.09° | 0.022 mm | 2.202 mm | 0.014 mm | 2.220 mm | 1.58° |
+| RESET | 2.31° | 0.018 mm | 2.198 mm | 0.016 mm | 2.222 mm | 1.74° |
 
 Slope and change of slope describe the recess after subtracting deck camber. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
 
@@ -75,8 +75,8 @@ Run `n64_cad_compile controls` and inspect both crown reports. Probe the pad on 
 | Loft | Peak error | Peak chord error |
 | --- | --- | --- |
 | [Original blank](https://github.com/CathedralOS/Nostalgia/blob/e66270c9/tools/n64_cad_compile/console/controls/actuators.omg) | 0.127 mm | 4.49° |
-| Rebuilt blank | 0.017 mm | 1.42° |
-| Finished RESET | 0.017 mm | 1.42° |
+| Rebuilt blank | 0.015 mm | 1.30° |
+| Finished RESET | 0.015 mm | 1.30° |
 
 ## Previewing engraved controls
 
