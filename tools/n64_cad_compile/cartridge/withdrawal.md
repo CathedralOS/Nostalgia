@@ -6,9 +6,9 @@ This study lowered the shell and trial card together by 3.70 mm. The measurement
 
 ## Which checks run during generation
 
-The [cartridge compiler](assembly.omg) inspects the generated solids and verifies wall sections, label lands, the recessed seat, bores and pilot floors. The previous land check used the tip height for [a 51.70 hinge](https://github.com/CathedralOS/Nostalgia/blob/f6c22f89/consoles/n64/hardware/enclosure/console/nus001_datums.omg). Keep that flat section for comparison. For the actual 47.20 hinge, [laminate.bearing](laminate.omg) also checks the outer surface and 2.00 wall at X = ±40 on both halves at each end of the [label clearance interval](README.md#fit-the-cartridge-labels). The two endpoints are full insertion and the lift at which the die clears the complete swept hub by 0.25. Repeat with −0.18, zero and +0.18 lateral play towards the hub.
+The [cartridge compiler](assembly.omg) inspects the generated solids and verifies wall sections, label lands, the recessed seat, bores and pilot floors. The previous land check used the tip height for [a 51.70 hinge](https://github.com/CathedralOS/Nostalgia/blob/f6c22f89/consoles/n64/hardware/enclosure/console/nus001_datums.omg). Keep that flat section for comparison. For the actual 47.20 hinge, [laminate.bearing](laminate.omg) also checks the outer surface and 2.00 wall at X = ±40 on both halves at each end of the [label clearance interval](README.md#fit-the-cartridge-labels). The two endpoints are full insertion and the lift at which the die clears the complete swept hub by 0.25. The initial study used −0.18, zero and +0.18 lateral play towards the hub. The current check extends to ±0.245.
 
-The rest of this note records **one-off measurements** on the exported parts. Use [the regeneration commands](../README.md#regenerate-and-inspect) for the `console` and `cartridge` targets. Check the binary STL hashes before comparing triangle numbers. Indices start at zero.
+The R46 study below records **one-off measurements** on the exported parts. Use [the regeneration commands](../README.md#regenerate-and-inspect) for the `console` and `cartridge` targets. Check the binary STL hashes before comparing triangle numbers. Indices start at zero.
 
 ## Did moving the case change its shape?
 
@@ -48,3 +48,22 @@ Repeat with 0.21634 subtracted from the transverse bounds, including the four ve
 | `n64_clamp_post.stl` | `3bf3c3a1d047ba4d` | 128 per post | 5.500 | 5.284 | 86 / 86 |
 
 Translate the first post in XZ by (0, 0), (40, 0), (40, 32), (86, 0) and (128, 36) to test the five [clamp positions](../../../consoles/n64/hardware/enclosure/console/nus001_datums.omg). The second and fourth positions limit post clearance. These are rigid translation bounds. A tilted cartridge, warped shell, assembly preload or other tolerance stack can consume the remaining clearance. Verify those physically before release.
+
+## Replay with the wider bearings
+
+Repeat the same comparison with the [revised guide and leaf](../../../consoles/n64/hardware/enclosure/console/README.md#bearing-clearances-at-assembly-limits).
+Replace the guide STL with the 1,104 triangle version whose hash begins
+`bc9c1c0bf17e43a2`. The 136 triangle leaf STL begins
+`11ebe742edd10395`. At both X stations the walls stay 2.00 thick at
+Y 37.928–37.977 in the seated sweep, 30.528–30.577 at the front label
+handoff and 32.528–32.577 at the rear. These use the nominal pivot
+height with ±0.245 lateral movement applied to the profile.
+
+For a conservative separate withdrawal trial, apply 0.27281 in the
+transverse bounds, covering ±0.12 in X and ±0.245 in Z together.
+Actual card movement relative to the guide has the smaller running
+limit. Keep the same posts and shell exports. The guide, roof, base,
+spreader and nearest clamp give 0.077, 0.164, 10.100, 3.627 and
+5.227 respectively. The limiting guide face is still 302.
+This is a rigid straight lift. It excludes guide retention, friction,
+cable loads, dimensional process errors and a tilted cartridge.

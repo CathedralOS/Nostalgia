@@ -57,7 +57,7 @@ Keep the assembly unpowered. Seat the front Nostalgia 64 artwork and the rear **
 
 Read both `LAMINATE` lines from the cartridge compiler. [The check](laminate.omg) verifies centre seating, extracts every directed boundary edge of the finished bed and checks the inward half-planes against both the CAD vertices and independently calculated die radii. Each must retain at least 0.60 of flat land, including corners. Every triangle above the bed must also clear the label laterally. A blank cut to the pocket mouth overruns the floor blend.
 
-The label must stay at least 0.15 inside the wall that stops the folded door. At nominal fit and ±0.18 play, both X ±40 strips still support the tip when the lower label edge clears the swept hub by 0.25. The specified 0.25 margin occurs at 7.40 of lift on the front and 5.40 on the rear. The check rejects a raised blank, excessive thickness, an overhanging bridge and a lower edge that outlasts wall contact. Clearances describe rigid nominal parts. Verify cut size, placement, adhesion, edge lift and repeated insertion on coupons.
+The label must stay at least 0.15 inside the wall that stops the folded door. At nominal fit and ±0.245 play, both X ±40 strips still support the tip when the lower label edge clears the swept hub by 0.25. The specified 0.25 margin occurs at 7.40 of lift on the front and 5.40 on the rear. The check rejects a raised blank, excessive thickness, an overhanging bridge and a lower edge that outlasts wall contact. Clearances describe rigid nominal parts. Verify cut size, placement, adhesion, edge lift and repeated insertion on coupons.
 
 ### Register the mouth to the board
 

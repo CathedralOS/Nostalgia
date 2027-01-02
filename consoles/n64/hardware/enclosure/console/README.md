@@ -490,13 +490,53 @@ The guide is 122.40 mm wide. The 3.30 mm upper cheeks keep the side of the beari
 
 ### Dust-door fit trial
 
-Make two [identical leaves](../peripherals/nus01_door.omg) and turn one through 180° about Y. The [hinge axes](nus001_datums.omg) sit at Y = 47.20 mm, 9.45 mm either side of slot center. Fit the leaves tilted under the four integral stop lands. Each land projects to |X| = 57.05 mm beside the rounded shell. At rest it bears on the top face of the corresponding leaf at Y = 47.45 mm. The compiler probes both sides of each stop, both barrels and the clearance to the roof. It sweeps both finished leaves through 90° in the guide, and checks for obstruction on reverse travel. The 0.25 mm end play and 0.35 mm roof clearance are nominal.
+Make two [identical leaves](../peripherals/nus01_door.omg) and turn one through 180° about Y. The [hinge axes](nus001_datums.omg) sit at Y = 47.20 mm, 9.54 mm either side of slot center. Fit the leaves tilted under the four integral stop lands. Each land projects to |X| = 57.05 mm beside the rounded shell. At rest it bears on the top face of the corresponding leaf at Y = 47.45 mm. The compiler probes both sides of each stop, both barrels and the clearance to the roof. It sweeps both finished leaves through 90° in the guide, and checks for obstruction on reverse travel. The 0.25 mm end play and 0.35 mm roof clearance are nominal.
 
-Use two 122 mm lengths of Ø0.45 spring wire through Ø0.52 bores. Bond 3.00 mm to the moving barrel at one end. With the leaf against its stops, preload 8° towards closure and bond the opposite end over the 3.20 mm fixed cheek. Leave the near cheek and remaining 112.35 mm of working span free of adhesive. Keep each bond out of the running gap. Assemble the second leaf with the same handedness before fitting the guide under the roof.
+Use two 122 mm lengths of Ø0.45 spring wire through Ø0.55 bores. Bond 3.00 mm to the moving barrel at one end. With the leaf against its stops, preload 8° towards closure and bond the opposite end over the 3.20 mm fixed cheek. Leave the near cheek and remaining 112.35 mm of working span free of adhesive. Keep each bond out of the running gap. Assemble the second leaf with the same handedness before fitting the guide under the roof.
 
-The [cam section](edge/doors.omg) uses the four roll chords of the actual [shell](../../../../../tools/n64_cad_compile/cartridge/body.omg) at X = ±40 mm, clear of the beds and grooves. [Travel](../peripherals/n64_cartridge_mesh.omg) follows shell lift relative to the guide. The former animated 45° opening at 35.6 mm of lift hung unsupported. The [lowered receiver](../../../../../tools/n64_cad_compile/cartridge/seating.md#installed-trial) moves first contact from 18.45 to 22.15 mm lift. At 11.20 mm and below, a tip corner rests on the wall at about 86.28°. The compiler probes the finished roll on each half and checks the seated bearing walls. The [travel tests](../../../../../tools/n64_mechanics/cartridge_tests.omg) measure tip and pivot positions in the resolved scene and reject the old motion.
+The [cam section](edge/doors.omg) uses the four roll chords of the actual [shell](../../../../../tools/n64_cad_compile/cartridge/body.omg) at X = ±40 mm, clear of the beds and grooves. [Travel](../peripherals/n64_cartridge_mesh.omg) follows shell lift relative to the guide. The former animated 45° opening at 35.6 mm of lift hung unsupported. The [lowered receiver](../../../../../tools/n64_cad_compile/cartridge/seating.md#installed-trial) moves first contact from 18.45 to 22.15 mm lift. At 11.20 mm and below, a tip corner rests on the wall at about 85.74°. The compiler probes the finished roll on each half and checks the seated bearing walls. The [travel tests](../../../../../tools/n64_mechanics/cartridge_tests.omg) measure tip and pivot positions in the resolved scene and reject the old motion.
 
-Read `DUST_LEAF` in the console compiler. With 0.11 mm card offset and 0.035 mm radial play each at cheek and barrel, there is only 0.020 mm nominal hub clearance. The 77 GPa shear-modulus assumption gives 0.385 to 4.594 N·mm per leaf, about 257 MPa peak wire shear and 4.81 MPa mean shear over the shorter bond. The 300 and 6 MPa ceilings are trial screens. This is a proposed return mechanism. No donor spring specification has been verified.
+### Bearing clearances at assembly limits
+
+The [radial check](edge/doors.omg) uses [Fabrica journal limits](https://github.com/CathedralOS/Fabrica/blob/02d7cec/source/geometry/mechanics/fasteners/journal.omg).
+Assume 0.275 ± 0.006 bore radius, 0.225 ± 0.0025 wire radius,
+0.003 radial axis error at each joint and at most 0.655 hub radius.
+These are proposed inspection bands in millimetres. The maximum angular
+step at each bore is below 24°. A 16-sided pin can give more travel
+than a turned pin. Use its apothem to bound the extra displacement.
+
+| Drawing | Bearing gap | Hub to case | Hub to guide | Both tips |
+|---|---:|---:|---:|---:|
+| R46, 9.45 centres, 0.260 bore radius | 0.018 | −0.017 | 0.143 | 0.190 |
+| 9.54 centres, 0.275 radius, original tips | 0.033 | 0.043 | 0.023 | 0.130 |
+| Same bearings, 0.045 setback at each tip | 0.033 | 0.043 | 0.023 | 0.220 |
+| Required minimum | 0.025 | 0.015 | 0.015 | 0.200 |
+
+The axis positions in the table are distances from the slot centre.
+Read `DUST_LEAF` in the console build. Each journal can move up to
+0.06578. Allow both shifts plus the 0.11 card offset, giving 0.242
+maximum approach. The 9.295 leaf span and 0.250 half thickness give a
+9.29836 tip radius. Check the opposing tips even where both turn
+inwards. The previous 0.400 centre gap was insufficient. The closed
+gap is now 0.490. The [motion tests](../../../../../tools/n64_mechanics/cartridge_tests.omg)
+reject both earlier drawings. Compare that wider opening against
+[the resolved board and guide](../../../../../tools/n64_mechanics/README.md#front-cameras).
+
+The 77 GPa torsion model gives 0.368 N·mm minimum preload and
+4.793 N·mm at the upper load limit. Peak wire shear is 259.2 MPa and
+mean shear on the shorter bond is 4.91 MPa, below the 300 and 6 MPa
+trial screens. The load estimate combines the smallest radius at rest
+and largest at the open angle with the maximum available travel.
+
+The full nominal swing checked 117 poses per side and reached 90°.
+At that endpoint the measured separation lower bound was 0.160.
+The aperture and side checks cover radial extremes independently.
+These bounds exclude axis bow, thermal expansion, tilt, leaf thickness
+variation, adhesive squeeze and resin warp. A 115.10 long, Ø0.55 bore
+has a length-to-diameter ratio above 209. Verify a split bearing or an
+inserted sleeve, tooling access, concentricity and bond process on a
+coupon before relying on this proposal. Original spring dimensions
+have not been established.
 
 Before making parts, establish pin fit, barrel straightness, adhesive compatibility and access, bond-edge stress, stop strength, leaf twist, insertion force, guide retention and a fatigue limit. A 115.10 mm long Ø0.52 bore likely needs an extruded profile. The gap model assumes parallel centered insertion and excludes runout, bow and friction. Check the real guide capture and worst-case tolerance stack before trusting it.
 
