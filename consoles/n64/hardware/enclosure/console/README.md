@@ -244,7 +244,37 @@ Count the openings independently of the roof profile. The [Evan-Amos three-quart
 
 The [new pattern](nus001_datums.omg) has 5.50 mm pitch, 2.90 mm width, 2.60 mm nominal webs and outer centres at |X| = 49.50. Each opening starts at Z = −8.50 and ends at +6.00 until |X| = 33.75. The front endpoints then follow an 18 mm radius to leave 5.21 mm of length at the outer stations. The corners have a nominal 0.70 mm radius. These are design dimensions inferred from the available evidence. Measure both ends of the grille and the opening depth on the intended mold revision before tooling.
 
-[Grille sampling](../../../../../tools/n64_cad_compile/console/grille.omg) allocates nine longitudinal stations across seven profiles using Fabrica’s minimum worst-case chord error. The compiler compares 60 withheld sections on solid lands against the archived roof. It requires less than 0.50 mm RMS, less than 1 mm peak error and more than 1.80 mm of vertical material there. It checks the change in Euler characteristic after opening all 19 paths. At each opening it requires air 0.10 mm inside and 1.80–3.20 mm of stock 0.10 mm outside each of four edge midpoints.
+[The roof](n64_console_surface.omg) passes the measurement table to [Fabrica’s section registration](https://github.com/CathedralOS/Fabrica/blob/f856baf/source/geometry/solid_kernel/sections/rails.omg). It registers nine (Z,Y) stations at each of eleven transverse sections before the cavity offset. They run from the trough, across the inflection and over the crown. Run `four-vents` in [the mechanical inspector](../../../../../tools/n64_mechanics/README.md) to see the roll from a grazing angle and inspect the outermost opening. The coarser envelope in [the surrounding deck](n64_console_surface.omg) remains outside the registered panel. Both skins use the same addresses for Fabrica's local grid subdivision. The crest needs short chords along the roll and the openings need intermediate stations in their long walls.
+
+Fit and check in the assembly frame, X right, +Y up and +Z towards the sockets. Keep the original vertical datum. These are design dimensions from a low-detail reconstruction. Three decimals in the control net preserve triangulation and do not establish scan accuracy.
+
+1. For the fit use the uppermost vertical hit on the [archived upper](https://github.com/CathedralOS/Nostalgia/blob/ee3d767e/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg). Sample X = 3.1, 15.5, 20.8, 27.9, 34.1, 40.3, 46.5, 52.7 on the positive side and Z = −11 through +23 in 0.5 mm steps. Exclude misses and points over 0.65 mm from the [preceding roof](https://github.com/CathedralOS/Nostalgia/tree/5df9c30b/consoles/n64/hardware/enclosure/assets). Where a preceding slot removes the reference, use the first fitted surface for that screen in the second pass. Keep the centre close to the first solid section and the front land on the 71.40 mm transverse crown.
+2. Fit Y at each section station with least squares. Treat each sample as a height constraint on the covering triangle. Penalise long edges with a large difference between their two unit geometric normals and give extra weight to diagonals. Hold the transverse section positions fixed. Mirror the half surface. For the second pass split changing rows, including diagonals, once through the broad roll and long openings and twice in the central roll. Split changing columns in the two lateral strips beyond the last outlet where the trough turns into the wing. Refit Y and the seven interior Z stations per section with the subdivided triangles. Keep at least 0.9 mm between adjacent Z values. Penalise departures from the first fit and apply an extra cost to turns over approximately 9°. The coordinates are saved design inputs. The compiler repeats the subdivision and measurements, not the fitting search.
+3. Verify on the separate sections at X = ±9.3, ±21.7, ±35.5 and ±41.0 using the 60 land samples in [grille.inspect](../../../../../tools/n64_cad_compile/console/grille.omg). For a wider comparison scan X = −54…54 and Z = −9…23 at 0.5 mm pitch. Keep all locations where both uppermost hits exceed 45 mm. Do not use the fitting exclusion here. On 9,371 common samples RMS height discrepancy fell from 0.23 to 0.18 mm and the 99th percentile from 0.83 to 0.71 mm. Peak discrepancy near a shifted outlet rose from 2.55 to 2.58 mm. The largest new difference is at X = −44.5, Z = 3.0. The section checks do not certify the position of each hole or a submillimetre match to stock hardware.
+
+The largest discrepancy crosses an aperture edge. The finished part has a full land at (−44.5, 3.0) in X,Z. The archive has about 0.07 mm of vertical stock at a chamfer there. At Z = 4.5 the two lands agree to about 0.01 mm. Compare openings separately before changing the crown.
+
+In the [loaded camera](../../../../../tools/n64_mechanics/README.md), compare the 1600 × 859 photograph at a dark threshold of 20/255 against projected opening centrelines. The camera registration residual is 9.37 px. Adjacent lands supplied heights for the endpoints, with about 1.6 mm uncertainty and no correction for occlusion. These are image checks only.
+
+| Aperture measure | Photograph | Proposed | Archive ee3d767e |
+| --- | ---: | ---: | ---: |
+| Count | 19 | 19 | 17 |
+| Mean pitch in px | 17.67 | 18.44 | 20.8 |
+| Centre length in px | 33 | 33 | 56 |
+| Penultimate length in px | 28–29 | 25–26 | 37 |
+| Outer length in px | 12–17 | 12 | 30–31 |
+
+Run the `console` compiler and compare `GRILLE_HOLDOUT` and `GRILLE_TURN` on the finished upper. For the 60 withheld heights on solid lands the compiler requires less than 0.50 mm RMS, less than 1 mm peak error and more than 1.80 mm of vertical material. It checks the change in Euler characteristic after opening all 19 paths. At each opening it requires air 0.10 mm inside and 1.80–3.20 mm of stock 0.10 mm outside each of four edge midpoints.
+
+`GRILLE_TURN` compares the geometric normals on both sides of each edge at Y = 45…72. Include diagonals and require both normals to have a +Y component of at least 0.01, excluding vertical punch walls and the underside. These local design budgets catch a steep, irregular break between apparently acceptable height samples. The right and left shoulders are tested separately. The comparison below uses the same punches and stock checks before and after changing the upper grid.
+
+| Finished part check | Earlier grid (5df9c30b) | Registered sections | Limit |
+| --- | ---: | ---: | ---: |
+| Withheld heights, RMS / peak mm | 0.211 / 0.760 | 0.127 / 0.521 | 0.50 / 1.00 |
+| Trough, abs(X) ≤ 57 and Z = −15…6 | 14.26° | 9.58° | 10° |
+| Crest, abs(X) ≤ 37 and Z = 6…24 | 43.75° | 9.50° | 10° |
+| Each shoulder, abs(X) = 37…57 and Z = 6…24 | 31.90° | 9.06° | 10° |
+| Long slots, abs(X) ≤ 36 and Z = −9…6 | 11.19° | 7.31° | 8° |
 
 The grille also has a local sheet inspection. Within |X| ≤ 54, Y = 45…70 and Z = −10…8, test every triangle centroid whose normal is within 45° of either vertical direction. Each probe must see air outwards and one opposing skin 1.80–3.20 mm away inwards along Y. The mean uses projected area. Straight slot walls can acquire tiny slopes when quantized. Limit the total projection of excluded faces to a 0.001 mm strip around the bounding rectangles of the 19 full-size punches. This is a sampled axial measurement. Check wall thickness normal to the surface separately.
 

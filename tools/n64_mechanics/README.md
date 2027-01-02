@@ -44,7 +44,9 @@ and rear shoulder, `ports` for the power switch, controller sockets and cartridg
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 
-Use `joints` for the deck from the front and both shoulder keys at rest and fully pressed. The press command uses the controller motion solver. Both positions count in the closed assembly survey. Prefix a rendered mode with `trace-` to compare the same cameras using full-scene ray tests. For example, run `joints` and `trace-joints` in different directories to check for light leaks in real time. The output names match.
+Use `joints` for the deck from the front and both shoulder keys at rest and fully pressed. The press command uses the controller motion solver. Both positions count in the closed assembly survey. Run `four-vents` on the assembled console to inspect the [exhaust return](../../consoles/n64/hardware/enclosure/console/README.md#vent-paths). The 42 mm views look along the crest from low on the right (`vent-graze.png`) and across the right-hand short outlet (`vent-end.png`). Check the silhouette and the change in slope along the slot walls. Use the compiler's `GRILLE_TURN` and `GRILLE_HOLDOUT` records for geometric measurements.
+
+Prefix a rendered mode with `trace-` to compare the same cameras using full-scene ray tests. For example, run `joints` and `trace-joints` in different directories to check for light leaks in real time. The output names match.
 
 Prefix a rendered mode with `four-` to cast four primary samples per pixel. For instance, `four-joints` repeats the five joint views and `four-trace-joints` traces them. The PNGs retain their original size. Ownership counts and first-hit locations use the doubled grid **before** colour averaging. Use `four-sealed` to reject even one exposed sample. Keep each run in its own directory.
 

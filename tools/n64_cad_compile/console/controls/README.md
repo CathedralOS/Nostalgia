@@ -5,7 +5,9 @@ The [mechanical compiler](../../README.md) generates the case, actuators and [me
 | Tool | Responsibility |
 | --- | --- |
 | [Guides](guides.omg) | Sample the roof, join the two wells, cut the cap and stem profiles, and verify the stepped seats |
-| [Finger relief](relief.omg) | Sample and retile the roof, then section each finished approach |
+| [Finger relief](relief.omg) | Check the inside offset, then section each finished approach |
+| [Approach](approach.omg) | Place the shared recess tool in the switch frame and sample the roof at the prescribed stations |
+| [Rim](rim_check.omg) | Test actual edges after machining or after STL readback |
 | [Facet departure](departure.omg) | Check face inclination and height on both uncut recesses |
 | [Actuators](actuators.omg) | Loft the cap and link, form the thumb ridge, engrave the cap, and check the moving envelope |
 | [RESET pad](reset_crown.omg) | Set the continuous crown and check its sections before and after engraving |
@@ -44,18 +46,19 @@ The [Fabrica section](https://github.com/CathedralOS/Fabrica/blob/d93bb032/sourc
 
 ## Recess sampling and acceptance
 
-The interior and exterior share sample positions through the offset check. Refine the exterior alone in four passes, inserting a vertex on the design field where an edge midpoint misses it by more than 0.012 mm. Include the straight flanks as well as the rear arch. After each pass, [Fabrica](https://github.com/CathedralOS/Fabrica/blob/8a154919ee39186166555e2803e83450388cc0dd/source/geometry/solid_kernel/sections/subdivide.omg) can exchange a diagonal to improve projected triangle shape. Limit each exchange to 0.025 mm vertical change and retain only pairs of selected roof faces. This is a per-exchange limit. Check the resulting surface independently before cutting the wells.
+The interior and exterior share sample positions through the offset check. Then cut out the selected exterior patch. The [track](https://github.com/CathedralOS/Fabrica/blob/32cb4e6/source/geometry/solid_kernel/sections/recess_track.omg) has 14 intervals on each straight rail and 36 on the semicircular end. Ten angular steps follow the bowl and six follow the tangent return. Keep the rim and an extra row 1.25 mm beyond it. Join this last row to the retained roof by replacing diagonals only within the connecting annulus. Changes to a single height-error threshold cannot recover that connectivity.
 
 Run `n64_cad_compile console` and inspect the following records for **both** controls. Coordinates in mm use the canted housing frame, with U transverse and V rearward. All tolerances compare the solid to the proposed design.
 
-- `relief` checks every upper face whose centroid is within |U| ≤ 10.50 and V = 0…28. Require height error below 0.075 mm and inclination error at most 8.5° against the local field gradient. This rounds down the angle of a 0.075 mm rise over a 0.50 mm chord. Evaluate the gradient by centred differences at ±0.005 mm. A centroid sample cannot bound departure everywhere inside a face.
+- `relief` checks every upper face whose centroid is within |U| ≤ 10.50 and V = 0…28. Require height error below 0.030 mm and inclination error at most 3° against the local field gradient. Evaluate the gradient by centred differences at ±0.005 mm. A centroid sample cannot bound departure everywhere inside a face.
+- `rim` requires a mesh edge within 0.020 mm of each of 641 points along the 64.045 mm U, including the rail ends. Use `n64_deck_trace --rims build/n64_cad_top.stl` for the same check on the exported upper. The four-pass height refinement in [R31](https://github.com/CathedralOS/Nostalgia/tree/af03198e) met the old height and slope limits but passed only 0 POWER and 4 RESET stations. Both new tracks pass all 641. These are discrete distances to nearby edges, not a proof of continuity or a survey of an original console.
 - `ramp` measures finished Y sections at 41 transverse positions spaced by 0.50 mm and 16 rearward positions from 18.25 through 29.50 mm spaced by 0.75 mm. Require more than 1.70 mm of vertical stock and less than 0.075 mm departure at each of the 656 samples per control.
 - `lip` makes the same height and stock checks at 176 additional finished sites per control. Take |U| = 8.25, 8.75, 9.25 and 9.75 on both sides of the aperture and V = 2.25…18 in 0.75 mm steps. Compare 132 transverse chord angles with the corresponding angles of the design. The maximum difference must be below atan(0.075 / 0.50).
 
 | Control | Peak blank angle | Peak rear error | Min rear Y span | Peak lip error | Min lip Y span | Peak lip angle error |
 | --- | --- | --- | --- | --- | --- | --- |
-| POWER | 5.31° | 0.012 mm | 2.197 mm | 0.017 mm | 2.213 mm | 2.56° |
-| RESET | 7.52° | 0.011 mm | 2.198 mm | 0.021 mm | 2.222 mm | 2.35° |
+| POWER | 2.09° | 0.021 mm | 2.208 mm | 0.016 mm | 2.219 mm | 1.66° |
+| RESET | 2.16° | 0.021 mm | 2.208 mm | 0.015 mm | 2.226 mm | 1.65° |
 
 Slope and change of slope describe the recess after subtracting deck camber. The Y span does not certify normal thickness, stock between probes or freedom from hidden voids.
 
