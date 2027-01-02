@@ -3,6 +3,10 @@
 use {silicon_core}/fault.omg;
 use {omega}/language/core/collections/slice.omg;
 use {silicon_mips}/vr4300_registers.omg as registers;
+use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+use {silicon_mips}/tiers/vr4300_chi_runtime_emit.omg as chi_rt;
+use {silicon_mips}/tiers/vr4300_chi_cluster.omg as chi_cl;
+use chi_cluster_hook.omg as chi_cl_hook;
 use rcp/rcp.omg as rcp_io;
 use pif/pif.omg;
 use rsp/rsp.omg;
@@ -3877,4 +3881,112 @@ public machine test_materialize_stale_fb_chronological_multi_slot_replay()
     assert_true(ok);
     assert_true((rdram[0x2000u64] == 0x00u8) && (rdram[0x2001u64] == 0x3Fu8));
     assert_true((rdram[0x2008u64] == 0x07u8) && (rdram[0x2009u64] == 0xC1u8));
+}
+
+// Regression test for direct-chained VR4300 Chi cluster hook (`chi_cluster_hook.omg`):
+// verifies native `@mutable [u64]` GPR + incremental L1 D-cache line sync/unpack,
+// dirty RDRAM page invalidation drain, delay-slot bailout handoff, and thrash retirement.
+public machine test_chi_cluster_hook_sync_commit_and_thrash_retire()
+    satisfies Iris64N64Tests::run
+    crashes? Trap
+{
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable rdram: [u8; 65536];
+    let pc0: u64 = 0xFFFF_FFFF_8000_1000u64;
+    // Place two valid NOPs at 0x1000..0x1008 in RDRAM
+    rdram[0x1000u64] = 0x24u8;
+    rdram[0x1001u64] = 0x42u8;
+    rdram[0x1002u64] = 0x00u8;
+    rdram[0x1003u64] = 0x01u8;
+    rdram[0x1004u64] = 0u8;
+    rdram[0x1005u64] = 0u8;
+    rdram[0x1006u64] = 0u8;
+    rdram[0x1007u64] = 0u8;
+
+    mutable meta: |chi_cl|::Vr4300ChiClusterMeta = |chi_cl|::Vr4300ChiClusterMeta {
+        ok: true,
+        bytes_written: 64u64,
+        block_count: 1u64,
+        ..
+    };
+    meta.block_pcs[0] = pc0;
+    meta.block_hashes[0] = |t2_pre|::hash_vr4300_rdram_span(@rdram[..], pc0, 2u64);
+    meta.block_words[0] = 2u32;
+
+    mutable tbl: |chi_cl_hook|::N64ChiClusterTable = |chi_cl_hook|::create_n64_chi_cluster_table();
+    |console|::console_load_chi_cluster(@mutable n64, @mutable tbl, @rdram[..], @meta);
+    assert_true(tbl.active && (tbl.valid_mask == 1u64));
+
+    n64.cpu.pc = pc0;
+    n64.cpu.gpr[2] = 41u64;
+    n64.l1_cache.d_tag[3] = 0xC000_0001u32;
+    n64.l1_cache.d_words[12] = 0x1122_3344u32;
+    n64.l1_cache.d_words[13] = 0x5566_7788u32;
+    mutable st: [u64; 1792];
+
+    let arg: u64 = |console|::console_prepare_chi_cluster_call(@mutable n64, @mutable tbl, @rdram[..], 256u64, @mutable st[..]);
+    assert_true((arg >> 16u64) == 256u64 && (arg & 0xFFFFu64) == 0u64);
+    assert_true(st[2] == 41u64);
+    assert_true(st[|chi_rt|::CHI_W_DCACHE_TAG + 3u64] == 0xC000_0001u64);
+    assert_true(st[|chi_rt|::CHI_W_DCACHE_DATA + 6u64] == 0x1122_3344_5566_7788u64);
+    assert_true(st[|chi_rt|::CHI_W_BLOCK_VALID] == 1u64);
+
+    // Simulate Chi cluster execution: update GPR[2], mutate L1 line 3, mark L1 dirty + RDRAM page 1 dirty, delay-slot bail!
+    st[2] = 42u64;
+    st[|chi_rt|::CHI_W_PC] = pc0 +% 8u64;
+    st[|chi_rt|::CHI_W_BRANCH_TGT] = pc0 +% 32u64;
+    st[|chi_rt|::CHI_W_EXIT_FLAGS] = 2u64;
+    st[|chi_rt|::CHI_W_DCACHE_DATA + 6u64] = 0xDEAD_BEEF_CAFE_BABEu64;
+    st[|chi_rt|::CHI_W_DCACHE_TAG + 3u64] = 0xC000_0002u64;
+    st[|chi_rt|::CHI_W_DIRTY_META] = 3u64;
+    st[|chi_rt|::CHI_W_L1_DIRTY] = 1u64 <<% 3u64;
+    st[|chi_rt|::CHI_W_DIRTY_PAGES] = 1u64 <<% 1u64;
+
+    |console|::console_commit_chi_cluster_call(@mutable n64, @mutable tbl, @mutable st[..], 2u64);
+    assert_true(n64.cpu.gpr[2] == 42u64);
+    assert_true(n64.cpu.pc == pc0 +% 8u64);
+    assert_true(n64.cpu.branch_pending && (n64.cpu.branch_target == pc0 +% 32u64));
+    assert_true((n64.l1_cache.d_words[12] == 0xDEAD_BEEFu32) && (n64.l1_cache.d_words[13] == 0xCAFE_BABEu32));
+    assert_true(n64.l1_cache.d_tag[3] == 0xC000_0002u32);
+    assert_true(n64.code_pages.total_invalidations >= 1u64);
+    assert_true(!tbl.buf_owns_cpu && (tbl.bails == 1u64));
+
+    // Verify 7 more short bails retire slot 0 from `slot_lut` & `retired_mask`
+    n64.cpu.pc = pc0;
+    n64.cpu.branch_pending = false;
+    retire_loop(@mutable n64, @mutable tbl, @rdram[..], @mutable st[..], 0u64);
+    assert_true((tbl.retired_mask & 1u64) != 0u64);
+    let after: u64 = |console|::console_prepare_chi_cluster_call(@mutable n64, @mutable tbl, @rdram[..], 256u64, @mutable st[..]);
+    assert_true(after == 0u64);
+
+    machine retire_loop(
+        c: @mutable |console|::N64Console,
+        t: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        ram: @[u8],
+        s: @mutable [u64],
+        i: u64
+    )
+        requires i <= 7u64 && s.length >= 1792u64
+        terminates by 7u64 - i
+        reaches none
+    {
+        transition i < 7u64 { false -> {}, true -> r1(c, t, ram, s, i) }
+    }
+    machine r1(
+        c: @mutable |console|::N64Console,
+        t: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        ram: @[u8],
+        s: @mutable [u64],
+        i: u64
+    )
+        requires i < 7u64 && s.length >= 1792u64
+        terminates by 7u64 - i
+        reaches none
+    {
+        _ = |console|::console_prepare_chi_cluster_call(c, t, ram, 256u64, s);
+        s[|chi_rt|::CHI_W_PC] = c.cpu.pc;
+        s[|chi_rt|::CHI_W_EXIT_FLAGS] = 1u64;
+        |console|::console_commit_chi_cluster_call(c, t, s, 0u64);
+        retire_loop(c, t, ram, s, i + 1u64);
+    }
 }

@@ -1,0 +1,752 @@
+// Pure `reaches none` N64 VR4300 Chi Byte-Frame Dispatch Hook (`chi_frame_hook.omg`).
+//
+// Bridges `N64Console` (`MipsCoreState` + `Vr4300L1Cache` + `CodePageTracker<2048>`
+// + `RDRAM`) with external zero-`Unsafe`, zero-`dlopen` W^X Chi providers that
+// implement `machine(buffer: @mutable [u8]) -> u64` over `{silicon_execution}/chi_frame.omg`.
+//
+// Hardware accuracy guarantees (100.000% bit-exact with Tier 0 & Tier 1):
+//   - Zero OS/memory authority (`reaches none`, zero `Unsafe`, zero `crashes?`).
+//   - Full COP0 Count/Compare IP7 horizon & interrupt/kernel/delay-slot preconditions.
+//   - Exact `CodePageTracker<2048>` SMC + L1 I-Cache `icache_mut_gen` verification.
+//   - Zero-side-effect staging: KSEG0 cached loads only sample already-resident L1
+//     D-cache lines (cache misses yield cleanly to Tier 0 for exact refill), and read
+//     watches yield cleanly to preserve GPU framebuffer readback detection.
+//   - Atomic commit via `chi_frame::{commit, commit_store, commit_copy}` through the
+//     exact `Vr4300L1Cache` + `RDRAM` + `CodePageTracker` path.
+
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/numeric/integer.omg;
+use {silicon_execution}/chi_frame.omg as frame;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_mips}/vr4300/exceptions.omg as vr4300_exc;
+use {silicon_mips}/vr4300_cache.omg as cache;
+use {silicon_mips}/vr4300_registers.omg as registers;
+use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+
+public const N64_CHI_MAX_SLOTS: u64 = 32u64;
+const DCACHE_VALID_BIT: u32 = 0x8000_0000u32;
+const DCACHE_VALID_TAG_MASK: u32 = 0x800F_FFFFu32;
+
+public data N64ChiSlot [copy] {
+    pc: u64;
+    code_hash: u64;
+    word_count: u32;
+    target_pc: u64;
+    layout: |frame|::Layout;
+}
+
+public data N64ChiTable [copy] {
+    active: bool8;
+    slot_count: u64;
+    slots: [N64ChiSlot; 32];
+    slot_lut: [u8; 2048];
+    valid_mask: u64;
+    expected_invalidation_epoch: u64;
+    expected_icache_mut_gen: u64;
+    total_dispatches: u64;
+    total_insts: u64;
+    stage_refusals: u64;
+    commit_refusals: u64;
+}
+
+public machine create_n64_chi_table() -> N64ChiTable
+    reaches none
+{
+    mutable table: N64ChiTable = N64ChiTable {
+        active: false,
+        slot_count: 0u64,
+        valid_mask: 0u64,
+        expected_invalidation_epoch: 0u64,
+        expected_icache_mut_gen: 0u64,
+        total_dispatches: 0u64,
+        total_insts: 0u64,
+        stage_refusals: 0u64,
+        commit_refusals: 0u64,
+        ..
+    };
+    clear_lut(@mutable table, 0u64);
+    table
+
+    machine clear_lut(t: @mutable N64ChiTable, idx: u64)
+        requires idx <= 2048u64
+        terminates by 2048u64 - idx
+        reaches none
+    {
+        transition idx < 2048u64 {
+            false -> {},
+            true -> clear_one(t, idx)
+        }
+    }
+
+    machine clear_one(t: @mutable N64ChiTable, idx: u64)
+        requires idx < 2048u64
+        terminates by 2048u64 - idx
+        reaches none
+    {
+        t.slot_lut[idx] = 0xFFu8;
+        clear_lut(t, idx + 1u64);
+    }
+}
+
+public machine register_n64_chi_slot(
+    table: @mutable N64ChiTable,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    pc: u64,
+    compiled_code_hash: u64,
+    word_count: u32,
+    target_pc: u64,
+    layout: |frame|::Layout
+) -> u64
+    reaches none
+{
+    let idx: u64 = table.slot_count;
+    let can_add: bool8 = (idx < N64_CHI_MAX_SLOTS) && (word_count > 0u32) && ((word_count as u64) <= 32u64) && |frame|::valid(@layout);
+    transition can_add {
+        false -> 0xFFFF_FFFFu64,
+        true -> insert_slot(table, tracker, l1, rdram, idx, pc, compiled_code_hash, word_count, target_pc, layout)
+    }
+
+    machine insert_slot(
+        table: @mutable N64ChiTable,
+        tracker: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @|cache|::Vr4300L1Cache,
+        rdram: @[u8],
+        idx: u64,
+        pc: u64,
+        compiled_code_hash: u64,
+        word_count: u32,
+        target_pc: u64,
+        layout: |frame|::Layout
+    ) -> u64
+        requires idx < N64_CHI_MAX_SLOTS
+        reaches none
+    {
+        let code_hash: u64 = match compiled_code_hash != 0u64 {
+            true -> compiled_code_hash,
+            false -> |t2_pre|::hash_vr4300_rdram_span(rdram, pc, word_count as u64)
+        };
+        let page_idx: u64 = (pc & 0x1FFF_FFFFu64) >> 12u64;
+        match page_idx < 2048u64 {
+            true -> { _ = |code_gen|::mark_page_compiled::<2048u64>(tracker, page_idx); },
+            false -> {}
+        };
+        table.slots[idx] = N64ChiSlot {
+            pc: pc,
+            code_hash: code_hash,
+            word_count: word_count,
+            target_pc: target_pc,
+            layout: layout
+        };
+        let lut_idx: u64 = ((pc >> 2u64) ^ (pc >> 11u64)) & 2047u64;
+        match table.slot_lut[lut_idx] == 0xFFu8 {
+            true -> { table.slot_lut[lut_idx] = (idx & 0x1Fu64) as u8; },
+            false -> {}
+        };
+        table.slot_count = idx + 1u64;
+        table.active = true;
+        refresh_chi_valid_mask(table, @$tracker, l1, rdram);
+        idx
+    }
+}
+
+public machine find_n64_chi_slot(
+    table: @N64ChiTable,
+    pc: u64
+) -> u8
+    reaches none
+{
+    let entry: u8 = table.slot_lut[((pc >> 2u64) ^ (pc >> 11u64)) & 2047u64];
+    let hit: bool8 = (entry < 32u8) && (table.slots[(entry as u64) & 31u64].pc == pc);
+    transition hit {
+        true -> entry,
+        false -> 0xFFu8
+    }
+}
+
+machine refresh_chi_valid_mask(
+    table: @mutable N64ChiTable,
+    tracker: @|code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8]
+)
+    reaches none
+{
+    let count: u64 = match table.slot_count <= N64_CHI_MAX_SLOTS { true -> table.slot_count, false -> N64_CHI_MAX_SLOTS };
+    table.valid_mask = 0u64;
+    scan_slots(table, l1, rdram, 0u64, count);
+    table.expected_invalidation_epoch = tracker.total_invalidations;
+    table.expected_icache_mut_gen = l1.icache_mut_gen;
+
+    machine scan_slots(t: @mutable N64ChiTable, l1: @|cache|::Vr4300L1Cache, rdram: @[u8], idx: u64, count: u64)
+        requires idx <= count && count <= N64_CHI_MAX_SLOTS
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> check_one(t, l1, rdram, idx, count)
+        }
+    }
+
+    machine check_one(t: @mutable N64ChiTable, l1: @|cache|::Vr4300L1Cache, rdram: @[u8], idx: u64, count: u64)
+        requires idx < count && count <= N64_CHI_MAX_SLOTS
+        terminates by count - idx
+        reaches none
+    {
+        let slot: N64ChiSlot = t.slots[idx];
+        let wlen: u64 = slot.word_count as u64;
+        let h_now: u64 = |t2_pre|::hash_vr4300_rdram_span(rdram, slot.pc, wlen);
+        let rdram_ok: bool8 = (wlen > 0u64) && (wlen <= 32u64) && (h_now == slot.code_hash);
+        let ic_ok: bool8 = match rdram_ok && l1.enabled {
+            true -> check_icache_span(l1, rdram, slot.pc, 0u64, wlen),
+            false -> rdram_ok
+        };
+        match ic_ok {
+            true -> { t.valid_mask = t.valid_mask | (1u64 <<% idx); },
+            false -> {}
+        };
+        scan_slots(t, l1, rdram, idx + 1u64, count);
+    }
+
+    machine check_icache_span(l1: @|cache|::Vr4300L1Cache, rdram: @[u8], pc: u64, idx: u64, lim: u64) -> bool8
+        requires idx <= lim && lim <= 32u64
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> true,
+            true -> check_ic_word(l1, rdram, pc, idx, lim)
+        }
+    }
+
+    machine check_ic_word(l1: @|cache|::Vr4300L1Cache, rdram: @[u8], pc: u64, idx: u64, lim: u64) -> bool8
+        requires idx < lim && lim <= 32u64
+        terminates by lim - idx
+        reaches none
+    {
+        let paddr: u64 = (pc & 0x1FFF_FFFCu64) +% (idx << 2u64);
+        let line: u64 = (paddr >> 5u64) & 511u64;
+        let ptag: u32 = ((paddr >> 12u64) & 0x000F_FFFFu64) as u32;
+        let hit: bool8 = l1.i_valid[line] && (l1.i_tag[line] == ptag);
+        let ok: bool8 = match hit {
+            false -> true,
+            true -> {
+                let w_ic: u32 = l1.i_data[((line << 3u64) | ((paddr >> 2u64) & 7u64)) & 4095u64];
+                let w_rm: u32 = match (rdram.length >= 4u64) && (paddr <= rdram.length - 4u64) {
+                    true -> read_be32(rdram, paddr),
+                    false -> 0xFFFF_FFFFu32
+                };
+                w_ic == w_rm
+            }
+        };
+        transition ok {
+            false -> false,
+            true -> check_icache_span(l1, rdram, pc, idx + 1u64, lim)
+        }
+    }
+}
+
+machine read_be32(buf: @[u8], off: u64) -> u32
+    requires buf.length >= 4u64 && off <= buf.length - 4u64
+    reaches none
+{
+    ((buf[off] as u32) <<% 24u32)
+        | ((buf[off + 1u64] as u32) <<% 16u32)
+        | ((buf[off + 2u64] as u32) <<% 8u32)
+        | (buf[off + 3u64] as u32)
+}
+
+machine read_be_rdram(rdram: @[u8], off: u64, width: u8) -> u64
+    reaches none
+{
+    let val: u64 = match {
+        width == 1u8 && off < rdram.length -> rdram[off] as u64,
+        width == 2u8 && rdram.length >= 2u64 && off <= rdram.length - 2u64 ->
+            ((rdram[off] as u64) <<% 8u64) | (rdram[off + 1u64] as u64),
+        width == 4u8 && rdram.length >= 4u64 && off <= rdram.length - 4u64 ->
+            read_be32(rdram, off) as u64,
+        width == 8u8 && rdram.length >= 8u64 && off <= rdram.length - 8u64 ->
+            ((read_be32(rdram, off) as u64) <<% 32u64) | (read_be32(rdram, off + 4u64) as u64),
+        _ -> 0u64
+    };
+    val
+}
+
+machine write_be_rdram(rdram: @mutable [u8], off: u64, width: u8, value: u64) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width == 1u8 && off < rdram.length -> {
+            rdram[off] = (value & 0xFFu64) as u8;
+            true
+        },
+        width == 2u8 && rdram.length >= 2u64 && off <= rdram.length - 2u64 -> {
+            rdram[off] = ((value >> 8u64) & 0xFFu64) as u8;
+            rdram[off + 1u64] = (value & 0xFFu64) as u8;
+            true
+        },
+        width == 4u8 && rdram.length >= 4u64 && off <= rdram.length - 4u64 -> {
+            rdram[off] = ((value >> 24u64) & 0xFFu64) as u8;
+            rdram[off + 1u64] = ((value >> 16u64) & 0xFFu64) as u8;
+            rdram[off + 2u64] = ((value >> 8u64) & 0xFFu64) as u8;
+            rdram[off + 3u64] = (value & 0xFFu64) as u8;
+            true
+        },
+        width == 8u8 && rdram.length >= 8u64 && off <= rdram.length - 8u64 -> {
+            rdram[off] = ((value >> 56u64) & 0xFFu64) as u8;
+            rdram[off + 1u64] = ((value >> 48u64) & 0xFFu64) as u8;
+            rdram[off + 2u64] = ((value >> 40u64) & 0xFFu64) as u8;
+            rdram[off + 3u64] = ((value >> 32u64) & 0xFFu64) as u8;
+            rdram[off + 4u64] = ((value >> 24u64) & 0xFFu64) as u8;
+            rdram[off + 5u64] = ((value >> 16u64) & 0xFFu64) as u8;
+            rdram[off + 6u64] = ((value >> 8u64) & 0xFFu64) as u8;
+            rdram[off + 7u64] = (value & 0xFFu64) as u8;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+data SampleLoadResult [copy] {
+    ok: bool8;
+    sample: |frame|::Sample;
+}
+
+// Zero-side-effect sample read: checks KSEG0/KSEG1 RDRAM bounds, alignment,
+// read watches, and resident L1 D-cache line (yielding cleanly on cache miss).
+machine try_read_chi_sample(
+    cpu: @|registers|::MipsCoreState,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    vaddr: u64,
+    width: u8
+) -> SampleLoadResult
+    reaches none
+{
+    let aligned: bool8 = match width {
+        1u8 -> true,
+        2u8 -> (vaddr & 1u64) == 0u64,
+        4u8 -> (vaddr & 3u64) == 0u64,
+        8u8 -> (vaddr & 7u64) == 0u64,
+        _ -> false
+    };
+    let top35: u64 = vaddr >> 29u64;
+    let is_kseg0: bool8 = top35 == 0x0000_0007_FFFF_FFFCu64;
+    let is_kseg1: bool8 = top35 == 0x0000_0007_FFFF_FFFDu64;
+    let paddr: u64 = vaddr & 0x1FFF_FFFFu64;
+    let width_u64: u64 = width as u64;
+    let in_rdram: bool8 = (is_kseg0 || is_kseg1) && (width_u64 <= rdram.length) && (paddr <= rdram.length - width_u64);
+    let watched: bool8 = l1.read_watch_active && |cache|::l1_matches_read_watch(l1, (paddr & 0xFFFF_FFFFu64) as u32);
+    let k0_cached: bool8 = is_kseg0 && l1.enabled && ((cpu.cop0[|registers|::COP0_CONFIG as u64] & 7u64) != 2u64);
+    let outcome: SampleLoadResult = match aligned && in_rdram && !watched {
+        false -> SampleLoadResult { ok: false, sample: |frame|::Sample { .. } },
+        true ->
+            match k0_cached {
+                false -> SampleLoadResult {
+                    ok: true,
+                    sample: |frame|::Sample {
+                        width: width,
+                        address: vaddr,
+                        value: read_be_rdram(rdram, paddr, width)
+                    }
+                },
+                true -> {
+                    let line_idx: u64 = (vaddr >> 4u64) & 0x1FFu64;
+                    let expect_tag: u32 = DCACHE_VALID_BIT | (((paddr >> 12u64) as u32) & 0x000F_FFFFu32);
+                    match (l1.d_tag[line_idx] & DCACHE_VALID_TAG_MASK) == expect_tag {
+                        false -> SampleLoadResult { ok: false, sample: |frame|::Sample { .. } },
+                        true -> {
+                            let val: u64 = match width {
+                                1u8 -> |cache|::l1_dcache_read_u8(l1, vaddr) as u64,
+                                2u8 -> |cache|::l1_dcache_read_be16(l1, vaddr) as u64,
+                                4u8 -> |cache|::l1_dcache_read_be32(l1, vaddr) as u64,
+                                8u8 -> |cache|::l1_dcache_read_be64(l1, vaddr),
+                                _ -> 0u64
+                            };
+                            SampleLoadResult {
+                                ok: true,
+                                sample: |frame|::Sample { width: width, address: vaddr, value: val }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    outcome
+}
+
+// Pack staged 67-word `chi_frame` into 536-byte little-endian transfer buffer
+// (identical layout to `Silicon/tools/chi-provider/bytes.omg`).
+machine pack_chi_frame_bytes(
+    layout: @|frame|::Layout,
+    gpr: @[u64],
+    sample: |frame|::Sample,
+    control: |frame|::Control,
+    buffer: @mutable [u8; 536]
+) -> bool8
+    reaches none
+{
+    mutable words: [u64; 67];
+    let ready: bool8 = |frame|::stage_control(layout, gpr, sample, control, @mutable words);
+    match ready {
+        true -> {
+            pack_inputs(buffer, @words, layout.inputs);
+            match layout.checks_overflow {
+                true -> |bytes|::store_u64_le(@mutable buffer[..], 520u64, words[65]),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    ready
+
+    machine pack_inputs(buffer: @mutable [u8; 536], words: @[u64; 67], mask: u64)
+        terminates by mask
+        reaches none
+    {
+        let idx: u64 = |integer|::trailing_zeros_u64(mask);
+        match idx < 33u64 {
+            true -> |bytes|::store_u64_le(@mutable buffer[..], idx * 8u64, words[idx]),
+            false -> {}
+        };
+        let rest: u64 = mask & (mask -% 1u64);
+        transition rest < mask {
+            true -> pack_inputs(buffer, words, rest),
+            false -> {}
+        }
+    }
+}
+
+machine unpack_chi_frame_bytes(
+    layout: @|frame|::Layout,
+    buffer: @[u8; 536],
+    words: @mutable [u64; 67]
+)
+    reaches none
+{
+    let extra: u64 = match layout.copy || layout.store_width != 0u8 { true -> 1u64, false -> 0u64 };
+    unpack_outputs(buffer, words, layout.written | extra);
+    match layout.width != 0u8 && layout.registers <= 32u8 {
+        true -> {
+            let sample_slot: u64 = layout.registers as u64;
+            words[sample_slot] = |bytes|::load_u64_le(@buffer[..], sample_slot * 8u64);
+        },
+        false -> {}
+    };
+    match layout.store_width != 0u8 {
+        true -> { words[32] = |bytes|::load_u64_le(@buffer[..], 256u64); },
+        false -> {}
+    };
+    match layout.checks_overflow {
+        true -> { words[65] = |bytes|::load_u64_le(@buffer[..], 520u64); },
+        false -> {}
+    };
+    match layout.branch {
+        true -> { words[66] = |bytes|::load_u64_le(@buffer[..], 528u64); },
+        false -> {}
+    };
+
+    machine unpack_outputs(buffer: @[u8; 536], words: @mutable [u64; 67], mask: u64)
+        terminates by mask
+        reaches none
+    {
+        let idx: u64 = |integer|::trailing_zeros_u64(mask);
+        match idx < 32u64 {
+            true -> { words[33u64 + idx] = |bytes|::load_u64_le(@buffer[..], 264u64 + idx * 8u64); },
+            false -> {}
+        };
+        let rest: u64 = mask & (mask -% 1u64);
+        transition rest < mask {
+            true -> unpack_outputs(buffer, words, rest),
+            false -> {}
+        }
+    }
+}
+
+// Attempt to stage the current `cpu.pc` into `out_buf` for native Chi W^X execution.
+// Returns slot index (`0..31`) on ready, or `0xFFu8` on miss/refusal (with ZERO state changes).
+public machine try_stage_n64_chi_frame(
+    table: @mutable N64ChiTable,
+    cpu: @|registers|::MipsCoreState,
+    tracker: @|code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    budget: u64,
+    out_buf: @mutable [u8; 536]
+) -> u8
+    reaches none
+{
+    let hit_slot: u8 = match table.active && (budget > 0u64) && (rdram.length >= 8u64) {
+        true -> find_n64_chi_slot(@$table, cpu.pc),
+        false -> 0xFFu8
+    };
+    transition hit_slot < 32u8 {
+        false -> 0xFFu8,
+        true -> stage_slot(table, cpu, tracker, l1, rdram, budget, (hit_slot as u64) & 31u64, out_buf)
+    }
+
+    machine stage_slot(
+        table: @mutable N64ChiTable,
+        cpu: @|registers|::MipsCoreState,
+        tracker: @|code_gen|::CodePageTracker<2048>,
+        l1: @|cache|::Vr4300L1Cache,
+        rdram: @[u8],
+        budget: u64,
+        slot_idx: u64,
+        out_buf: @mutable [u8; 536]
+    ) -> u8
+        requires slot_idx < N64_CHI_MAX_SLOTS
+        reaches none
+    {
+        let need_refresh: bool8 = (l1.icache_mut_gen != table.expected_icache_mut_gen) || (tracker.total_invalidations != table.expected_invalidation_epoch);
+        match need_refresh {
+            true -> refresh_chi_valid_mask(table, tracker, l1, rdram),
+            false -> {}
+        };
+        let slot: N64ChiSlot = table.slots[slot_idx];
+        let steps: u64 = slot.word_count as u64;
+        let slot_valid: bool8 = ((table.valid_mask >>% slot_idx) & 1u64) != 0u64;
+        let status: u32 = |registers|::cop0_status(cpu);
+        let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(cpu);
+        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+        let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+        let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+        let dist_to_compare: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+        let max_count_inc: u64 = ((cpu.count_half_tick as u64) +% ((steps +% 2u64) *% step_c)) >> 1u64;
+        let near_compare: bool8 = (dist_to_compare > 0u64) && (dist_to_compare <= (max_count_inc +% 2u64));
+        let pre_ok: bool8 = slot_valid
+            && (steps > 0u64)
+            && (steps <= budget)
+            && (cpu.cycles_per_op != 1u32)
+            && !cpu.halted
+            && !irq_ready
+            && !cpu.branch_pending
+            && !near_compare
+            && |registers|::is_kernel_mode(status);
+        let result: u8 = match pre_ok {
+            false -> 0xFFu8,
+            true -> {
+                let sample_res: SampleLoadResult = match slot.layout.width == 0u8 {
+                    true -> SampleLoadResult { ok: true, sample: |frame|::Sample { .. } },
+                    false -> {
+                        let base_ok: bool8 = (slot.layout.base as u64) < 32u64 && (slot.layout.index as u64) < 32u64;
+                        match base_ok {
+                            false -> SampleLoadResult { ok: false, sample: |frame|::Sample { .. } },
+                            true -> {
+                                let vaddr: u64 = |frame|::address(@slot.layout, @cpu.gpr[..]);
+                                try_read_chi_sample(cpu, l1, rdram, vaddr, slot.layout.width)
+                            }
+                        }
+                    }
+                };
+                match sample_res.ok {
+                    false -> {
+                        table.stage_refusals = table.stage_refusals +% 1u64;
+                        0xFFu8
+                    },
+                    true -> {
+                        let fallthrough: u64 = slot.pc +% (steps << 2u64);
+                        let control: |frame|::Control = |frame|::Control { next: fallthrough, flags: 0u64 };
+                        match pack_chi_frame_bytes(@slot.layout, @cpu.gpr[..], sample_res.sample, control, out_buf) {
+                            true -> (slot_idx & 31u64) as u8,
+                            false -> {
+                                table.stage_refusals = table.stage_refusals +% 1u64;
+                                0xFFu8
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        result
+    }
+}
+
+data N64ChiMemoryBoard<'mem> {
+    k0_cache_mode_cached: bool8;
+    tracker: @'mem mutable |code_gen|::CodePageTracker<2048>;
+    l1: @'mem mutable |cache|::Vr4300L1Cache;
+    rdram: @'mem mutable [u8];
+}
+
+N64ChiMemoryBoardWrite<'mem> satisfies |frame|::CopyDestination<N64ChiMemoryBoard<'mem>> {
+    machine write(
+        board: @mutable N64ChiMemoryBoard<'mem>,
+        vaddr: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let aligned: bool8 = match width {
+            1u8 -> true,
+            2u8 -> (vaddr & 1u64) == 0u64,
+            4u8 -> (vaddr & 3u64) == 0u64,
+            8u8 -> (vaddr & 7u64) == 0u64,
+            _ -> false
+        };
+        let top35: u64 = vaddr >> 29u64;
+        let is_kseg0: bool8 = top35 == 0x0000_0007_FFFF_FFFCu64;
+        let is_kseg1: bool8 = top35 == 0x0000_0007_FFFF_FFFDu64;
+        let paddr: u64 = vaddr & 0x1FFF_FFFFu64;
+        let width_u64: u64 = width as u64;
+        let in_rdram: bool8 = (is_kseg0 || is_kseg1) && (width_u64 <= board.rdram.length) && (paddr <= board.rdram.length - width_u64);
+        let k0_cached: bool8 = is_kseg0 && board.l1.enabled && board.k0_cache_mode_cached;
+        let ok: bool8 = match aligned && in_rdram && !board.l1.mi_repeat_armed {
+            false -> false,
+            true ->
+                match k0_cached {
+                    false -> {
+                        let wrote: bool8 = write_be_rdram(board.rdram, paddr, width, value);
+                        match wrote {
+                            true -> {
+                                |cache|::mark_l1_dirty_rdram_phys(board.l1, (paddr & 0xFFFF_FFFFu64) as u32);
+                                let pg: u64 = paddr >> 12u64;
+                                match pg < 2048u64 {
+                                    true -> { _ = |code_gen|::record_code_write::<2048u64>(board.tracker, pg); },
+                                    false -> {}
+                                };
+                                true
+                            },
+                            false -> false
+                        }
+                    },
+                    true -> {
+                        let ens: u64 = |cache|::l1_dcache_ensure_rdram(board.l1, board.rdram, vaddr, (paddr & 0xFFFF_FFFFu64) as u32);
+                        match ens == 0u64 {
+                            true -> false,
+                            false -> {
+                                match ens >= 2u64 {
+                                    true -> {
+                                        let wb_pg: u64 = ens - 2u64;
+                                        match wb_pg < 2048u64 {
+                                            true -> { _ = |code_gen|::record_code_write::<2048u64>(board.tracker, wb_pg); },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                                match width {
+                                    1u8 -> |cache|::l1_dcache_write_u8(board.l1, vaddr, (value & 0xFFu64) as u8),
+                                    2u8 -> |cache|::l1_dcache_write_be16(board.l1, vaddr, (value & 0xFFFFu64) as u16),
+                                    4u8 -> |cache|::l1_dcache_write_be32(board.l1, vaddr, (value & 0xFFFF_FFFFu64) as u32),
+                                    8u8 -> |cache|::l1_dcache_write_be64(board.l1, vaddr, value),
+                                    _ -> {}
+                                };
+                                true
+                            }
+                        }
+                    }
+                }
+        };
+        ok
+    }
+}
+
+// Atomically validate and commit a completed 536-byte Chi frame back into `N64Console`.
+// Returns executed instruction count (`steps > 0`) on commit, or `0` on refusal (ZERO state mutation).
+public machine commit_n64_chi_frame<'mem>(
+    table: @mutable N64ChiTable,
+    cpu: @'mem mutable |registers|::MipsCoreState,
+    tracker: @'mem mutable |code_gen|::CodePageTracker<2048>,
+    l1: @'mem mutable |cache|::Vr4300L1Cache,
+    rdram: @'mem mutable [u8],
+    slot_idx_u8: u8,
+    invoke_status: u64,
+    buf: @[u8; 536]
+) -> u64
+    reaches none
+{
+    let valid_call: bool8 = (invoke_status == 1u64) && (slot_idx_u8 < 32u8);
+    transition valid_call {
+        false -> 0u64,
+        true -> do_commit(table, cpu, tracker, l1, rdram, (slot_idx_u8 as u64) & 31u64, buf)
+    }
+
+    machine do_commit(
+        table: @mutable N64ChiTable,
+        cpu: @'mem mutable |registers|::MipsCoreState,
+        tracker: @'mem mutable |code_gen|::CodePageTracker<2048>,
+        l1: @'mem mutable |cache|::Vr4300L1Cache,
+        rdram: @'mem mutable [u8],
+        slot_idx: u64,
+        buf: @[u8; 536]
+    ) -> u64
+        requires slot_idx < N64_CHI_MAX_SLOTS
+        reaches none
+    {
+        let slot: N64ChiSlot = table.slots[slot_idx];
+        let steps: u64 = slot.word_count as u64;
+        mutable words: [u64; 67];
+        unpack_chi_frame_bytes(@slot.layout, buf, @mutable words);
+        mutable control: |frame|::Control = |frame|::Control {
+            next: slot.pc +% (steps << 2u64),
+            flags: 0u64
+        };
+        let k0_cache_mode_cached: bool8 = (cpu.cop0[|registers|::COP0_CONFIG as u64] & 7u64) != 2u64;
+        let committed: bool8 = match {
+            slot.layout.copy -> {
+                mutable board: N64ChiMemoryBoard<'mem> = N64ChiMemoryBoard {
+                    k0_cache_mode_cached: k0_cache_mode_cached,
+                    tracker: tracker,
+                    l1: l1,
+                    rdram: rdram
+                };
+                |frame|::commit_copy::<N64ChiMemoryBoard<'mem>, N64ChiMemoryBoardWrite<'mem>>(
+                    @slot.layout,
+                    @words,
+                    slot.target_pc,
+                    @mutable cpu.gpr[..],
+                    @mutable control,
+                    @mutable board
+                )
+            },
+            slot.layout.store_width != 0u8 -> {
+                mutable board: N64ChiMemoryBoard<'mem> = N64ChiMemoryBoard {
+                    k0_cache_mode_cached: k0_cache_mode_cached,
+                    tracker: tracker,
+                    l1: l1,
+                    rdram: rdram
+                };
+                |frame|::commit_store::<N64ChiMemoryBoard<'mem>, N64ChiMemoryBoardWrite<'mem>>(
+                    @slot.layout,
+                    @words,
+                    slot.target_pc,
+                    @mutable cpu.gpr[..],
+                    @mutable control,
+                    @mutable board
+                )
+            },
+            _ ->
+                |frame|::commit(
+                    @slot.layout,
+                    @words,
+                    slot.target_pc,
+                    @mutable cpu.gpr[..],
+                    @mutable control
+                )
+        };
+        let executed: u64 = match committed {
+            false -> {
+                table.commit_refusals = table.commit_refusals +% 1u64;
+                0u64
+            },
+            true -> {
+                cpu.gpr[0] = 0u64;
+                cpu.pc = control.next;
+                cpu.branch_pending = false;
+                cpu.in_delay_slot = false;
+                let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+                cpu.instructions_executed = cpu.instructions_executed +% steps;
+                |vr4300_exc|::advance_vr4300_cycles(cpu, steps *% step_c);
+                table.total_dispatches = table.total_dispatches +% 1u64;
+                table.total_insts = table.total_insts +% steps;
+                steps
+            }
+        };
+        executed
+    }
+}

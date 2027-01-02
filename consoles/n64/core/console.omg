@@ -13,12 +13,16 @@ use scheduling/polls.omg;
 use {silicon_core}/clock.omg;
 use {silicon_core}/event_wheel.omg;
 use {silicon_core}/fault.omg;
+use {silicon_execution}/chi_frame.omg as chi_frame;
 use {silicon_execution}/code_generation.omg;
 use {silicon_mips}/vr4300_registers.omg as registers;
 use {silicon_mips}/vr4300_cache.omg as vr4300_cache;
 use {silicon_mips}/vr4300.omg;
 use {silicon_mips}/vr4300_lifter.omg as vr4300_lifter;
 use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+use {silicon_mips}/tiers/vr4300_chi_cluster.omg as chi_cl;
+use chi_frame_hook.omg as chi_hook;
+use chi_cluster_hook.omg as chi_cl_hook;
 use tier2_host.omg as tier2_host;
 use rcp/rcp.omg as rcp_io;
 use pif/pif.omg;
@@ -2114,4 +2118,246 @@ public machine n64_sync_l1_read_watches(
         @console.rdp.fb_hist_end,
         @console.rdp.fb_hist_stale
     );
+}
+
+// ---------------------------------------------------------------------------
+// Zero-`Unsafe` Chi Byte-Frame Execution Hooks (`reaches none`)
+// ---------------------------------------------------------------------------
+
+public machine console_register_chi_slot(
+    console: @mutable N64Console,
+    table: @mutable |chi_hook|::N64ChiTable,
+    rdram: @[u8],
+    pc: u64,
+    compiled_code_hash: u64,
+    word_count: u32,
+    target_pc: u64,
+    layout: |chi_frame|::Layout
+) -> u64
+    reaches none
+{
+    |chi_hook|::register_n64_chi_slot(table, @mutable console.code_pages, @console.l1_cache, rdram, pc, compiled_code_hash, word_count, target_pc, layout)
+}
+
+public machine console_try_stage_chi_frame(
+    console: @N64Console,
+    table: @mutable |chi_hook|::N64ChiTable,
+    rdram: @[u8],
+    budget: u64,
+    out_buf: @mutable [u8; 536]
+) -> u8
+    reaches none
+{
+    |chi_hook|::try_stage_n64_chi_frame(table, @console.cpu, @console.code_pages, @console.l1_cache, rdram, budget, out_buf)
+}
+
+public machine console_commit_chi_frame(
+    console: @mutable N64Console,
+    table: @mutable |chi_hook|::N64ChiTable,
+    rdram: @mutable [u8],
+    slot_idx: u8,
+    invoke_status: u64,
+    buf: @[u8; 536]
+) -> u64
+    reaches none
+{
+    |chi_hook|::commit_n64_chi_frame(table, @mutable console.cpu, @mutable console.code_pages, @mutable console.l1_cache, rdram, slot_idx, invoke_status, buf)
+}
+
+public machine console_prepare_chi_batch(
+    console: @mutable N64Console
+) -> bool8
+    reaches none
+{
+    let mi_init: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+    |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_init);
+    console.l1_cache.mi_repeat_armed = (console.io.mi_mode & 0x0080u32) != 0u32;
+    |rsp|::rsp_is_halted(@console.rsp)
+}
+
+public data ChiFallbackStepResult [copy] {
+    executed: u64;
+    stop_batch: bool8;
+    disposition: |fault|::StepDisposition;
+}
+
+public machine console_step_fallback_for_chi<'mem>(
+    console: @'mem mutable N64Console,
+    rdram: @'mem mutable [u8],
+    rdram_hidden: @'mem mutable [u8],
+    rom: @'mem [u8],
+    sram: @'mem mutable [u8],
+    rem_budget: u64,
+    was_rsp_halted: bool8
+) -> ChiFallbackStepResult
+    requires rem_budget > 0u64
+    reaches none
+{
+    console.l1_cache.mi_repeat_armed = (console.io.mi_mode & 0x0080u32) != 0u32;
+    let pc_k0: bool8 = (console.cpu.pc & 0xFFFF_FFFF_E000_0003u64) == 0xFFFF_FFFF_8000_0000u64;
+    let pc_pa: u64 = console.cpu.pc & 0x1FFF_FFFCu64;
+    let is_idle_spin: bool8 = pc_k0 && (rdram.length >= 8u64) && (pc_pa <= rdram.length - 8u64)
+        && (rdram[pc_pa] == 0x10u8) && (rdram[pc_pa + 1u64] == 0x00u8) && (rdram[pc_pa + 2u64] == 0xFFu8) && (rdram[pc_pa + 3u64] == 0xFFu8)
+        && (rdram[pc_pa + 4u64] == 0u8) && (rdram[pc_pa + 5u64] == 0u8) && (rdram[pc_pa + 6u64] == 0u8) && (rdram[pc_pa + 7u64] == 0u8);
+    let t1_budget: u64 = match is_idle_spin {
+        true -> rem_budget,
+        false -> match rem_budget > 64u64 { true -> 64u64, false -> rem_budget }
+    };
+    let burst_done: u64 = match console.tier1_disabled {
+        true -> 0u64,
+        false -> |vr4300_lifter|::run_vr4300_tier1_burst::<4096u64, 2048u64>(
+            @mutable console.cpu,
+            @mutable console.vr4300_cache,
+            @mutable console.code_pages,
+            @mutable console.l1_cache,
+            rdram,
+            t1_budget
+        )
+    };
+    let valid_burst: bool8 = (burst_done > 0u64) && (burst_done <= rem_budget);
+    let watch_hit: bool8 = console.l1_cache.read_watch_hit;
+    let burst_exec: u64 = match valid_burst { true -> burst_done, false -> 0u64 };
+    transition watch_hit || valid_burst {
+        true -> ChiFallbackStepResult {
+            executed: burst_exec,
+            stop_batch: watch_hit,
+            disposition: |fault|::StepDisposition::Completed
+        },
+        false -> run_one_slow(console, rdram, rdram_hidden, rom, sram, rem_budget, was_rsp_halted)
+    }
+
+    machine run_one_slow(
+        console: @'mem mutable N64Console,
+        rdram: @'mem mutable [u8],
+        rdram_hidden: @'mem mutable [u8],
+        rom: @'mem [u8],
+        sram: @'mem mutable [u8],
+        rem_budget: u64,
+        was_rsp_halted: bool8
+    ) -> ChiFallbackStepResult
+        requires rem_budget > 0u64
+        reaches none
+    {
+        console.io.current_cycle = console.cpu.total_cycles;
+        mutable bus_ctx: |memory_map|::N64BusContext<'mem> = |memory_map|::N64BusContext {
+            io: @mutable console.io,
+            pif: @mutable console.pif,
+            rsp: @mutable console.rsp,
+            rdp: @mutable console.rdp,
+            code_pages: @mutable console.code_pages,
+            rdram: rdram,
+            rdram_hidden: rdram_hidden,
+            rom: rom,
+            sram: sram
+        };
+        let disp: |fault|::StepDisposition = |vr4300|::step_vr4300::<|memory_map|::N64BusContext<'mem>, |memory_map|::N64PhysicalBus<'mem>>(@mutable console.cpu, @mutable bus_ctx, @mutable console.l1_cache);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
+        let watch_hit: bool8 = console.l1_cache.read_watch_hit;
+        let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
+        let rsp_just_woke: bool8 = was_rsp_halted && !|rsp|::rsp_is_halted(@console.rsp);
+        let rdp_flush: bool8 = console.rdp.pending_gpu_flush;
+        let mi_irq: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+        |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_irq);
+        let stop: bool8 = stopped || rsp_just_woke || rdp_flush || watch_hit;
+        let exec_n: u64 = match watch_hit { true -> 0u64, false -> 1u64 };
+        ChiFallbackStepResult { executed: exec_n, stop_batch: stop, disposition: disp }
+    }
+}
+
+public machine console_sync_rcp_after_chi_batch(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    start_frames: u64,
+    disp: |fault|::StepDisposition
+) -> bool8
+    reaches none
+{
+    console.master_cycle = console.cpu.total_cycles;
+    console.io.current_cycle = console.master_cycle;
+    _ = |rcp_io|::sync_vi_to_cycle(@mutable console.io, console.master_cycle);
+    |rcp_io|::sync_ai_to_cycle(@mutable console.io, console.master_cycle);
+    |rcp_io|::sync_pi_to_cycle(@mutable console.io, console.master_cycle);
+    invalidate_si_dma_pages_if_ready(console);
+    |rcp_io|::sync_si_to_cycle(@mutable console.io, @mutable console.pif, rdram, console.master_cycle);
+    |rcp_io|::sync_dp_to_cycle(@mutable console.io, console.master_cycle);
+    let rcp_ticks: u64 = |clock|::sync_clock_domain(@mutable console.rcp_clock, console.master_cycle);
+    let rsp_active: bool8 = !|rsp|::rsp_is_halted(@console.rsp) && (rcp_ticks > 0u64);
+    match rsp_active {
+        true -> run_rsp_preserve_ticks(console, rdram, rdram_hidden, rcp_ticks),
+        false -> {}
+    };
+    invalidate_sp_dma_pages_if_dirty(console);
+    let mi_post: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+    |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_post);
+    match disp {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } -> {
+            console.last_fault = fault;
+            console.has_fatal_fault = true;
+        },
+        _ -> {}
+    };
+    let frame_hit: bool8 = console.io.vi_completed_frames > start_frames;
+    let tpak_hit: bool8 = console.pif.tpak_pending;
+    let rdp_hit: bool8 = console.rdp.pending_gpu_flush;
+    let watch_hit: bool8 = console.l1_cache.read_watch_hit;
+    let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
+    frame_hit || tpak_hit || rdp_hit || watch_hit || stopped
+}
+
+// =========================================================================
+// Direct-Chained Multi-Block VR4300 Chi Cluster Wrappers (`reaches none`)
+// =========================================================================
+
+public machine console_load_chi_cluster(
+    console: @mutable N64Console,
+    table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+    rdram: @[u8],
+    meta: @|chi_cl|::Vr4300ChiClusterMeta
+)
+    reaches none
+{
+    |chi_cl_hook|::load_n64_chi_cluster_meta(table, @mutable console.code_pages, @console.l1_cache, rdram, meta);
+}
+
+public machine console_prepare_chi_cluster_call(
+    console: @mutable N64Console,
+    table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+    rdram: @[u8],
+    rem_budget: u64,
+    state_buf: @mutable [u64]
+) -> u64
+    requires state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    |chi_cl_hook|::prepare_n64_chi_cluster_call(table, @mutable console.cpu, @mutable console.code_pages, @mutable console.l1_cache, rdram, rem_budget, state_buf)
+}
+
+public machine console_commit_chi_cluster_call(
+    console: @mutable N64Console,
+    table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+    state_buf: @mutable [u64],
+    steps: u64
+)
+    requires state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    |chi_cl_hook|::commit_n64_chi_cluster_call(table, @mutable console.cpu, @mutable console.code_pages, @mutable console.l1_cache, state_buf, steps);
+}
+
+public machine console_flush_chi_cluster_state(
+    console: @mutable N64Console,
+    table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+    state_buf: @mutable [u64]
+)
+    requires state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    |chi_cl_hook|::flush_n64_chi_cluster_state(table, @mutable console.cpu, @mutable console.code_pages, @mutable console.l1_cache, state_buf);
 }

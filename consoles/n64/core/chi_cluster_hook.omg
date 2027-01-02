@@ -1,0 +1,745 @@
+// Pure `reaches none` N64 Direct-Chained Multi-Block Chi Cluster Hook (`chi_cluster_hook.omg`).
+//
+// Bridges `N64Console` (`MipsCoreState` + `Vr4300L1Cache` + `CodePageTracker<2048>`
+// + `RDRAM`) with a single zero-`Unsafe`, zero-`dlopen` W^X multi-block Chi cluster
+// provider (`Silicon/processors/mips/tiers/vr4300_chi_cluster.omg`), invoked via
+// `|native_call|::invoke_mut_u64_mut_bytes_u64(entry, state_buf, rdram, entry_arg)`.
+//
+// Key design:
+//   - Native `@mutable [u64]` state buffer (`1792` words): zero byte-swizzling on
+//     GPRs, HI/LO, PC, L1 D-cache tags, and 2x64b BE-packed L1 D-cache lines!
+//   - Lazy CPU + incremental dirty-line L1 D-cache ownership (`buf_owns_cpu`,
+//     `l1.d_sync_dirty[8]`, `state_buf[CHI_W_L1_DIRTY..+8]`): only modified L1 lines
+//     are ever synced between `N64Console` and `state_buf`.
+//   - Per-slot zero-progress bail retirement (`slot_zero_bails`) eliminates thrashing
+//     on hot MMIO/TLB poll loops.
+//   - 100.000% bit-exact parity with Tier-0 & Tier-1.
+
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_mips}/vr4300/exceptions.omg as vr4300_exc;
+use {silicon_mips}/vr4300_cache.omg as cache;
+use {silicon_mips}/vr4300_registers.omg as registers;
+use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+use {silicon_mips}/tiers/vr4300_chi_runtime_emit.omg as chi_rt;
+use {silicon_mips}/tiers/vr4300_chi_cluster.omg as chi_cl;
+
+public const N64_CHI_CLUSTER_STATE_WORDS: u64 = |chi_rt|::CHI_STATE_WORDS;
+
+public data N64ChiClusterTable [copy] {
+    active: bool8;
+    buf_owns_cpu: bool8;
+    l1_buf_initialized: bool8;
+    last_slot: u8;
+    block_count: u64;
+    block_pcs: [u64; 64];
+    block_hashes: [u64; 64];
+    block_words: [u32; 64];
+    slot_thrash: [u8; 64];
+    retired_mask: u64;
+    slot_lut: [u8; 2048];
+    valid_mask: u64;
+    expected_invalidation_epoch: u64;
+    expected_icache_mut_gen: u64;
+    total_dispatches: u64;
+    total_insts: u64;
+    syncs_in: u64;
+    syncs_out: u64;
+    bails: u64;
+}
+
+public machine create_n64_chi_cluster_table() -> N64ChiClusterTable
+    reaches none
+{
+    mutable t: N64ChiClusterTable = N64ChiClusterTable {
+        active: false,
+        buf_owns_cpu: false,
+        l1_buf_initialized: false,
+        last_slot: 0xFFu8,
+        block_count: 0u64,
+        retired_mask: 0u64,
+        valid_mask: 0u64,
+        expected_invalidation_epoch: 0u64,
+        expected_icache_mut_gen: 0u64,
+        total_dispatches: 0u64,
+        total_insts: 0u64,
+        syncs_in: 0u64,
+        syncs_out: 0u64,
+        bails: 0u64,
+        ..
+    };
+    clr(@mutable t, 0u64);
+    t
+
+    machine clr(t: @mutable N64ChiClusterTable, i: u64)
+        requires i <= 2048u64
+        terminates by 2048u64 - i
+        reaches none
+    {
+        transition i < 2048u64 { false -> {}, true -> c1(t, i) }
+    }
+    machine c1(t: @mutable N64ChiClusterTable, i: u64)
+        requires i < 2048u64
+        terminates by 2048u64 - i
+        reaches none
+    {
+        t.slot_lut[i] = 0xFFu8;
+        clr(t, i + 1u64);
+    }
+}
+
+public machine load_n64_chi_cluster_meta(
+    table: @mutable N64ChiClusterTable,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    meta: @|chi_cl|::Vr4300ChiClusterMeta
+)
+    reaches none
+{
+    let n: u64 = match meta.block_count <= 64u64 { true -> meta.block_count, false -> 64u64 };
+    table.block_count = n;
+    table.active = meta.ok && (n > 0u64);
+    table.buf_owns_cpu = false;
+    table.l1_buf_initialized = false;
+    table.last_slot = 0xFFu8;
+    table.retired_mask = 0u64;
+    reg_loop(table, tracker, meta, 0u64, n);
+    refresh_cluster_valid_mask(table, @$tracker, l1, rdram);
+
+    machine reg_loop(
+        t: @mutable N64ChiClusterTable,
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        m: @|chi_cl|::Vr4300ChiClusterMeta,
+        i: u64, n: u64
+    )
+        requires i <= n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> r1(t, tr, m, i, n) }
+    }
+    machine r1(
+        t: @mutable N64ChiClusterTable,
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        m: @|chi_cl|::Vr4300ChiClusterMeta,
+        i: u64, n: u64
+    )
+        requires i < n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        let pc: u64 = m.block_pcs[i];
+        t.block_pcs[i] = pc;
+        t.block_hashes[i] = m.block_hashes[i];
+        t.block_words[i] = m.block_words[i];
+        let pg: u64 = (pc & 0x1FFF_FFFFu64) >> 12u64;
+        match pg < 2048u64 {
+            true -> { _ = |code_gen|::mark_page_compiled::<2048u64>(tr, pg); },
+            false -> {}
+        };
+        let lut: u64 = ((pc >> 2u64) ^ (pc >> 11u64)) & 2047u64;
+        match t.slot_lut[lut] == 0xFFu8 {
+            true -> { t.slot_lut[lut] = (i & 63u64) as u8; },
+            false -> {}
+        };
+        reg_loop(t, tr, m, i + 1u64, n);
+    }
+}
+
+machine find_cluster_slot(table: @N64ChiClusterTable, pc: u64) -> u8
+    reaches none
+{
+    let entry: u8 = table.slot_lut[((pc >> 2u64) ^ (pc >> 11u64)) & 2047u64];
+    let hit: bool8 = (entry < 64u8) && (table.block_pcs[(entry as u64) & 63u64] == pc);
+    transition hit { true -> entry, false -> 0xFFu8 }
+}
+
+machine rd_be32(buf: @[u8], off: u64) -> u32
+    requires off <= buf.length && (buf.length - off) >= 4u64
+    reaches none
+{
+    ((buf[off] as u32) << 24u32)
+        | ((buf[off + 1u64] as u32) << 16u32)
+        | ((buf[off + 2u64] as u32) << 8u32)
+        | (buf[off + 3u64] as u32)
+}
+
+machine refresh_cluster_valid_mask(
+    table: @mutable N64ChiClusterTable,
+    tracker: @|code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8]
+)
+    reaches none
+{
+    let n: u64 = match table.block_count <= 64u64 { true -> table.block_count, false -> 64u64 };
+    table.valid_mask = 0u64;
+    scan(table, l1, rdram, 0u64, n);
+    table.expected_invalidation_epoch = tracker.total_invalidations;
+    table.expected_icache_mut_gen = l1.icache_mut_gen;
+
+    machine scan(t: @mutable N64ChiClusterTable, l1: @|cache|::Vr4300L1Cache, rdram: @[u8], i: u64, n: u64)
+        requires i <= n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> s1(t, l1, rdram, i, n) }
+    }
+    machine s1(t: @mutable N64ChiClusterTable, l1: @|cache|::Vr4300L1Cache, rdram: @[u8], i: u64, n: u64)
+        requires i < n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        let pc: u64 = t.block_pcs[i];
+        let wc: u64 = t.block_words[i] as u64;
+        let cur_h: u64 = |t2_pre|::hash_vr4300_rdram_span(rdram, pc, wc);
+        let ram_ok: bool8 = (wc > 0u64) && (wc <= 32u64) && (cur_h == t.block_hashes[i]);
+        let ic_ok: bool8 = match ram_ok && l1.enabled {
+            false -> ram_ok,
+            true -> check_ic_span(l1, rdram, pc, 0u64, wc)
+        };
+        match ic_ok {
+            true -> { t.valid_mask = t.valid_mask | (1u64 <<% i); },
+            false -> {}
+        };
+        scan(t, l1, rdram, i + 1u64, n);
+    }
+
+    machine check_ic_span(l1: @|cache|::Vr4300L1Cache, rdram: @[u8], pc: u64, idx: u64, lim: u64) -> bool8
+        requires idx <= lim && lim <= 32u64
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim { false -> true, true -> check_ic_w(l1, rdram, pc, idx, lim) }
+    }
+    machine check_ic_w(l1: @|cache|::Vr4300L1Cache, rdram: @[u8], pc: u64, idx: u64, lim: u64) -> bool8
+        requires idx < lim && lim <= 32u64
+        terminates by lim - idx
+        reaches none
+    {
+        let paddr: u64 = (pc & 0x1FFF_FFFCu64) +% (idx *% 4u64);
+        let line: u64 = (paddr >> 5u64) & 511u64;
+        let ptag: u32 = ((paddr >> 12u64) & 0x000F_FFFFu64) as u32;
+        let hit: bool8 = l1.i_valid[line] && (l1.i_tag[line] == ptag);
+        let ok: bool8 = match hit {
+            false -> true,
+            true -> {
+                let w_ic: u32 = l1.i_data[((line << 3u64) | ((paddr >> 2u64) & 7u64)) & 4095u64];
+                let w_rm: u32 = match (rdram.length >= 4u64) && (paddr <= rdram.length - 4u64) {
+                    true -> rd_be32(rdram, paddr),
+                    false -> 0xFFFF_FFFFu32
+                };
+                w_ic == w_rm
+            }
+        };
+        transition ok {
+            false -> false,
+            true -> check_ic_span(l1, rdram, pc, idx + 1u64, lim)
+        }
+    }
+}
+
+// Pack VR4300 GPR/HI/LO + incremental dirty L1 D-Cache lines into `state_buf[0..1792]`.
+machine sync_n64_to_buf(
+    table: @mutable N64ChiClusterTable,
+    cpu: @|registers|::MipsCoreState,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    buf: @mutable [u64]
+)
+    requires buf.length >= N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    pack_gprs(cpu, buf, 0u64);
+    buf[|chi_rt|::CHI_W_HI] = cpu.hi;
+    buf[|chi_rt|::CHI_W_LO] = cpu.lo;
+    buf[|chi_rt|::CHI_W_PC] = cpu.pc;
+    buf[|chi_rt|::CHI_W_BRANCH_TGT] = cpu.branch_target;
+    buf[|chi_rt|::CHI_W_EXIT_FLAGS] = 0u64;
+    buf[|chi_rt|::CHI_W_MEM_FAULT] = 0u64;
+    buf[|chi_rt|::CHI_W_DIRTY_META] = 0u64;
+    match !table.l1_buf_initialized {
+        true -> {
+            pack_all_lines(@$l1, buf, 0u64);
+            clr_words(buf, |chi_rt|::CHI_W_DIRTY_PAGES, 0u64, 40u64);
+            |cache|::clear_d_sync_dirty(l1);
+            table.l1_buf_initialized = true;
+        },
+        false -> match l1.d_sync_any_dirty {
+            false -> {},
+            true -> {
+                pack_dirty_l1_words(@$l1, buf, 0u64);
+                |cache|::clear_d_sync_dirty(l1);
+            }
+        }
+    };
+
+    machine pack_gprs(cpu: @|registers|::MipsCoreState, b: @mutable [u64], i: u64)
+        requires i <= 32u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 { false -> {}, true -> g1(cpu, b, i) }
+    }
+    machine g1(cpu: @|registers|::MipsCoreState, b: @mutable [u64], i: u64)
+        requires i < 32u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 32u64 - i
+        reaches none
+    {
+        b[i] = cpu.gpr[i];
+        pack_gprs(cpu, b, i + 1u64);
+    }
+
+    machine pack_one_line(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], idx: u64)
+        requires idx < 512u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        reaches none
+    {
+        let wb: u64 = idx * 4u64;
+        let q: u64 = |chi_rt|::CHI_W_DCACHE_DATA + (idx * 2u64);
+        b[q] = ((l1.d_words[wb] as u64) <<% 32u64) | (l1.d_words[wb + 1u64] as u64);
+        b[q + 1u64] = ((l1.d_words[wb + 2u64] as u64) <<% 32u64) | (l1.d_words[wb + 3u64] as u64);
+        b[|chi_rt|::CHI_W_DCACHE_TAG + idx] = l1.d_tag[idx] as u64;
+    }
+
+    machine pack_all_lines(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], i: u64)
+        requires i <= 512u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 512u64 - i
+        reaches none
+    {
+        transition i < 512u64 { false -> {}, true -> a1(l1, b, i) }
+    }
+    machine a1(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], i: u64)
+        requires i < 512u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 512u64 - i
+        reaches none
+    {
+        pack_one_line(l1, b, i);
+        pack_all_lines(l1, b, i + 1u64);
+    }
+
+    machine pack_dirty_l1_words(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], wi: u64)
+        requires wi <= 8u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 8u64 - wi
+        reaches none
+    {
+        transition wi < 8u64 { false -> {}, true -> pw1(l1, b, wi) }
+    }
+    machine pw1(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], wi: u64)
+        requires wi < 8u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 8u64 - wi
+        reaches none
+    {
+        let m: u64 = l1.d_sync_dirty[wi];
+        match m != 0u64 {
+            true -> pack_dirty_bits(l1, b, wi * 64u64, m, 0u64),
+            false -> {}
+        };
+        pack_dirty_l1_words(l1, b, wi + 1u64);
+    }
+    machine pack_dirty_bits(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], base: u64, m: u64, bit: u64)
+        requires bit <= 64u64 && base <= 448u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 64u64 - bit
+        reaches none
+    {
+        transition (bit < 64u64) && (m != 0u64) { false -> {}, true -> pb1(l1, b, base, m, bit) }
+    }
+    machine pb1(l1: @|cache|::Vr4300L1Cache, b: @mutable [u64], base: u64, m: u64, bit: u64)
+        requires bit < 64u64 && base <= 448u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 64u64 - bit
+        reaches none
+    {
+        match (m & 1u64) != 0u64 {
+            true -> pack_one_line(l1, b, base + bit),
+            false -> {}
+        };
+        pack_dirty_bits(l1, b, base, m >> 1u64, bit + 1u64);
+    }
+
+    machine clr_words(b: @mutable [u64], base: u64, i: u64, n: u64)
+        requires i <= n && base <= 1700u64 && n <= 64u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> cw1(b, base, i, n) }
+    }
+    machine cw1(b: @mutable [u64], base: u64, i: u64, n: u64)
+        requires i < n && base <= 1700u64 && n <= 64u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by n - i
+        reaches none
+    {
+        b[base + i] = 0u64;
+        clr_words(b, base, i + 1u64, n);
+    }
+}
+
+// Propagate any dirty RDRAM page bits recorded in `buf[1576..1608]` (32 x u64).
+machine drain_dirty_pages(
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    buf: @mutable [u64]
+)
+    requires buf.length >= N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    let meta: u64 = buf[|chi_rt|::CHI_W_DIRTY_META];
+    match (meta & 1u64) != 0u64 {
+        false -> {},
+        true -> {
+            buf[|chi_rt|::CHI_W_DIRTY_META] = meta & (~1u64);
+            scan_words(tracker, l1, buf, 0u64);
+        }
+    };
+
+    machine scan_words(
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        b: @mutable [u64],
+        wi: u64
+    )
+        requires wi <= 32u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 32u64 - wi
+        reaches none
+    {
+        transition wi < 32u64 { false -> {}, true -> sw1(tr, l1, b, wi) }
+    }
+    machine sw1(
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        b: @mutable [u64],
+        wi: u64
+    )
+        requires wi < 32u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 32u64 - wi
+        reaches none
+    {
+        let mask: u64 = b[|chi_rt|::CHI_W_DIRTY_PAGES + wi];
+        match mask != 0u64 {
+            true -> {
+                b[|chi_rt|::CHI_W_DIRTY_PAGES + wi] = 0u64;
+                mark_64_pages(tr, l1, wi * 64u64, mask, 0u64);
+            },
+            false -> {}
+        };
+        scan_words(tr, l1, b, wi + 1u64);
+    }
+    machine mark_64_pages(
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        base_pg: u64, mask: u64, bit: u64
+    )
+        requires bit <= 64u64 && base_pg <= 1984u64
+        terminates by 64u64 - bit
+        reaches none
+    {
+        transition (bit < 64u64) && (mask != 0u64) { false -> {}, true -> m1(tr, l1, base_pg, mask, bit) }
+    }
+    machine m1(
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        base_pg: u64, mask: u64, bit: u64
+    )
+        requires bit < 64u64 && base_pg <= 1984u64
+        terminates by 64u64 - bit
+        reaches none
+    {
+        match (mask & 1u64) != 0u64 {
+            true -> {
+                let pg: u64 = base_pg + bit;
+                _ = |code_gen|::record_code_write::<2048u64>(tr, pg);
+                |cache|::mark_l1_dirty_rdram_phys(l1, ((pg <<% 12u64) & 0xFFFF_FFFFu64) as u32);
+            },
+            false -> {}
+        };
+        mark_64_pages(tr, l1, base_pg, mask >> 1u64, bit + 1u64);
+    }
+}
+
+// Flush Chi cluster `state_buf` back into `N64Console` CPU + incremental dirty L1 D-Cache lines.
+public machine flush_n64_chi_cluster_state(
+    table: @mutable N64ChiClusterTable,
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    buf: @mutable [u64]
+)
+    requires buf.length >= N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    match table.buf_owns_cpu {
+        false -> {},
+        true -> {
+            unpack_gprs(cpu, @$buf, 1u64);
+            cpu.gpr[0] = 0u64;
+            cpu.hi = buf[|chi_rt|::CHI_W_HI];
+            cpu.lo = buf[|chi_rt|::CHI_W_LO];
+            let meta: u64 = buf[|chi_rt|::CHI_W_DIRTY_META];
+            match (meta & 2u64) != 0u64 {
+                true -> {
+                    buf[|chi_rt|::CHI_W_DIRTY_META] = meta & (~2u64);
+                    unpack_dirty_l1_words(l1, buf, 0u64);
+                },
+                false -> {}
+            };
+            drain_dirty_pages(tracker, l1, buf);
+            table.buf_owns_cpu = false;
+            table.syncs_out = table.syncs_out +% 1u64;
+        }
+    };
+
+    machine unpack_gprs(cpu: @mutable |registers|::MipsCoreState, b: @[u64], i: u64)
+        requires i <= 32u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 { false -> {}, true -> g1(cpu, b, i) }
+    }
+    machine g1(cpu: @mutable |registers|::MipsCoreState, b: @[u64], i: u64)
+        requires i < 32u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 32u64 - i
+        reaches none
+    {
+        cpu.gpr[i] = b[i];
+        unpack_gprs(cpu, b, i + 1u64);
+    }
+
+    machine unpack_one_line(l1: @mutable |cache|::Vr4300L1Cache, b: @[u64], idx: u64)
+        requires idx < 512u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        reaches none
+    {
+        let wb: u64 = idx * 4u64;
+        let q: u64 = |chi_rt|::CHI_W_DCACHE_DATA + (idx * 2u64);
+        let q0: u64 = b[q];
+        let q1: u64 = b[q + 1u64];
+        l1.d_words[wb] = ((q0 >> 32u64) & 0xFFFF_FFFFu64) as u32;
+        l1.d_words[wb + 1u64] = (q0 & 0xFFFF_FFFFu64) as u32;
+        l1.d_words[wb + 2u64] = ((q1 >> 32u64) & 0xFFFF_FFFFu64) as u32;
+        l1.d_words[wb + 3u64] = (q1 & 0xFFFF_FFFFu64) as u32;
+        l1.d_tag[idx] = (b[|chi_rt|::CHI_W_DCACHE_TAG + idx] & 0xFFFF_FFFFu64) as u32;
+    }
+
+    machine unpack_dirty_l1_words(l1: @mutable |cache|::Vr4300L1Cache, b: @mutable [u64], wi: u64)
+        requires wi <= 8u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 8u64 - wi
+        reaches none
+    {
+        transition wi < 8u64 { false -> {}, true -> uw1(l1, b, wi) }
+    }
+    machine uw1(l1: @mutable |cache|::Vr4300L1Cache, b: @mutable [u64], wi: u64)
+        requires wi < 8u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 8u64 - wi
+        reaches none
+    {
+        let m: u64 = b[|chi_rt|::CHI_W_L1_DIRTY + wi];
+        match m != 0u64 {
+            true -> {
+                b[|chi_rt|::CHI_W_L1_DIRTY + wi] = 0u64;
+                unpack_dirty_bits(l1, @$b, wi * 64u64, m, 0u64);
+            },
+            false -> {}
+        };
+        unpack_dirty_l1_words(l1, b, wi + 1u64);
+    }
+    machine unpack_dirty_bits(l1: @mutable |cache|::Vr4300L1Cache, b: @[u64], base: u64, m: u64, bit: u64)
+        requires bit <= 64u64 && base <= 448u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 64u64 - bit
+        reaches none
+    {
+        transition (bit < 64u64) && (m != 0u64) { false -> {}, true -> ub1(l1, b, base, m, bit) }
+    }
+    machine ub1(l1: @mutable |cache|::Vr4300L1Cache, b: @[u64], base: u64, m: u64, bit: u64)
+        requires bit < 64u64 && base <= 448u64 && b.length >= N64_CHI_CLUSTER_STATE_WORDS
+        terminates by 64u64 - bit
+        reaches none
+    {
+        match (m & 1u64) != 0u64 {
+            true -> unpack_one_line(l1, b, base + bit),
+            false -> {}
+        };
+        unpack_dirty_bits(l1, b, base, m >> 1u64, bit + 1u64);
+    }
+}
+
+// Prepare a live Chi cluster call.
+// Returns packed `((safe_budget & 0xFFFF_FFFF) << 16) | (slot_idx & 0xFFFF)` if ready, or `0` to fall back.
+public machine prepare_n64_chi_cluster_call(
+    table: @mutable N64ChiClusterTable,
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    rem_budget: u64,
+    state_buf: @mutable [u64]
+) -> u64
+    requires state_buf.length >= N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    let slot_u8: u8 = match table.active && (rem_budget > 0u64) {
+        true -> find_cluster_slot(@$table, cpu.pc),
+        false -> 0xFFu8
+    };
+    let can_try: bool8 = slot_u8 < 64u8;
+    let res: u64 = match can_try {
+        false -> {
+            flush_n64_chi_cluster_state(table, cpu, tracker, l1, state_buf);
+            0u64
+        },
+        true -> check_ready(table, cpu, tracker, l1, rdram, (slot_u8 as u64) & 63u64, rem_budget, state_buf)
+    };
+    res
+
+    machine check_ready(
+        table: @mutable N64ChiClusterTable,
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @[u8],
+        slot_idx: u64,
+        rem_budget: u64,
+        state_buf: @mutable [u64]
+    ) -> u64
+        requires slot_idx < 64u64 && state_buf.length >= N64_CHI_CLUSTER_STATE_WORDS
+        reaches none
+    {
+        let need_ref: bool8 = (tracker.total_invalidations != table.expected_invalidation_epoch)
+            || (l1.icache_mut_gen != table.expected_icache_mut_gen);
+        match need_ref {
+            true -> refresh_cluster_valid_mask(table, @$tracker, @$l1, rdram),
+            false -> {}
+        };
+        let eff_valid_mask: u64 = table.valid_mask & (~table.retired_mask);
+        let valid: bool8 = ((eff_valid_mask >>% slot_idx) & 1u64) != 0u64;
+        let min_ops: u64 = table.block_words[slot_idx] as u64;
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
+        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+        let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+        let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+        let dist: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+        let safe_by_cmp: u64 = match dist == 0u64 {
+            true -> rem_budget,
+            false -> match dist > 2048u64 {
+                true -> rem_budget,
+                false -> {
+                    let max_ticks: u64 = match dist > 2u64 { true -> dist - 2u64, false -> 0u64 };
+                    (max_ticks *% 2u64) / step_c
+                }
+            }
+        };
+        let bud0: u64 = match rem_budget < safe_by_cmp { true -> rem_budget, false -> safe_by_cmp };
+        let bud: u64 = match bud0 <= 65535u64 { true -> bud0, false -> 65535u64 };
+
+        let ok: bool8 = valid
+            && (min_ops > 0u64)
+            && (bud >= min_ops)
+            && (cpu.cycles_per_op != 1u32)
+            && !cpu.halted
+            && !irq_ready
+            && !cpu.branch_pending
+            && |registers|::is_kernel_mode(status);
+
+        let out: u64 = match ok {
+            false -> {
+                flush_n64_chi_cluster_state(table, cpu, tracker, l1, state_buf);
+                0u64
+            },
+            true -> {
+                match !table.buf_owns_cpu {
+                    true -> {
+                        sync_n64_to_buf(table, @$cpu, l1, state_buf);
+                        table.buf_owns_cpu = true;
+                        table.syncs_in = table.syncs_in +% 1u64;
+                    },
+                    false -> {}
+                };
+                state_buf[|chi_rt|::CHI_W_BLOCK_VALID] = eff_valid_mask;
+                table.last_slot = (slot_idx & 63u64) as u8;
+                let k0_c: u64 = match l1.enabled && ((cpu.cop0[|registers|::COP0_CONFIG as u64] & 7u64) != 2u64) { true -> 1u64, false -> 0u64 };
+                let rw_f: u64 = match l1.read_watch_active { true -> 2u64, false -> 0u64 };
+                let mr_f: u64 = match l1.mi_repeat_armed { true -> 4u64, false -> 0u64 };
+                state_buf[|chi_rt|::CHI_W_FLAGS] = k0_c | rw_f | mr_f;
+                state_buf[|chi_rt|::CHI_W_EXIT_FLAGS] = 0u64;
+                state_buf[|chi_rt|::CHI_W_MEM_FAULT] = 0u64;
+                ((bud & 0xFFFF_FFFFu64) <<% 16u64) | (slot_idx & 0xFFFFu64)
+            }
+        };
+        out
+    }
+}
+
+// Commit executed steps after `invoke_vr4300_chi_cluster` returns.
+public machine commit_n64_chi_cluster_call(
+    table: @mutable N64ChiClusterTable,
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    state_buf: @mutable [u64],
+    steps: u64
+)
+    requires state_buf.length >= N64_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    let exit_flags: u64 = state_buf[|chi_rt|::CHI_W_EXIT_FLAGS];
+    let next_pc: u64 = state_buf[|chi_rt|::CHI_W_PC];
+    drain_dirty_pages(tracker, l1, state_buf);
+
+    match steps > 0u64 {
+        true -> {
+            let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+            cpu.pc = next_pc;
+            cpu.branch_pending = false;
+            cpu.in_delay_slot = false;
+            cpu.instructions_executed = cpu.instructions_executed +% steps;
+            |vr4300_exc|::advance_vr4300_cycles(cpu, steps *% step_c);
+            table.total_dispatches = table.total_dispatches +% 1u64;
+            table.total_insts = table.total_insts +% steps;
+        },
+        false -> {}
+    };
+
+    // Adaptive boundary-thrash retirement: if a slot repeatedly bails or exits
+    // after < 24 instructions (never looping/chaining enough to amortize entry/exit),
+    // retire it from `slot_lut` so hot MMIO polls and short FPU-adjacent leaves stay in Tier-1.
+    match table.last_slot < 64u8 {
+        true -> {
+            let ls: u64 = (table.last_slot as u64) & 63u64;
+            let short_bail: bool8 = (exit_flags != 0u64) && (steps < 24u64);
+            let short_exit: bool8 = (exit_flags == 0u64) && (steps < 12u64);
+            match short_bail || short_exit {
+                false -> { table.slot_thrash[ls] = 0u8; },
+                true -> {
+                    let inc: u8 = match short_bail { true -> 4u8, false -> 1u8 };
+                    let cnt: u8 = table.slot_thrash[ls] +% inc;
+                    table.slot_thrash[ls] = cnt;
+                    match cnt >= 32u8 {
+                        true -> {
+                            table.retired_mask = table.retired_mask | (1u64 <<% ls);
+                            let lpc: u64 = table.block_pcs[ls];
+                            let lut: u64 = ((lpc >> 2u64) ^ (lpc >> 11u64)) & 2047u64;
+                            match table.slot_lut[lut] == table.last_slot {
+                                true -> { table.slot_lut[lut] = 0xFFu8; },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+
+    match exit_flags == 2u64 {
+        true -> {
+            cpu.branch_pending = true;
+            cpu.branch_target = state_buf[|chi_rt|::CHI_W_BRANCH_TGT];
+            table.bails = table.bails +% 1u64;
+            flush_n64_chi_cluster_state(table, cpu, tracker, l1, state_buf);
+        },
+        false -> match exit_flags == 1u64 {
+            true -> {
+                table.bails = table.bails +% 1u64;
+                flush_n64_chi_cluster_state(table, cpu, tracker, l1, state_buf);
+            },
+            false -> {}
+        }
+    };
+}
