@@ -1,0 +1,202 @@
+// Shared Cross-Console Zero-`Unsafe` Live In-Process Chi JIT Runtime (`chi_host.omg`).
+//
+// Compiles `CHI\0` v1 wire modules in-process via `CompilerInvocation`, verifies the
+// BLAKE3 realization identity and Mach-O 64 self-contained image invariants, installs
+// executable pages via hardware W^X `CodePlacement` (`MAP_JIT` + `pthread_jit_write_protect_np`
+// + `sys_icache_invalidate`), and dispatches directly into verified native code for BOTH:
+//   - Word-RAM consoles (`invoke_r3000a_cluster` -> PS1 `@mutable [u32]`)
+//   - Byte-RAM consoles (`invoke_vr4300_cluster` -> N64 `@mutable [u8]`)
+// with ZERO `Unsafe`, ZERO `dlopen`, ZERO `ForeignCodeExecution`, and ZERO subprocesses.
+
+use {omega}/compiler/chi.omg;
+use {omega}/compiler/compiler.omg;
+use {silicon_chi_native_macos_arm64}/cluster.omg as cluster;
+use {silicon_chi_native_macos_arm64}/installation.omg as install;
+use {silicon_mips}/tiers/r3000a_chi_runtime_emit.omg as r3000_rt;
+use {silicon_mips}/tiers/vr4300_chi_runtime_emit.omg as vr4300_rt;
+use {system}/executable_installation/executable_installation.omg as exec;
+use {system}/provider/native_image.omg as image;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+public data ChiHostSession [copy] {
+    compiler_session: |compiler|::CompilerSession;
+    next_placement_id: u64;
+}
+
+public data ChiInstallResult {
+    case Ready(placement: |exec|::CodePlacement, entry_offset: u64, image_bytes: u64);
+    case CompileFailed(status: |compiler|::CompileStatus, diag_bytes: [u8; 512], diag_len: u64);
+    case InvalidLengths;
+    case InstallRejected(error: |image|::NativeImageError);
+    case CleanupFailed;
+}
+
+public machine open_macos_arm64_session() -> ChiHostSession
+    reaches |compiler|::CompilerInvocation
+{
+    let target: |compiler|::TargetEnvironment = |compiler|::TargetEnvironment {
+        architecture: |compiler|::TargetArchitecture::Arm64,
+        operating_system: |compiler|::TargetOperatingSystem::MacOs
+    };
+    ChiHostSession {
+        compiler_session: |compiler|::open_session(target),
+        next_placement_id: 1u64
+    }
+}
+
+// Compile `wire_bytes` (`CHI\0` v1) in-process and install into hardware W^X pages.
+// Caller supplies reusable scratch buffers (`code_buf`, `desc_buf`, `flat_buf`) so
+// hot recompilations allocate zero heap memory.
+public machine compile_and_install_cluster(
+    host: @mutable ChiHostSession,
+    wire_bytes: @[u8],
+    code_buf: @mutable [u8],
+    desc_buf: @mutable [u8],
+    flat_buf: @mutable [u8]
+) -> ChiInstallResult
+    reaches |compiler|::CompilerInvocation + |vm|::OsPageMemory
+{
+    let request: |compiler|::CompileChiRequest = |compiler|::compile_chi_request(
+        host.compiler_session, |chi|::ChiArtifact::WireBytes { bytes: wire_bytes }
+    );
+    mutable diagnostics: [|compiler|::CompileDiagnostic; 4] = [
+        |compiler|::CompileDiagnostic {
+            severity: |compiler|::CompileDiagnosticSeverity::Error,
+            origin: |chi|::ChiOrigin::None,
+            ..
+        },
+        |compiler|::CompileDiagnostic {
+            severity: |compiler|::CompileDiagnosticSeverity::Error,
+            origin: |chi|::ChiOrigin::None,
+            ..
+        },
+        |compiler|::CompileDiagnostic {
+            severity: |compiler|::CompileDiagnosticSeverity::Error,
+            origin: |chi|::ChiOrigin::None,
+            ..
+        },
+        |compiler|::CompileDiagnostic {
+            severity: |compiler|::CompileDiagnosticSeverity::Error,
+            origin: |chi|::ChiOrigin::None,
+            ..
+        }
+    ];
+    mutable diag_text: [u8; 2048];
+    let comp: |compiler|::CompileProviderResult = |compiler|::compile_chi_to_provider(
+        request, code_buf, desc_buf, @mutable diagnostics[..], @mutable diag_text[..]
+    );
+    let native_size: u64 = comp.native_bytes_written;
+    let desc_size: u64 = comp.description_bytes_written;
+    let result: ChiInstallResult = match {
+        !(comp.status in |compiler|::CompileStatus::Succeeded) -> {
+            mutable out_diag: [u8; 512];
+            let dlen: u64 = copy_diag(@diagnostics[..], comp.diagnostic_count, @diag_text[..], @mutable out_diag);
+            ChiInstallResult::CompileFailed { status: comp.status, diag_bytes: out_diag, diag_len: dlen }
+        },
+        (native_size > 0u64) && (native_size <= code_buf.length) && (desc_size > 0u64) && (desc_size <= desc_buf.length) -> {
+            let pid: u64 = host.next_placement_id;
+            host.next_placement_id = pid +% 1u64;
+            match |install|::install_main(pid, @code_buf[0u64..native_size], @desc_buf[0u64..desc_size], flat_buf) {
+                |install|::Installation::Ready { placement, offset } ->
+                    ChiInstallResult::Ready { placement: move placement, entry_offset: offset, image_bytes: native_size },
+                |install|::Installation::Rejected { error } ->
+                    ChiInstallResult::InstallRejected { error: error },
+                |install|::Installation::CleanupFailed ->
+                    ChiInstallResult::CleanupFailed
+            }
+        },
+        _ -> ChiInstallResult::InvalidLengths
+    };
+    move result
+
+    machine copy_diag(
+        diags: @[|compiler|::CompileDiagnostic],
+        cnt: u64,
+        text: @[u8],
+        out: @mutable [u8; 512]
+    ) -> u64
+        ensures result <= 512u64
+        reaches none
+    {
+        let raw_start: u64 = match (cnt > 0u64) && (diags.length > 0u64) { true -> diags[0u64].message_start as u64, false -> 0u64 };
+        let start: u64 = match raw_start <= text.length { true -> raw_start, false -> text.length };
+        let mlen: u64 = match (cnt > 0u64) && (diags.length > 0u64) { true -> diags[0u64].message_len as u64, false -> 0u64 };
+        let avail: u64 = text.length - start;
+        let n0: u64 = match mlen <= avail { true -> mlen, false -> avail };
+        let n: u64 = match n0 <= 512u64 { true -> n0, false -> 512u64 };
+        cp(text, start, out, 0u64, n);
+        n
+        machine cp(t: @[u8], off: u64, d: @mutable [u8; 512], i: u64, n: u64)
+            requires i <= n && n <= 512u64 && off <= t.length && n <= t.length - off
+            terminates by n - i
+            reaches none
+        {
+            transition i < n { false -> {}, true -> c1(t, off, d, i, n) }
+        }
+        machine c1(t: @[u8], off: u64, d: @mutable [u8; 512], i: u64, n: u64)
+            requires i < n && n <= 512u64 && off <= t.length && n <= t.length - off
+            terminates by n - i
+            reaches none
+        {
+            d[i] = t[off + i];
+            cp(t, off, d, i + 1u64, n);
+        }
+    }
+}
+
+// Dispatch an R3000A (`@mutable [u32]` zero-copy Main RAM) Chi cluster call directly.
+public machine invoke_r3000a_cluster<'state, 'ram>(
+    placement: @|exec|::CodePlacement,
+    entry_offset: u64,
+    state_words: @'state mutable [u64],
+    main_ram: @'ram mutable [u32],
+    packed_arg: u64
+) -> u64
+    reaches |vm|::OsPageMemory
+{
+    let cycles: u64 = match |exec|::resolve_installed_entry(placement, entry_offset) {
+        |exec|::InstalledEntryResult::Ok { entry } ->
+            |cluster|::invoke_word_generic(
+                @entry, state_words, main_ram, packed_arg,
+                |r3000_rt|::CHI_R3000_STATE_WORDS,
+                |r3000_rt|::CHI_R3000_MIN_RAM_WORDS,
+                |r3000_rt|::CHI_R3000_W_BLOCK_VALID,
+                64u64
+            ),
+        _ -> 0u64
+    };
+    cycles
+}
+
+// Dispatch a VR4300 (`@mutable [u8]` RDRAM) Chi cluster call directly.
+public machine invoke_vr4300_cluster<'state, 'ram>(
+    placement: @|exec|::CodePlacement,
+    entry_offset: u64,
+    state_words: @'state mutable [u64],
+    rdram: @'ram mutable [u8],
+    packed_arg: u64
+) -> u64
+    reaches |vm|::OsPageMemory
+{
+    let steps: u64 = match |exec|::resolve_installed_entry(placement, entry_offset) {
+        |exec|::InstalledEntryResult::Ok { entry } ->
+            |cluster|::invoke_generic(
+                @entry, state_words, rdram, packed_arg,
+                |vr4300_rt|::CHI_STATE_WORDS,
+                |vr4300_rt|::CHI_MIN_RDRAM_BYTES,
+                |vr4300_rt|::CHI_W_BLOCK_VALID,
+                64u64
+            ),
+        _ -> 0u64
+    };
+    steps
+}
+
+// Cleanly retire and unmap a live W^X `CodePlacement` after all invocations finish.
+public machine close_cluster(
+    placement: |exec|::CodePlacement
+) -> bool8
+    reaches |vm|::OsPageMemory
+{
+    |install|::close(move placement)
+}

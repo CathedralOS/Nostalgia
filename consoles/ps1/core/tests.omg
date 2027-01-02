@@ -10,11 +10,15 @@
 
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
 use {silicon_interconnects}/serial_link.omg;
+use {silicon_mips}/tiers/r3000a_chi_cluster.omg as r3000_chi;
+use {silicon_mips}/tiers/r3000a_chi_runtime_emit.omg as r3000_rt;
 use bits.omg;
 use cdrom/cdrom.omg;
 use cdrom/drive.omg as cdrom_drive;
 use cdrom/sbi.omg;
+use chi_cluster_hook.omg as chi_hook;
 use console.omg;
 use bus/dma.omg;
 use gpu/gpu.omg;
@@ -962,4 +966,134 @@ public machine test_universal_nostalgiabios_region_reflection()
         address: 0xBFC7_FF52u32, width: |bus|::BusWidth::Byte8, kind: |bus|::BusAccessKind::DataRead, privilege: |bus|::BusPrivilege::Supervisor, sequential: false, master_cycle: 0u64
     });
     assert_true(r_raw.value == 65u32);
+}
+
+public machine test_chi_cluster_hook_sync_commit_and_thrash_retire()
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable bufs: |memory_map|::Ps1RamBuffers;
+    mutable bios: [u8; 64];
+    mutable disc: [u8; 16];
+    // Install a small 3-op block at 0x8001_0000 (word index 0x4000) in Main RAM.
+    bufs.main_ram[0x4000u64] = 0x2408_0001u32; // addiu $t0, $0, 1
+    bufs.main_ram[0x4001u64] = 0x2409_0002u32; // addiu $t1, $0, 2
+    bufs.main_ram[0x4002u64] = 0x0109_5021u32; // addu  $t2, $t0, $t1
+    bufs.scratchpad[0u64] = 0xDEAD_BEEFu32;
+
+    let backing: |memory_map|::Ps1MemoryBacking = |memory_map|::bind_ps1_ram_buffers(@bios[..], @disc[..], @mutable bufs);
+    mutable con: |console|::Ps1Console = |console|::create_ps1_console(backing, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    con.cpu.pc = 0x8001_0000u32;
+    con.cpu.next_pc = 0x8001_0004u32;
+    con.cpu.gpr[4u64] = 0x1234_5678u32;
+
+    mutable meta: |r3000_chi|::R3000aChiClusterMeta = |r3000_chi|::R3000aChiClusterMeta {
+        ok: true,
+        bytes_written: 128u64,
+        block_count: 1u64,
+        ..
+    };
+    meta.block_pcs[0u64] = 0x8001_0000u32;
+    meta.block_words[0u64] = 3u32;
+    meta.block_max_cycles[0u64] = 3u32;
+    meta.block_hashes[0u64] = |r3000_chi|::hash_r3000a_ram_span(con.board.memory.main_ram[..], 0x8001_0000u32, 3u64);
+
+    mutable tbl: |chi_hook|::Ps1ChiClusterTable = |chi_hook|::create_ps1_chi_cluster_table();
+    |console|::console_load_chi_cluster(@mutable con, @mutable tbl, @meta);
+    assert_true(tbl.active);
+    assert_true(|chi_hook|::is_active_ps1_chi_pc(@tbl, 0x8001_0000u32));
+
+    // 1. Prepare call: packs (budget << 16) | slot_0 and syncs GPRs + Scratchpad.
+    mutable state_buf: [u64; 512];
+    let arg: u64 = |chi_hook|::prepare_ps1_chi_cluster_call(
+        @mutable tbl,
+        @mutable con.cpu,
+        @mutable con.board.code_pages,
+        con.board.memory.main_ram[..],
+        @mutable con.board.memory.scratchpad[..],
+        100u64,
+        false,
+        @mutable state_buf[..]
+    );
+    assert_true(arg == ((100u64 <<% 16u64) | 0u64));
+    assert_true(tbl.buf_owns_cpu);
+    assert_true(state_buf[4u64] == 0x1234_5678u64);
+    assert_true(state_buf[|r3000_rt|::CHI_R3000_W_SCRATCHPAD] == 0xDEAD_BEEFu64);
+
+    // 2. Simulate Chi execution mutating $t2, Scratchpad[0], and returning a pending load-delay on $t3.
+    state_buf[10u64] = 0x0000_0003u64;
+    state_buf[|r3000_rt|::CHI_R3000_W_SCRATCHPAD] = 0xCAFE_BABEu64;
+    state_buf[|r3000_rt|::CHI_R3000_W_DIRTY_META] = 2u64; // scratchpad dirty
+    state_buf[|r3000_rt|::CHI_R3000_W_PC] = 0x8001_000Cu32 as u64;
+    state_buf[|r3000_rt|::CHI_R3000_W_EXIT_FLAGS] = 0u64;
+    state_buf[|r3000_rt|::CHI_R3000_W_LD_REG] = 11u64;
+    state_buf[|r3000_rt|::CHI_R3000_W_LD_VAL] = 0xABCD_EF01u64;
+
+    |console|::console_commit_chi_cluster_call(@mutable con, @mutable tbl, @mutable state_buf[..], 30u64);
+    assert_true(con.cpu.pc == 0x8001_000Cu32);
+    assert_true(con.cpu.total_cycles == 30u64);
+    assert_true(con.cpu.gpr[10u64] == 3u32);
+    assert_true(con.cpu.load_delay_reg == 11u8);
+    assert_true(con.cpu.load_delay_val == 0xABCD_EF01u32);
+    assert_true((con.board.memory.scratchpad.length > 0u64) && (con.board.memory.scratchpad[0u64] == 0xCAFE_BABEu32));
+    assert_true(!tbl.buf_owns_cpu);
+
+    // 3. Adaptive thrash retirement: 8 short MMIO bails (< 24 cyc) retire slot 0 cleanly.
+    con.cpu.load_delay_reg = 0u8;
+    retire_loop(@mutable con, @mutable tbl, @mutable state_buf[..], 0u64);
+    assert_true((tbl.retired_mask & 1u64) != 0u64);
+    assert_true(!|chi_hook|::is_active_ps1_chi_pc(@tbl, 0x8001_0000u32));
+
+    // 4. Reload & verify SMC invalidation when code page 16 (0x8001_0000) is overwritten.
+    |console|::console_load_chi_cluster(@mutable con, @mutable tbl, @meta);
+    assert_true(|chi_hook|::is_active_ps1_chi_pc(@tbl, 0x8001_0000u32));
+    match con.board.memory.main_ram.length > 0x4000u64 {
+        true -> { con.board.memory.main_ram[0x4000u64] = 0x2408_0099u32; },
+        false -> {}
+    };
+    _ = |code_gen|::record_code_write::<512u64>(@mutable con.board.code_pages, 16u64);
+    con.cpu.pc = 0x8001_0000u32;
+    let after_smc: u64 = |chi_hook|::prepare_ps1_chi_cluster_call(
+        @mutable tbl,
+        @mutable con.cpu,
+        @mutable con.board.code_pages,
+        con.board.memory.main_ram[..],
+        @mutable con.board.memory.scratchpad[..],
+        100u64,
+        false,
+        @mutable state_buf[..]
+    );
+    assert_true(after_smc == 0u64);
+    assert_true((tbl.valid_mask & 1u64) == 0u64);
+
+    machine retire_loop<'m>(
+        con: @mutable |console|::Ps1Console<'m>,
+        tbl: @mutable |chi_hook|::Ps1ChiClusterTable,
+        buf: @mutable [u64],
+        i: u64
+    )
+        requires i <= 8u64 && buf.length >= |chi_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by 8u64 - i
+        reaches none
+    {
+        transition i < 8u64 { false -> {}, true -> r1(con, tbl, buf, i) }
+    }
+    machine r1<'m>(
+        con: @mutable |console|::Ps1Console<'m>,
+        tbl: @mutable |chi_hook|::Ps1ChiClusterTable,
+        buf: @mutable [u64],
+        i: u64
+    )
+        requires i < 8u64 && buf.length >= |chi_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by 8u64 - i
+        reaches none
+    {
+        con.cpu.pc = 0x8001_0000u32;
+        tbl.last_slot = 0u8;
+        buf[|r3000_rt|::CHI_R3000_W_PC] = 0x8001_0000u32 as u64;
+        buf[|r3000_rt|::CHI_R3000_W_EXIT_FLAGS] = 1u64;
+        buf[|r3000_rt|::CHI_R3000_W_LD_REG] = 0u64;
+        |console|::console_commit_chi_cluster_call(con, tbl, buf, 4u64);
+        retire_loop(con, tbl, buf, i + 1u64);
+    }
 }

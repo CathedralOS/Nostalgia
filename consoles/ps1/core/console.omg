@@ -16,7 +16,9 @@ use {silicon_mips}/fast_chain.omg as mips_fast;
 use {silicon_mips}/r3000a.omg;
 use {silicon_mips}/registers.omg as mips_regs;
 use {silicon_mips}/tier2_emitter.omg as mips_t2;
+use {silicon_mips}/tiers/r3000a_chi_cluster.omg as r3000_chi;
 use bios_hle.omg;
+use chi_cluster_hook.omg as chi_cl_hook;
 use tier2_host.omg;
 use cdrom/cdrom.omg;
 use cdrom/disc_stream.omg as disc_stream;
@@ -1502,4 +1504,381 @@ public machine step_wasm_jit_bail_instruction<'mem>(
     );
     console.cpu.icache_enabled = (console.board.cache_ctrl & 0x0800u32) != 0u32;
     sync_horizon_peripherals(console);
+}
+
+// ---------------------------------------------------------------------------
+// Direct-Chained Multi-Block R3000A Chi Cluster Integration (`reaches none`)
+// ---------------------------------------------------------------------------
+
+public machine console_load_chi_cluster<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+    meta: @|r3000_chi|::R3000aChiClusterMeta
+)
+    reaches none
+{
+    |chi_cl_hook|::load_ps1_chi_cluster_meta(
+        table, @mutable console.board.code_pages, console.board.memory.main_ram[..], meta
+    );
+}
+
+public machine console_commit_chi_cluster_call<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64],
+    cycles_ran: u64
+)
+    requires state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    |chi_cl_hook|::commit_ps1_chi_cluster_call(
+        table,
+        @mutable console.cpu,
+        @mutable console.board.code_pages,
+        @mutable console.board.memory.scratchpad[..],
+        state_buf,
+        cycles_ran
+    );
+    let hit_horizon: bool8 = (table.cached_horizon == 0u64) || (console.cpu.total_cycles >= table.cached_horizon);
+    match hit_horizon {
+        true -> {
+            sync_horizon_peripherals(console);
+            console.board.horizon_dirty = true;
+            table.cached_horizon = 0u64;
+        },
+        false -> {}
+    };
+}
+
+public machine console_flush_chi_cluster_state<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64]
+)
+    requires state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    |chi_cl_hook|::flush_ps1_chi_cluster_state(
+        table,
+        @mutable console.cpu,
+        @mutable console.board.code_pages,
+        @mutable console.board.memory.scratchpad[..],
+        state_buf
+    );
+}
+
+// Step `Ps1Console` toward `target_cycle` using Tier 1 / Tier 0 until EITHER:
+//   - `cpu.pc` enters a ready active Chi cluster block -> returns non-zero packed
+//     `((safe_cycle_budget & 0xFFFF_FFFF) << 16) | (slot_idx & 0xFFFF)` for the host
+//     to invoke natively via W^X `CodePlacement` and then call `console_commit_chi_cluster_call`; OR
+//   - `target_cycle` / `max_steps` / halt is reached -> flushes Chi state, syncs
+//     peripherals, and returns `0`.
+public machine console_step_until_chi_or_target<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64],
+    target_cycle: u64,
+    max_steps: u64
+) -> u64
+    requires state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+    reaches none
+{
+    let init_h: u64 = match (!console.board.horizon_dirty) && (table.cached_horizon > console.cpu.total_cycles) {
+        true -> match table.cached_horizon <= target_cycle { true -> table.cached_horizon, false -> target_cycle },
+        false -> 0u64
+    };
+    run_chi_loop(console, table, state_buf, target_cycle, max_steps, init_h)
+
+    machine run_chi_loop(
+        console: @mutable Ps1Console<'mem>,
+        table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        target_cycle: u64,
+        remaining_steps: u64,
+        cached_horizon: u64
+    ) -> u64
+        requires state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by remaining_steps
+        reaches none
+    {
+        transition (remaining_steps == 0u64) || (console.cpu.total_cycles >= target_cycle) {
+            true -> finish_chi_batch(console, table, state_buf),
+            false -> step_chi_one(console, table, state_buf, target_cycle, remaining_steps, cached_horizon)
+        }
+    }
+
+    machine finish_chi_batch(
+        console: @mutable Ps1Console<'mem>,
+        table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64]
+    ) -> u64
+        requires state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+        reaches none
+    {
+        |chi_cl_hook|::flush_ps1_chi_cluster_state(
+            table, @mutable console.cpu, @mutable console.board.code_pages,
+            @mutable console.board.memory.scratchpad[..], state_buf
+        );
+        process_due_console_events(console, 16u64);
+        sync_peripherals(console);
+        console.board.horizon_dirty = true;
+        table.cached_horizon = 0u64;
+        0u64
+    }
+
+    machine step_chi_one(
+        console: @mutable Ps1Console<'mem>,
+        table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        target_cycle: u64,
+        remaining_steps: u64,
+        cached_horizon: u64
+    ) -> u64
+        requires remaining_steps > 0u64 && state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by remaining_steps
+        reaches none
+    {
+        let has_ev: bool8 = console.event_wheel.count > 0u64;
+        let due_event: bool8 = match has_ev {
+            true -> console.cpu.total_cycles >= |event_wheel|::next_horizon::<64u64>(@console.event_wheel, target_cycle),
+            false -> false
+        };
+        match due_event {
+            true -> {
+                process_due_console_events(console, 16u64);
+                console.board.horizon_dirty = true;
+            },
+            false -> {}
+        };
+        let in_kernel_page: bool8 = (console.cpu.pc & 0x1FFF_FF00u32) == 0u32;
+        let hle_handled: bool8 = match in_kernel_page {
+            true -> {
+                |chi_cl_hook|::flush_ps1_chi_cluster_state(
+                    table, @mutable console.cpu, @mutable console.board.code_pages,
+                    @mutable console.board.memory.scratchpad[..], state_buf
+                );
+                observe_bios_tty(console);
+                |bios_hle|::try_handle_hle_trap(@mutable console.hle, @mutable console.cpu, @mutable console.board)
+            },
+            false -> false
+        };
+        let irqs: |pins|::InterruptLines = |interrupts|::interrupt_lines(@console.board.interrupts);
+        let need_recompute: bool8 = (cached_horizon == 0u64) || console.board.horizon_dirty || (console.cpu.total_cycles >= cached_horizon);
+        let horizon: u64 = match need_recompute {
+            true -> {
+                console.board.horizon_dirty = false;
+                let h: u64 = next_hardware_horizon(console, target_cycle);
+                table.cached_horizon = h;
+                h
+            },
+            false -> cached_horizon
+        };
+        let ip2: u32 = match irqs.irq_asserted { true -> |mips_regs|::CAUSE_IP2, false -> 0u32 };
+        let pending_ip: u32 = (console.cpu.cop0_cause & |mips_regs|::CAUSE_IP_SW_MASK) | ip2;
+        let irq_pending: bool8 = ((console.cpu.cop0_sr & |mips_regs|::SR_IEC) != 0u32)
+            && ((pending_ip & console.cpu.cop0_sr & |mips_regs|::SR_IM_MASK) != 0u32);
+        let safe_cyc: u64 = horizon -| console.cpu.total_cycles;
+        let chi_arg: u64 = match (!hle_handled) {
+            true -> |chi_cl_hook|::prepare_ps1_chi_cluster_call(
+                table,
+                @mutable console.cpu,
+                @mutable console.board.code_pages,
+                console.board.memory.main_ram[..],
+                @mutable console.board.memory.scratchpad[..],
+                safe_cyc,
+                irq_pending,
+                state_buf
+            ),
+            false -> 0u64
+        };
+        transition chi_arg != 0u64 {
+            true -> chi_arg,
+            false -> fallback_after_chi_miss(console, table, state_buf, target_cycle, remaining_steps, horizon, irqs, hle_handled, due_event, irq_pending)
+        }
+    }
+
+    machine fallback_after_chi_miss(
+        console: @mutable Ps1Console<'mem>,
+        table: @mutable |chi_cl_hook|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        target_cycle: u64,
+        remaining_steps: u64,
+        horizon: u64,
+        irqs: |pins|::InterruptLines,
+        hle_handled: bool8,
+        due_event: bool8,
+        irq_pending: bool8
+    ) -> u64
+        requires remaining_steps > 0u64 && state_buf.length >= |chi_cl_hook|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by remaining_steps
+        reaches none
+    {
+        let t1_ops: u64 = match !hle_handled && console.tier1_enabled && !irq_pending {
+            true -> try_chi_short_tier1(console, @$table, horizon),
+            false -> 0u64
+        };
+        let stopped: bool8 = match !hle_handled && (t1_ops == 0u64) {
+            false -> false,
+            true -> fallback_step_chi(console, irqs)
+        };
+        let hit_horizon: bool8 = console.cpu.total_cycles >= horizon;
+        let should_sync: bool8 = hit_horizon || (console.board.dma_cycles_accumulated > 0u64) || due_event || console.board.sio0.just_armed;
+        match should_sync {
+            true -> {
+                sync_horizon_peripherals(console);
+                console.board.horizon_dirty = true;
+            },
+            false -> {}
+        };
+        let raw_adv: u64 = match t1_ops > 0u64 { true -> t1_ops, false -> 1u64 };
+        let step_dec: u64 = match raw_adv <= remaining_steps { true -> raw_adv, false -> remaining_steps };
+        let next_rem: u64 = remaining_steps -| step_dec;
+        let next_h: u64 = match should_sync || console.board.horizon_dirty { true -> 0u64, false -> horizon };
+        transition stopped {
+            false -> run_chi_loop(console, table, state_buf, target_cycle, next_rem, next_h),
+            true -> finish_chi_early(console)
+        }
+    }
+
+    machine try_chi_short_tier1(
+        console: @mutable Ps1Console<'mem>,
+        table: @|chi_cl_hook|::Ps1ChiClusterTable,
+        horizon: u64
+    ) -> u64
+        reaches none
+    {
+        let pc: u32 = console.cpu.pc;
+        let ok: bool8 = (!console.cpu.halted)
+            && (!console.cpu.in_delay_slot)
+            && (!console.cpu.cop0_irq_delay)
+            && (!console.cpu.icache_stale)
+            && ((console.cpu.cop0_dcic & 0x0380_0000u32) == 0u32)
+            && !|mips_regs|::is_cache_isolated(@console.cpu)
+            && (console.cpu.total_cycles < horizon)
+            && ((pc & 0x1FFF_FF00u32) != 0u32);
+        transition ok {
+            false -> 0u64,
+            true -> exec_t1_short(console, table, horizon, 1024u64, 0u64, 4u64)
+        }
+    }
+
+    machine exec_t1_short(
+        console: @mutable Ps1Console<'mem>,
+        table: @|chi_cl_hook|::Ps1ChiClusterTable,
+        horizon: u64,
+        ops_budget: u64,
+        ops_done: u64,
+        lift_retries: u64
+    ) -> u64
+        terminates by lift_retries
+        reaches none
+    {
+        let mmio: |mips_fast|::FastMmioSnapshot = build_ps1_mmio_snapshot(@$console);
+        let res: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
+            console.board.memory.tier1_cache[..],
+            @mutable console.board.code_pages,
+            @mutable console.cpu,
+            @mutable console.gte,
+            @mutable console.board.memory.main_ram[..],
+            @mutable console.board.memory.scratchpad[..],
+            console.board.memory.bios[..],
+            mmio,
+            horizon,
+            ops_budget,
+            !console.hle.enabled
+        );
+        console.tier1_ops_executed = console.tier1_ops_executed +% res.ops_executed;
+        console.tier1_blocks_executed = console.tier1_blocks_executed +% res.blocks_executed;
+        console.tier1_ff_cycles = console.tier1_ff_cycles +% res.ff_cycles;
+        let total_done: u64 = ops_done +% res.ops_executed;
+        let rem_budget: u64 = ops_budget -| res.ops_executed;
+        let hit_chi: bool8 = |chi_cl_hook|::is_active_ps1_chi_pc(table, console.cpu.pc);
+        let should_lift: bool8 = (!hit_chi) && res.need_lift && (lift_retries > 0u64) && (rem_budget > 0u64);
+        transition should_lift {
+            false -> total_done,
+            true -> lift_and_resume_chi(console, table, horizon, rem_budget, total_done, lift_retries - 1u64)
+        }
+    }
+
+    machine lift_and_resume_chi(
+        console: @mutable Ps1Console<'mem>,
+        table: @|chi_cl_hook|::Ps1ChiClusterTable,
+        horizon: u64,
+        ops_budget: u64,
+        ops_done: u64,
+        next_retries: u64
+    ) -> u64
+        terminates by next_retries
+        reaches none
+    {
+        let pc: u32 = console.cpu.pc;
+        let lr: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
+            @mutable console.board.memory.tier1_cache[..],
+            @mutable console.board.code_pages,
+            console.board.memory.main_ram[..],
+            console.board.memory.bios[..],
+            pc,
+            !console.hle.enabled
+        );
+        transition lr {
+            |mips_fast|::FastLiftResult::Lifted { op_count } -> pop_chi_and_resume(console, table, pc, op_count, horizon, ops_budget, ops_done, next_retries),
+            |mips_fast|::FastLiftResult::CacheFull -> flush_chi_t1(console, ops_done),
+            |mips_fast|::FastLiftResult::Empty -> ops_done
+        }
+    }
+
+    machine flush_chi_t1(console: @mutable Ps1Console<'mem>, ops_done: u64) -> u64 reaches none {
+        |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+        |code_gen|::invalidate_all_code_pages::<512u64>(@mutable console.board.code_pages);
+        ops_done
+    }
+
+    machine pop_chi_and_resume(
+        console: @mutable Ps1Console<'mem>,
+        table: @|chi_cl_hook|::Ps1ChiClusterTable,
+        pc: u32,
+        op_count: u64,
+        horizon: u64,
+        ops_budget: u64,
+        ops_done: u64,
+        next_retries: u64
+    ) -> u64
+        terminates by next_retries
+        reaches none
+    {
+        match (pc < 0xA000_0000u32) && ((pc & 0x7FE0_0000u32) == 0u32) {
+            true -> |mips_regs|::icache_populate_ram_block(@mutable console.cpu, console.board.memory.main_ram[..], pc, op_count),
+            false -> {}
+        };
+        exec_t1_short(console, table, horizon, ops_budget, ops_done, next_retries)
+    }
+
+    machine fallback_step_chi(
+        console: @mutable Ps1Console<'mem>,
+        irqs: |pins|::InterruptLines
+    ) -> bool8
+        reaches none
+    {
+        console.tier0_ops_executed = console.tier0_ops_executed +% 1u64;
+        let s: bool8 = |r3000a|::step_r3000a_fast::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
+            @mutable console.cpu,
+            @mutable console.board,
+            @mutable console.gte,
+            irqs
+        );
+        console.cpu.icache_enabled = (console.board.cache_ctrl & 0x0800u32) != 0u32;
+        s
+    }
+
+    machine finish_chi_early(console: @mutable Ps1Console<'mem>) -> u64 reaches none {
+        sync_peripherals(console);
+        match console.cpu.has_fatal_fault {
+            true -> {
+                console.last_fault = console.cpu.last_fault;
+                console.has_fatal_fault = true;
+            },
+            false -> {}
+        };
+        0u64
+    }
 }
