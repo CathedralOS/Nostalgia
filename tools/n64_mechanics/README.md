@@ -92,6 +92,30 @@ Run `n64_inspect rocker` to trace every tip of the [directional rocker](view/roc
 
 Run `n64_inspect keyholes` for the seven other face keys at rest and at full stroke. Each of 56 azimuths measures the roof beside the actual opening, then samples four radial offsets and 384 slopes. A reported exposure gives the switch, azimuth, point and direction indices. This audit found views of the board under the previous START, A, B and three C plungers. Repeat at finer and shifted sample positions before clearing a design. The `sealed` inspection now includes all 1,204,224 of these paths and 4,838,400 at the rocker. Also check the seven independent [stroke and annular coverage bounds](../n64_cad_compile/controller/controls/README.md) on the original uncompressed solids.
 
+Run `n64_inspect shoulder-paths` (also part of `sealed`) to check the
+[installed J6 board and its lands](../../consoles/n64/hardware/enclosure/controller/j6/assembly.omg)
+from both shoulder seams. They move with the keeper on part 23, so
+selection IDs alone cannot distinguish a visible contact from the shell.
+The [inspection](view/shoulders.omg) records the original opaque index
+range at assembly and checks its first hits through the full resolved
+mesh. It runs with L and R released, then with both held.
+
+At 840 × 640 and 118 mm distance, target (−62, 37, −44) mm in the
+placed scene. Use yaw 120°…136° in 2° steps at pitches −10°, −7° and −4°.
+Include pitch −8° and −12° at yaw 130°. Mirror X and yaw for the other
+side. The 116 views include the low sill and the far end of the guide.
+One trial closed every central sightline and exposed 77 pixels at
+yaw 130° and pitch −4°. Account for all 537,600
+sample centres per view. Trace every ray within the projected target
+bounds plus a one-pixel guard and count all others as `outside`.
+Require a hit on the isolated target and zero first hits on J6 in
+the complete assembly. In the original
+[7febbb15](https://github.com/CathedralOS/Nostalgia/commit/7febbb15)
+the central left view exposed J6 in 18 pixels at rest and one held.
+The first resting hit at (360, 204) was part 23, opaque triangle 30178.
+The mirrored central view stayed clear. These are sampled sightlines.
+Continue to inspect other poses and internal components independently.
+
 ## Inspect the console front
 
 Use `fascia` to render the entire front at a low elevation in `elevation.png`. Compare the shelf and parting line on both sides, then use `socket.png` to compare the P3/P4 contact wells and the right front seam. Review the full switch recesses at low elevation in `reset.png` and `power.png` and from above in `rise.png`. Check the shelf at a shallow elevation in `corner.png` and nearly head-on in `throat.png`. The seam camera crops around the return at the console reference elevation. It also runs with `ports` and in the closed survey. Compare `four-fascia` and `trace-fascia` for subpixel coverage and independent light paths.
