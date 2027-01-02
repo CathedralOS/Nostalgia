@@ -15,6 +15,7 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 | L/R keys | [Pivot and paddle](shoulder/layout.omg), [joints](shoulder/motion.omg), [motion checks](../../../../../tools/n64_cad_compile/controller/shoulder/README.md) |
 | Controls | [Key and paddle geometry](../../../../../tools/n64_cad_compile/controller/controls/README.md), [asset assembly](n64_controller.omg) |
 | Stick seat and rear Z switch | [Common dimensions](stick_mount.omg), [wire paths](rear/lead.omg), [assembly](rear/wiring.omg) and [contact checks](../../../../../tools/n64_mechanics/rear/README.md) |
+| Unpowered J6 stick breakout | [Wire paths](j6/harness.omg), [board and leads](j6/assembly.omg) and [assembly checks](../../../../../tools/n64_mechanics/j6/README.md) |
 
 ## U1 lead seating
 
