@@ -4,6 +4,47 @@
 
 The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
 
+## Compare an assembled shell to a registered archive
+
+Use the two base64 inputs from the `--datums` extraction below. Run
+the [paired section review](paired.omg) on each exported half. The
+archive hash identifies the half before the STL is opened.
+
+```sh
+build/trace/n64_deck_trace --registered "$dir/upper.b64" build/n64_ctrl_upper.stl
+build/trace/n64_deck_trace --registered "$dir/lower.b64" build/n64_ctrl_lower.stl
+```
+
+1. Decode the 17,999 archive triangles. Apply the lower shell's
+   −2.616 mm Y shift first, then the fixed [exterior registration](../controller/deck/registration.md#establish-two-frames)
+   for either half. Section the transformed mesh. Applying a roll
+   correction to already sampled heights misses lateral movement
+   of the step.
+2. Read the assembly STL. Probe the seven nominal screw axes and
+   the land 1.90 mm to the right of each in board coordinates.
+   The upper has a blind pilot above its entrance. The lower has an
+   open bore and a seat at the specified Y within 0.01 mm. Without
+   this check the upper STL can masquerade as a lower because both
+   have very similar outlines.
+3. Undo the fixture transformation on the exported vertices. No pose
+   or scale is fitted to the candidate. Project maximum Z at |X| =
+   55…71 and X = −8…8, one reading per mm. For the upper also measure
+   maximum Y at X = ±48…68 every 2 mm, Z = −14…2 every mm. Keep both
+   hands. The 48 mm section includes a steep arm of the arch. Height
+   error there can amplify a small plan displacement.
+4. Read [common and differential error](https://github.com/CathedralOS/Fabrica/tree/06afa88/source/geometry/reference#compare-two-fitted-profiles)
+   in mm. Each `at` follows its signed peak and reports the station
+   coordinate. Left is first, right second. The centre outline compares
+   the same half to its reflection at each signed X. In R42 the upper
+   at X = ±56 has 0.277 mm common RMS and 0.213 mm differential RMS.
+   At ±48 the common peak reaches +1.989 mm at Z = +2.
+
+A final `REGISTERED` line and exit 0 signify a complete comparison.
+Ignore partial output on exit 2. Try swapped shells, truncated files,
+a missing STL and an extra argument. Each must give 2. This is a
+diagnostic. Keep the independent raw frame tests and physical
+uncertainty in [qualification](../qualification/README.md).
+
 ## Inspect a pair of mating lips
 
 Run the [paired survey](joint.omg) on the exported assembly. It reuses one triangle buffer for both files. Keep the board pose fixed.
