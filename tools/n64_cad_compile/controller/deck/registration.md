@@ -334,3 +334,60 @@ corresponding upper values are 1.089412 and 1.072269 mm. The worst
 remaining margin to 1 mm is only 0.006534 mm. These are samples
 under an assumed process window. Projected blocked pair area remains
 45.9904 and 109.5365 mm². Straight-pull tooling remains unresolved.
+### Sampling the underside of the arch
+
+The capped split left long chords in a separate silhouette below it.
+Use the same lower archive, alignment and drawing frame as above.
+At |X| from 25 to 45 mm in 0.5 mm steps cast toward +Z from
+Y = 18.5…22.0 mm, and toward −Y from Z = −4.0…−1.0 mm, both
+at 0.5 mm spacing. Compare the centre hit and a twelve-point ring
+of radius 0.35 mm. Keep the archived parting mismatch in the report.
+
+Estimate cage sensitivity with 0.25 mm steps. Fit the mean of both
+flanks at 149 supported odd integral X sites, scaling each residual
+by the donor normal component along the ray. Include 63 positive-X
+root checks from even zero-based columns of the
+[underside grid](../../qualification/shape/roots.omg) at weight
+1.5 and a unit diagonal penalty on the four adjustments.
+Move the mirrored [cage](../lower_cage.omg) pair at |X| 23.324 by
+−1.962 mm radially and +0.508 in Y. Move the pair at |X| 50.272
+by −0.687 in Y and that at 39.227 by +0.898 radially.
+The shoulder and upper cage inputs remain fixed.
+
+Sample transverse and diagonal edges across columns 76–86 of rows
+8–11 with one knot of tangent support on all sides. Mirror the
+selection. The first saddle pass already splits several edges in this
+patch. On those shared edges take the indexed grid positions before
+fitting the saddle and offsetting the core. Refining the remaining
+exterior edges after offsetting keeps the inner stock unchanged there.
+Linear saddle midpoints left a 14.92° turn at column 657 in the
+camera below. Shared samples reduce it to 10.61°. An alternative that
+also refined row 7 failed the global PA12 wall check and local
+check 4260 at (33.510, 19.049, −1.549) mm, 0.9838 mm minimum.
+
+In this isolated comparison 1,168 of 1,230 ring pairs are complete
+in both revisions. RMS axial error decreases from 1.620 to 1.407 mm
+and RMS normal disagreement from 17.29° to 15.61°. Four rays at
+Y = 22 mm and X = −43.5…−45 mm hit another level of the donor
+near its split. Maximum axial error remains 20.505 mm. Restricting
+a separate sensitivity study to the 1,145 rings whose donor plane
+fit peak is at most one probe radius gives 1.093 to 0.763 mm and
+14.66° to 12.53°. The 569 complete pairs at half-integer |X| sites
+outside the arch fit improve from 1.624 to 1.422 mm including
+the discontinuities. On the original underside grid RMS error
+increases from 0.364 to 0.379 mm, peak from 0.869 to 0.932 mm.
+
+Project the isolated lower arch at 900 × 600, yaw −5°, pitch −20°,
+distance 80, target (−35, 38, 1) mm and its mirror. At columns
+250…660 compare the lowest visible local outline with the projected
+archive. RMS vertical differences decrease from 12.64 and 13.75 px
+to 8.40 and 9.27 px. Peak change of slope over adjacent 10 px
+runs decreases from 18.64° to 11.38°. The donor is faceted too.
+
+The two exported STLs add 222 lower triangles and remove 8 upper.
+Minimum sampled PA12 bounds are 1.086217 and 1.085811 mm upper,
+1.006636 and 1.008364 mm lower. Split gap stays 0.180 mm,
+plan turn rises to 14.115° and 14.313°. Projected blocked pair
+area rises to 46.7049 mm² upper and falls to 103.3130 mm² lower.
+These are sampled comparisons on an uncalibrated derivative.
+Tool release, the full wall and physical fit remain open.
