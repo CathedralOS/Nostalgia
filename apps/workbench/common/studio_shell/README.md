@@ -4,7 +4,7 @@ Shared two-mode (`Console Hero` <-> `Hardware Workbench`) UI shell built directl
 
 ## Discoverability Map
 
-- [studio_shell.omg](studio_shell.omg) — **Entry point**: owns initialization, spring tick, pointer/wheel/keyboard routing, night-sky backdrop toggle, and 3-phase `emit_frame`.
+- [studio_shell.omg](studio_shell.omg) — **Entry point**: owns initialization, spring tick including suppression of hidden outliner pulses, pointer/wheel/keyboard routing, night-sky backdrop toggle, and 3-phase `emit_frame`.
 - [types.omg](types.omg) — Console-agnostic `ConsoleProfile`, `ShellFinish`, `DisplayProfile`, `StudioFrameInput`, `StudioActionBatch`, `StudioState`, and `StudioBuffers`.
 - [text_format.omg](text_format.omg) — Safe text measurement, clipping-aware truncation, numeric formatting, brand emblem, and twilight pill button drawing.
 - `scenery/`

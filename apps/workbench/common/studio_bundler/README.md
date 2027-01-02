@@ -33,6 +33,20 @@ omega build --offline --build-dir build/studio_bundler apps/workbench/common/stu
 build/studio_bundler/nostalgia_studio_bundler dol001 "$MODULE_ROOT/build/dol001/wasm/dol001_workbench.wasm" site/dol001.html
 ```
 
+## Let an idle page sleep
+
+The [bundler](studio_bundler.omg) looks for a function named `needs_tick` in the [Wasm export table](../../../../host/web/exports.omg). Only a module that exports it receives the [scheduling hooks](host_template.omg) and [browser adapter](frame_demand.js). Keep device-specific decisions in Omega. The [NUS-001 clock](../../nus001/README.md#park-the-browser-frame-loop) is the first implementation.
+
+| Result from `needs_tick(session)` | Host action |
+| --- | --- |
+| 0 | Stop scheduling until an input or host operation wakes the page. |
+| 1 | Request the next frame. Present changes reported by `paint`. |
+| 3 | A GPU dispatcher also has work. Let the GPU consume a timed step even with a clean paint mask. |
+
+Keep host calls that can deliver input or complete asynchronous work in the adapter's wake list. Check the clock again after GPU submission. A connected pad still needs polling because browsers only send connection events. A hidden tab cancels even that poll. Parking flushes and suspends the audio sink. New PCM resumes it. The browser owns these operations and the refresh timestamps. Omega owns the simulation step count and the decision to sleep.
+
+To verify, record an unloaded workbench in the browser performance panel. After the first frame settles, expect no recurring animation frame callbacks, GPU submissions or audio processing with no pad attached. Drag, release, resize and change tabs. Verify one redraw on return, then silence. With a pad attached, verify a stationary pad adds no paint calls. Try media load, pause, delayed graphics initialization and audio resume after a long pause. Check the graphics fallback canvas size after losing a device.
+
 ## Check the candidate
 
 From the root containing the refreshed pages, run the standalone [release check](../../../../tools/perceptual_qa/report/check_build.omg). This target needs Omega and the local web host only. It shares the [bundle suite](../../../../tools/perceptual_qa/report/bundle_suite.omg) with [perceptual QA](../../../../tools/perceptual_qa/build.omg).
