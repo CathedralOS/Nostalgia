@@ -115,6 +115,44 @@ The old 4 m clipping plane sliced this long-lens view diagonally through both th
 
 The three views `loaded.png`, `loaded-unplugged.png` and `loaded-on.png` exercise the same power tree as the workbench. Switch position drives the slider and the digital supply drives D1. The diffuser needs both the die and the attached guide. Read `diffuser_samples` and mean `rgb` before sample reduction. All three poses must show the same nonzero sample count. Both unlit states must remain neutral or cool and a powered diffuser must gain red and become predominantly red. On the single-sample camera the two dark states gave (71, 74, 82) and the lit state gave (255, 36, 36) over 183 samples. This checks state and visible response. It cannot measure optical efficiency.
 
+### Compare the same camera with and without a Controller Pak
+
+Run `n64_inspect supported` and `n64_inspect unloaded` in a clean directory.
+Both use the loaded console. The former includes the complete accessory,
+the latter omits its body, cap and board before solving for support.
+Both measure the eight [control faces](view/optics.omg) on the assembled
+controller. The [support audit](view/pak_support.omg) checks the resolved
+shell, nonbearing components and installed accessory against the bench,
+including contact distance from fastener bores. A stale accessory vertex
+fails the empty case. Both assume the same provisional mass centre.
+The photograph does not establish which accessory was present.
+
+Keep the `pair` and `shared` runs as controls. The measured runs extend
+the distance search to 24 m to distinguish a distant minimum from a fit
+stopped at the previous 4.8 m bound. The imposed upper limit is a numerical
+test of nearly parallel projection. It does not establish lens metadata.
+These commands omit the cable between devices. Inspect the lead separately
+with `connected`.
+
+For each [omission](https://github.com/CathedralOS/Fabrica/blob/31b77b6/source/rendering/README.md)
+read the distance, RMS of the fourteen retained observations and signed
+error for the withheld one. Rows 0–6 are P2, P3, P4, POWER crest, RESET
+centre and the two cartridge ends. Rows 7–14 are the D-pad, Start, B, A
+and C up, down, left and right. All fifteen remain in the final fit.
+None of the three grips is used for fitting.
+
+| Load on the R44 shell | Pitch, rad | Lift, mm | Controls RMS, px | Left, centre, right tip error in Y, px |
+| --- | ---: | ---: | ---: | --- |
+| With Pak | 0.156 | 16.368 | 1.719 | +7.56, +8.55, +15.03 |
+| Without Pak | 0.125 | 15.352 | 1.422 | +5.65, +3.53, +12.41 |
+
+The installed view fits at 5693 mm. Omitting the left cartridge end takes
+the fit to 24000 mm and leaves a (+16.52, −22.44) px error there. Omitting
+the right end takes it to 2413 mm and leaves (−18.84, +12.89) px.
+The deck intersections and the depth estimate need independent evidence.
+The right grip still projects low in both load cases. Compare physical
+sections before altering its length.
+
 ## Inspect key openings
 
 Run `n64_inspect rocker` to trace every tip of the [directional rocker](view/rocker.omg) at rest and at the eight stops. At each corner use 21 stations along the lower arc and straights of the guide. Sample four offsets into the running gap. Trace both signs of a 20 × 20 grid of oblique slopes through each point. Each step descends one millimetre. The [resolved scene](view/openings.omg) extends the path 16 steps toward the viewer and 48 steps into the product. Count the first visible part and report misses separately. Require zero misses and zero PCB hits across all 4,838,400 paths. The previous release exposed 1,421 paths at rest. This test is included in `sealed`.
