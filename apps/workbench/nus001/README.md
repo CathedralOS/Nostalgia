@@ -118,6 +118,14 @@ The boot measurements alternate 13 pairs of fresh Node processes using the embed
 
 The idle measurement ran the bundled host and Wasm against a virtual refresh clock with instrumented canvas, GPU and audio endpoints. Over ten quiet seconds after settling, the new page requested no callbacks at 60, 120 or 144 Hz with no pad connected. A drag submitted every offered frame. The 640 × 480 software frames matched across all 1,228,800 bytes. These probes count scheduled work. Measure actual GPU time, power use and game speed on the target device separately.
 
+### R35 shell and idle replay
+
+[The new shell build](https://github.com/CathedralOS/Nostalgia/tree/5d447280) packs 255,929 vertices and 277,001 triangles with 2,119 vertex slots and 264 opaque triangle slots to spare. Its 8,475,757-byte page keeps the same 149,460,960-byte session as R34. See [scene and plate capacity](#scene-and-plate-capacity) before adding more geometry.
+
+Repeat the paired cold runs above on R34 and R35. In this replay the two medians were 396 and 383 ms. R35 ranged from 365 to 472 ms and 8 of 13 starts met 400 ms. The ranges overlap. The updated scene still has one startup frame in the software test, zero idle callbacks or draws in the no-pad 10 s interval and 15, 30 and 36 submissions during the 250 ms drag at 60, 120 and 144 Hz. Test with real drivers separately.
+
+The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
+
 ### Historical measurements
 
 The [revision 25 source](https://github.com/CathedralOS/Nostalgia/commit/e6534fde) includes a 6,426,886 byte WASM module. Its browser bundle was checked by parsing all three WGSL blocks and running the embedded WASM. Across 70 idle ticks the mesh remained at generation 1 with 237,189 vertices and 254,160 triangles. No game was running during this measurement. The CPU, Game Pak and controller simulation downloads contain 11, 9 and 9 bare-board files. The controller archive must match the [headless route tool](../../../tools/n64_routing/README.md) byte for byte.
