@@ -130,6 +130,12 @@ Repeat the paired cold runs above on R34 and R35. In this replay the two medians
 
 The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
 
+### R38 isolated assembly work
+
+[This build](https://github.com/CathedralOS/Nostalgia/tree/c93b7c52) uses [Fabrica's in-place exchange](https://github.com/CathedralOS/Fabrica/tree/bb51c0d6/source/rendering/studio) to select a unit. Switching units rearranges mesh ranges and triggers an upload. The inactive geometry stays in the same buffer. Returning to the full bench restores the assembled packet, including the order of hidden board packages. Re-selecting the active unit leaves the mesh generation alone. The 8,526,622-byte page carries a 6,147,848-byte module. The session uses 147,282,576 bytes with Silicon 5c1bf3e. Counts and full geometry hash match R37. The 3MF export restored 836,379 indices. All three board exports matched the unpowered checks.
+
+The host replay produced no callbacks or draws over ten idle seconds without a gamepad. It submitted 15/15, 30/30 and 36/36 drag frames at 60, 120 and 144 Hz. Connected controllers still need polling. In 13 alternating startup pairs R37's median was 375 ms and R38's was 392 ms. R38 varied from 356 to 531 ms with seven runs below 400 ms. The load varied across runs. This is not evidence of a startup speedup. The native depth and turn failures match R37.
+
 ### R37 plate export and idle replay
 
 [This build](https://github.com/CathedralOS/Nostalgia/tree/f53c120e) shares mesh staging space and reconstructs the render packet after plate export. The 8,518,950-byte page carries a 6,142,170-byte module. Session storage fell from 149,461,032 to 147,282,088 bytes. The full assembly uses 257,421 vertices and 278,793 triangles, with only 627 vertices left. Plate export restored all 836,379 indices in order. The optimized and original modules agreed on expanded triangles, 20 texture generations and all three simulation board downloads.
