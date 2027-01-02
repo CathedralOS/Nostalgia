@@ -14,17 +14,9 @@ The [EXI IPL device](core/memcard.omg) serves an [original fallback font](core/i
 
 Some retail loaders clear MEM1 with `dcbz` while executing from the same cache line. With HID0 instruction caching enabled, the [fetch window](core/fetch_window.omg) retains that line and its sequential neighbor for instruction fetches. Data reads see the cleared memory immediately. This two-line approximation ends on a fetch outside the window, cache disable, `icbi` or `isync`. Only snapshots taken while the window is active require a reader that supports SGCST flag 0x08.
 
-## PowerPC execution cache
-
-Start at [ppc_cache.omg](core/ppc_cache.omg) for cache lifetime, code-page
-invalidation, the Tier 1 budget check and the Tier 2 slot table.
-
-- [MEM1 mapping](core/ppc_cache/mapping.omg) checks supervisor BAT coverage and shadowing. An instruction mapping needs execute permission. Direct memory operations require read and write permission.
-- [Tier 1](core/ppc_cache/tier1.omg) resolves the PC, looks up or lifts a block and charges completed operations against the budget. Cached and newly lifted blocks share the same compiled-page write guard.
-- [Storage](core/ppc_cache/storage.omg) holds tags, blocks, page generations and counters outside console snapshots. Eviction keeps profiling data and rejected PCs. A full reset clears both.
-- [Profiling](core/ppc_cache/profile.omg) ranks eligible entries for Tier 2 by operations, then hits, then slot. Return to the slot table to trace registration and stale-code rejection.
-
 ## Directory Layout & Entry Points
+
+Follow the [core guide](core/README.md) for board memory, instruction fetch and the PowerPC execution cache.
 
 | Path | Role |
 | --- | --- |
