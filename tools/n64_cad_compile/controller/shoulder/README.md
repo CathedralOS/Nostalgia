@@ -285,7 +285,52 @@ The extended lip cleared the rear camera but created an open path along the join
 
 The [Fabrica fan](https://github.com/CathedralOS/Fabrica/blob/main/source/platform/headless/solid/parting.omg) tests 17 outside stations per side from D = 48.92 to 50.92 at |X| = 68.35. Each looks inwards 2.70 mm with five offsets up to ±0.432 along the depth axis. Allow a vertical slope of ±0.01 along each sightline. Require at least 0.10 mm remaining overlap and both 0.18 mm axial gaps within ±0.005. This is a geometric reserve. Assess shrink, warpage and registration separately.
 
-To reproduce the previous failure, keep the extended lip and set the ramp height to zero. The first paths have signed reserves of −0.181 and −0.204 mm. A 1.28 mm fall cleared the original cameras with only 0.029 mm on the right. At 1.76 mm that reserve rose to 0.139. At 2.08 mm the earlier left and right minima were 0.291 and 0.185. With the new opening and the 2.32 mm ramp they are 0.278 and 0.280. Read both indexed minima on the `SHOULDER_FAN` line.
+To reproduce the previous failure, keep the extended lip and set the ramp height to zero. The first paths have signed reserves of −0.181 and −0.204 mm. A 1.28 mm fall cleared the original cameras with only 0.029 mm on the right. At 1.76 mm that reserve rose to 0.139. At 2.08 mm the earlier left and right minima were 0.291 and 0.185. In revision 42 with the 2.32 mm ramp they were 0.278 and 0.280. Read both indexed minima on the `SHOULDER_FAN` line.
+
+### Parting along the grip
+
+The wing profile used to give way to an inverse-distance average of
+the cage near the end of the shoulder. On revision 42 this dropped the
+split by more than 1.3 mm at Z = −52. Correcting height alone reduced
+the RMS error to 0.098 and 0.155 mm but raised the peak changes of
+inclination from 6.18° and 4.65° to 7.86° and 8.27°.
+
+Use the [two archived halves](../README.md#face-and-grip-reference) from
+`ee3d767e`. Lower the archived bottom by 2.616 mm for the 2.436 mm
+overlap and 0.180 mm joint. Map current STLs through
+[the inverse fixture](../fixture.omg). Keep the downward faces
+of the upper and upward faces of the lower with absolute normal Y
+above 0.8. At each Z from −52 to +43.5 in 0.1 mm steps take the
+outermost X crossing on each side of each shell. Average the four
+archived heights. At Z = −45 the left heights are 23.803 and 23.534 mm
+and the right heights are 20.146 and 19.687. The large difference
+between hands limits what a symmetric fit can establish.
+
+The [parting check](../feature_checks.omg) now includes |X| = 71.25,
+Z = −45, just inside the edge, at the 21.79 mm mean. Keep the original
+17 checks, the 0.65 mm height limit and 0.180 ± 0.010 mm gap. Revert
+the [split](../blank.omg) alone to revision 42 for a negative control.
+The midpoint was 21.021 mm on both sides, 0.769 mm too low despite
+the correct gap. The revised midpoint is 21.736 mm.
+
+The [outside profile](../shoulders.omg) gives design heights for two
+columns before pitch. The outer column lies beyond the skin and controls
+the tangent. Fit Z = −56.25, −45 and −33.75 with the inner
+station at −33.75 held to 23.17 mm to preserve the cavity. Keep the paddle rail at |X| = 59.375 fixed.
+Fit against the finished edges of both hands, checking the turn across
+adjacent 0.5 mm spans in Z. Each span's inclination is the arctangent
+of its vertical rise over its horizontal length in XZ. Compare the
+midpoint of the two lip crossings against the mean archive elevation.
+
+From Z = −52 to −33 the RMS height errors fell from 0.710 and
+0.731 mm to 0.311 and 0.273 mm. The peaks are 0.917 and 0.892 mm,
+both at −52. Changes of inclination peak at 3.89° and 4.24°.
+The [assembled side survey](../../review/README.md#inspect-the-joint-along-each-grip)
+samples 0.5 mm inboard and gives 3.732° and 4.087° at the shoulder.
+Check the cable side of the key and both held views too. The lateral
+fan reserves became 0.446 and 0.428 mm. The sampled board clearance
+bound at check 5171 fell from 1.054 to 0.331 mm against 0.10 mm
+required. Review wall stock and clearance again after any change.
 
 ### Inspect the hinge end
 
