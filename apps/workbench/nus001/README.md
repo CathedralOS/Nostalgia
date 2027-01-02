@@ -8,6 +8,14 @@ In the [browser](wasm/wasm_main.omg) or [desktop host](desktop.omg), press Escap
 
 The [input handler](workbench/events.omg) updates the mesh and outliner together. The [native check](view_review.omg) opens the HUD over a selection and exercises a press, repeat, release and second press. The Wasm host forwards those events to the same handler.
 
+## Park the browser frame loop
+
+The [browser adapter](../common/studio_bundler/README.md#let-an-idle-page-sleep) uses the following protocol. Call [`needs_tick(session)`](wasm/wasm_main.omg) after polling input, delivering any timed steps, painting and handling GPU work. A zero result means the workbench can wait for input. Keep processing host tasks and detecting gamepad changes. On wake, resume with a normal frame interval. Elapsed idle time does not represent emulated time.
+
+Bit 0 requests another frame. Bit 1 also requests a GPU presentation even with a zero paint mask. Fast boot can skip UI paints while the RDP has work. After attaching an asynchronous WebGPU dispatcher, wake the host and query the mask again so it consumes any waiting canary commands. A missing dispatcher cannot keep a static page busy.
+
+Keep using `plan_frame_steps` and `tick_dt`. At high refresh rates a paint can precede the next timed step. The request persists across zero-step frames and through the final settled spring pose. A running cartridge, a cold boot, reset and insertion travel, a pending export and changing shell UI all request work. A paused cartridge, a powered-off display and the unloaded colour bars can settle. The [shared studio clock](../common/studio_shell/studio_shell.omg) skips the selection animation when the outliner is hidden. The [boot test](view_review.omg) verifies idle colour bars, cartridge and reset travel, pause, export, power and dispatch.
+
 ## Browser draw ranges
 
 The [closed view](workbench/scene.omg) omits a group of enclosed controller packages from the opaque colour pass when the camera is at home and all controls are neutral. See [qualification and fallbacks](workbench/README.md#qualify-the-closed-view) for the selected geometry, the full shadow pass and how to check changes.
