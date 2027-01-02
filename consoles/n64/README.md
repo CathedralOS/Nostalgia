@@ -4,8 +4,12 @@ Pure-Omega, hardware-faithful, statically crash-free (`reaches none`, zero `Unsa
 
 ## Frame scheduling
 
-Start at [run_n64_until_frame](core/console.omg). After a CPU bus step,
-the scheduler checks faults, RSP wakeups, GPU flushes and read watches.
+Start at [run_n64_until_frame](core/console.omg) for the public entry points
+and [board.omg](core/board.omg) for console state and results.
+The [standard runner](core/scheduling/frame.omg), [Tier 2 runner](core/scheduling/tier2.omg)
+and [Chi fallback](core/scheduling/fallback.omg) share [device synchronization](core/scheduling/devices.omg).
+Single stepping runs the RSP directly. Batched execution preserves deferred
+GPU ticks and checks faults, RSP wakeups, GPU flushes and read watches.
 Only a continuing batch can [repeat a stable PI or VI poll](core/scheduling/polls.omg).
 The completed step counts against the grant before any poll repeats.
 
@@ -17,7 +21,7 @@ fresh sample. The path expires on return, including a read watch or
 early exit, and adds nothing to snapshots.
 
 Both Tier 2 entry points in [console.omg](core/console.omg) use
-`run_tier2_frame`. [Pack dispatch](core/tier2_host.omg) differs between
+[`run_tier2_frame`](core/scheduling/tier2.omg). [Pack dispatch](core/tier2_host.omg) differs between
 the host callback and the build-selected provider. On a miss, the same
 remaining grant goes to Tier 1, then to a single bus step if necessary.
 Each batch runs at most 256 instructions before synchronizing the devices

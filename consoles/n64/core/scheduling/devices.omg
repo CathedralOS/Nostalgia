@@ -1,0 +1,200 @@
+// Device ordering shared by single steps and standard, Tier 2 and Chi batches.
+use board.omg;
+use {silicon_core}/clock.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg;
+use {silicon_mips}/vr4300_registers.omg as registers;
+use {silicon_mips}/vr4300_cache.omg as vr4300_cache;
+use {silicon_mips}/vr4300.omg;
+use rcp/rcp.omg as rcp_io;
+use rsp/rsp.omg;
+use rdp/rdp.omg;
+
+public machine finish_batch(
+    console: @mutable |board|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    start_frames: u64,
+    disposition: |fault|::StepDisposition
+) -> bool8
+    reaches none
+{
+    synchronize(console, rdram, rdram_hidden, disposition, true);
+    let frame_hit: bool8 = console.io.vi_completed_frames > start_frames;
+    let tpak_hit: bool8 = console.pif.tpak_pending;
+    let rdp_hit: bool8 = console.rdp.pending_gpu_flush;
+    let watch_hit: bool8 = console.l1_cache.read_watch_hit;
+    let stopped: bool8 = !(disposition in |fault|::StepDisposition::Completed);
+    frame_hit || tpak_hit || rdp_hit || watch_hit || stopped
+}
+
+// Only a batch may defer RSP ticks across a GPU flush. Single stepping runs the slice directly.
+public machine synchronize(
+    console: @mutable |board|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    disposition: |fault|::StepDisposition, preserve_ticks: bool8
+) reaches none {
+    console.master_cycle = console.cpu.total_cycles;
+    console.io.current_cycle = console.master_cycle;
+    _ = |rcp_io|::sync_vi_to_cycle(@mutable console.io, console.master_cycle);
+    |rcp_io|::sync_ai_to_cycle(@mutable console.io, console.master_cycle);
+    |rcp_io|::sync_pi_to_cycle(@mutable console.io, console.master_cycle);
+    invalidate_si_dma_pages_if_ready(console);
+    |rcp_io|::sync_si_to_cycle(@mutable console.io, @mutable console.pif, rdram, console.master_cycle);
+    |rcp_io|::sync_dp_to_cycle(@mutable console.io, console.master_cycle);
+    let rcp_ticks: u64 = |clock|::sync_clock_domain(@mutable console.rcp_clock, console.master_cycle);
+    let rsp_active: bool8 = !|rsp|::rsp_is_halted(@console.rsp) && (rcp_ticks > 0u64);
+    match {
+        rsp_active && preserve_ticks -> run_rsp_preserve_ticks(console, rdram, rdram_hidden, rcp_ticks),
+        rsp_active -> {
+            _ = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable console.io, rdram, rdram_hidden, rcp_ticks);
+        },
+        _ -> {}
+    };
+    invalidate_sp_dma_pages_if_dirty(console);
+    let mi_post: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+    |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_post);
+    match disposition {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } -> {
+            console.last_fault = fault;
+            console.has_fatal_fault = true;
+        },
+        _ -> {}
+    };
+}
+
+machine run_rsp_preserve_ticks(
+    console: @mutable |board|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    ticks: u64
+)
+    reaches none
+{
+    let halted: bool8 = |rsp|::rsp_is_halted(@console.rsp);
+    match halted || (ticks == 0u64) {
+        true -> { console.rsp.pending_gpu_ticks = 0u64; },
+        false -> match console.rdp.pending_gpu_flush {
+            true -> { console.rsp.pending_gpu_ticks = console.rsp.pending_gpu_ticks +% ticks; },
+            false -> {
+                let ran: u64 = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable console.io, rdram, rdram_hidden, ticks);
+                let still_running: bool8 = !|rsp|::rsp_is_halted(@console.rsp);
+                match console.rdp.pending_gpu_flush && still_running && (ran < ticks) {
+                    true -> { console.rsp.pending_gpu_ticks = ticks - ran; },
+                    false -> { console.rsp.pending_gpu_ticks = 0u64; }
+                };
+            }
+        }
+    };
+}
+
+public machine resume_pending_rsp_ticks(
+    console: @mutable |board|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let pending_ticks: u64 = console.rsp.pending_gpu_ticks;
+    transition pending_ticks > 0u64 {
+        false -> false,
+        true -> do_resume(console, rdram, rdram_hidden, pending_ticks)
+    }
+
+    machine do_resume(
+        console: @mutable |board|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        pending_ticks: u64
+    ) -> bool8
+        reaches none
+    {
+        console.rsp.pending_gpu_ticks = 0u64;
+        run_rsp_preserve_ticks(console, rdram, rdram_hidden, pending_ticks);
+        invalidate_sp_dma_pages_if_dirty(console);
+        let mi_post: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+        |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_post);
+        console.rdp.pending_gpu_flush
+    }
+}
+
+machine invalidate_code_page_range(
+    tracker: @mutable |code_generation|::CodePageTracker<2048>,
+    first_page: u64,
+    last_page: u64
+)
+    reaches none
+{
+    let lo: u64 = match first_page < 2048u64 { true -> first_page, false -> 2047u64 };
+    let hi: u64 = match last_page < 2048u64 { true -> last_page, false -> 2047u64 };
+    transition lo <= hi {
+        false -> {},
+        true -> sweep(tracker, lo, hi)
+    }
+
+    machine sweep(tracker: @mutable |code_generation|::CodePageTracker<2048>, cur: u64, hi: u64)
+        requires cur <= hi && hi < 2048u64
+        terminates by hi - cur
+        reaches none
+    {
+        match tracker.pages[cur].has_compiled_code {
+            true -> { _ = |code_generation|::record_code_write::<2048u64>(tracker, cur); },
+            false -> {}
+        };
+        transition cur < hi {
+            false -> {},
+            true -> sweep(tracker, cur + 1u64, hi)
+        }
+    }
+}
+
+machine invalidate_si_dma_pages_if_ready(console: @mutable |board|::N64Console) reaches none {
+    let rd_ready: bool8 = (console.io.si_dma_pending == 1u8) && (console.master_cycle >= console.io.si_dma_complete_cycle);
+    transition rd_ready {
+        false -> {},
+        true -> do_inv_si(console)
+    }
+
+    machine do_inv_si(console: @mutable |board|::N64Console) reaches none {
+        let base: u64 = (console.io.si_dma_dram_addr & 0x007F_FFF8u32) as u64;
+        invalidate_code_page_range(@mutable console.code_pages, base >> 12u64, (base +% 63u64) >> 12u64);
+        let b32: u32 = console.io.si_dma_dram_addr & 0x007F_FFF8u32;
+        |rdp|::invalidate_fb_hist_overlap(@mutable console.rdp, b32, b32 +| 64u32);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
+    }
+}
+
+machine invalidate_sp_dma_pages_if_dirty(console: @mutable |board|::N64Console) reaches none {
+    transition console.rsp.rdram_dma_dirty {
+        false -> {},
+        true -> do_inv_sp(console)
+    }
+
+    machine do_inv_sp(console: @mutable |board|::N64Console) reaches none {
+        console.rsp.rdram_dma_dirty = false;
+        let s0: u32 = console.rsp.rdram_dma_start;
+        let e0: u32 = console.rsp.rdram_dma_end;
+        let p0: u64 = (s0 as u64) >> 12u64;
+        let p1: u64 = (e0 as u64) >> 12u64;
+        let lo: u64 = match p0 <= p1 { true -> p0, false -> p1 };
+        let hi: u64 = match p0 <= p1 { true -> p1, false -> p0 };
+        invalidate_code_page_range(@mutable console.code_pages, lo, hi);
+        let lo_b: u32 = match s0 <= e0 { true -> s0, false -> e0 };
+        let hi_b: u32 = match s0 <= e0 { true -> e0, false -> s0 };
+        |rdp|::invalidate_fb_hist_overlap(@mutable console.rdp, lo_b, hi_b +| 8u32);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
+    }
+}
