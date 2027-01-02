@@ -35,7 +35,9 @@ provider between preparation and commit. Choose the path by its state buffer.
   `console_prepare_chi_cluster_call` and `console_commit_chi_cluster_call`
   into the [cluster hook](core/chi_cluster_hook.omg). Check
   `console_flush_chi_cluster_state` when returning CPU and dirty cache
-  lines to the board.
+  lines to the board. Each dirty bit marks one 16-byte line. Both
+  directions clear the lowest set bit from a local copy of each mask,
+  so offsets stay relative to the original group of 64 lines.
   Pair the hook with a cluster emitter that records `CHI_W_LAST_DELAY`.
   The last completed instruction can be a delay slot even when there
   is no pending branch. On a fault before slot completion, the hook
