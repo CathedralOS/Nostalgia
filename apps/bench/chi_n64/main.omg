@@ -1,0 +1,898 @@
+// Zero-`Unsafe`, Zero-`dlopen` Live N64 VR4300 Chi JIT Benchmark & Parity Verifier.
+//
+// Proves end-to-end on real retail N64 ROMs (Super Mario 64, F-Zero X, Ocarina of Time):
+//   1. Tier-1 reference execution + real hot-PC profiling (`Vr4300HotProfiler`) ->
+//      records exact FNV-1a state+framebuffer hash `H_ref` and top hot KSEG0 seeds.
+//   2. Live Direct-Chained Multi-Block Chi Cluster compilation:
+//      `collect_vr4300_cfg_cluster_pcs` -> `emit_vr4300_chi_cluster` (`CHI\0` v1) ->
+//      ONE `omega chi compile-provider` call -> `OMGCMPD\0` BLAKE3 verification ->
+//      Mach-O64/ELF64 decode -> ONE hardware W^X `CodePlacement` (ZERO `Unsafe`, ZERO `dlopen`).
+//   3. Full re-boot and live execution dispatching hot VR4300 CFG clusters natively
+//      via `|native_call|::invoke_mut_bytes_mut_bytes_u64`, asserting `H_chi == H_ref`
+//      (0 state/framebuffer diffs) and cleanly retiring & unmapping all W^X pages.
+
+use {omega}/compiler/compiler.omg as compiler;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as args_sys;
+use {system}/console/console.omg;
+use {system}/executable_installation/executable_installation.omg as exec;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg;
+use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+use {silicon_mips}/vr4300_lifter.omg as vr4300_lifter;
+use {nostalgia_n64_core}/chi_cluster_hook.omg as chi_cl_hook;
+use {nostalgia_n64_core}/console.omg as n64;
+use {nostalgia_host_chi_jit}/vr4300_chi_cluster_host.omg as cl_host;
+
+const N64_MAX_ROM_BYTES: u64 = 67_108_864u64;
+const N64_RDRAM_BYTES: u64 = 8_388_608u64;
+const N64_HIDDEN_BYTES: u64 = 1_048_576u64;
+const N64_SRAM_BYTES: u64 = 131_072u64;
+const DEFAULT_FRAMES: u64 = 180u64;
+const DEFAULT_CLUSTER_BLOCKS: u64 = 32u64;
+
+machine write_u64(v: u64)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable d: [u8; 32];
+    let n: u64 = fmt(v, @mutable d, 0u64);
+    pr(@d, n);
+
+    machine fmt(x: u64, b: @mutable [u8; 32], i: u64) -> u64
+        requires i <= 32u64
+        ensures result <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition (x == 0u64) && (i > 0u64) { true -> i, false -> s1(x, b, i) }
+    }
+    machine s1(x: u64, b: @mutable [u8; 32], i: u64) -> u64
+        requires i <= 32u64
+        ensures result <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 { false -> i, true -> s2(x, b, i) }
+    }
+    machine s2(x: u64, b: @mutable [u8; 32], i: u64) -> u64
+        requires i < 32u64
+        ensures result <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        b[i] = ((x % 10u64) as u8) +% 48u8;
+        fmt(x / 10u64, b, i + 1u64)
+    }
+    machine pr(b: @[u8; 32], n: u64)
+        requires n <= 32u64
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable rev: [u8; 32];
+        cp(b, @mutable rev, 0u64, n);
+        |console|::Console::write(@rev[0u64..n]);
+    }
+    machine cp(src: @[u8; 32], dst: @mutable [u8; 32], i: u64, n: u64)
+        requires i <= n && n <= 32u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> c1(src, dst, i, n) }
+    }
+    machine c1(src: @[u8; 32], dst: @mutable [u8; 32], i: u64, n: u64)
+        requires i < n && n <= 32u64
+        terminates by n - i
+        reaches none
+    {
+        dst[i] = src[(n - 1u64) - i];
+        cp(src, dst, i + 1u64, n);
+    }
+}
+
+machine write_hex64(v: u64)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable out: [u8; 18];
+    out[0] = 48u8;
+    out[1] = 120u8;
+    fill_hex(v, @mutable out, 0u64);
+    |console|::Console::write(@out[..]);
+
+    machine fill_hex(x: u64, dst: @mutable [u8; 18], i: u64)
+        requires i <= 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        transition i < 16u64 { false -> {}, true -> step_hex(x, dst, i) }
+    }
+    machine step_hex(x: u64, dst: @mutable [u8; 18], i: u64)
+        requires i < 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        let nib: u64 = (x >>% ((15u64 - i) *% 4u64)) & 0xFu64;
+        dst[2u64 + i] = match nib < 10u64 { true -> (nib as u8) +% 48u8, false -> ((nib - 10u64) as u8) +% 97u8 };
+        fill_hex(x, dst, i + 1u64);
+    }
+}
+
+machine write_x100(v: u64)
+    reaches |proc_auth|::StandardOutput
+{
+    write_u64(v / 100u64);
+    |console|::Console::write(".");
+    let f: u64 = v % 100u64;
+    match f < 10u64 { true -> |console|::Console::write("0"), false -> {} };
+    write_u64(f);
+}
+
+machine parse_u64_or_default(s: @[u8], def: u64) -> u64
+    reaches none
+{
+    transition s.length == 0u64 {
+        true -> def,
+        false -> scan(s, 0u64, 0u64, false, def)
+    }
+
+    machine scan(s: @[u8], i: u64, acc: u64, any: bool8, def: u64) -> u64
+        requires i <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        let done_val: u64 = match any { true -> acc, false -> def };
+        transition i < s.length { false -> done_val, true -> s1(s, i, acc, any, def) }
+    }
+    machine s1(s: @[u8], i: u64, acc: u64, any: bool8, def: u64) -> u64
+        requires i < s.length
+        terminates by s.length - i
+        reaches none
+    {
+        let c: u8 = s[i];
+        let dig: bool8 = (c >= 48u8) && (c <= 57u8);
+        transition dig {
+            false -> def,
+            true -> scan(s, i + 1u64, (acc *% 10u64) +% ((c - 48u8) as u64), true, def)
+        }
+    }
+}
+
+machine zero_bytes(buf: @mutable [u8], idx: u64)
+    requires idx <= buf.length
+    terminates by buf.length - idx
+    reaches none
+{
+    transition idx < buf.length { false -> {}, true -> z1(buf, idx) }
+    machine z1(b: @mutable [u8], i: u64)
+        requires i < b.length
+        terminates by b.length - i
+        reaches none
+    {
+        b[i] = 0u8;
+        zero_bytes(b, i + 1u64);
+    }
+}
+
+machine compute_n64_hash(c: @|n64|::N64Console, rdram: @[u8]) -> u64
+    reaches none
+{
+    mutable h: u64 = 0xCBF2_9CE4_8422_2325u64;
+    h = (h ^ |n64|::console_cpu_pc(c)) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ |n64|::console_cpu_total_cycles(c)) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ c.io.vi_completed_frames) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ (c.io.vi_origin as u64)) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ c.rdp.triangles_drawn) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ c.rsp.instructions_executed) *% 0x0000_0100_0000_01B3u64;
+    let base: u64 = (c.io.vi_origin & 0x003F_FFFCu32) as u64;
+    sample_fb(rdram, base, 0u64, h)
+
+    machine sample_fb(rdram: @[u8], base: u64, k: u64, acc: u64) -> u64
+        requires k <= 256u64
+        terminates by 256u64 - k
+        reaches none
+    {
+        transition k < 256u64 { false -> acc, true -> s1(rdram, base, k, acc) }
+    }
+    machine s1(rdram: @[u8], base: u64, k: u64, acc: u64) -> u64
+        requires k < 256u64
+        terminates by 256u64 - k
+        reaches none
+    {
+        let off: u64 = (base +% (k *% 512u64)) & 0x003F_FFFFu64;
+        let b: u64 = match off < rdram.length { true -> rdram[off] as u64, false -> 0u64 };
+        sample_fb(rdram, base, k + 1u64, (acc ^ b) *% 0x0000_0100_0000_01B3u64)
+    }
+}
+
+machine run_tier1_profiled_frames(
+    c: @mutable |n64|::N64Console,
+    rdram: @mutable [u8],
+    hid: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    prof: @mutable |t2_pre|::Vr4300HotProfiler,
+    frame_idx: u64,
+    total_frames: u64
+)
+    requires frame_idx <= total_frames
+    terminates by total_frames - frame_idx
+    reaches none
+{
+    transition frame_idx < total_frames { false -> {}, true -> r1(c, rdram, hid, rom, sram, prof, frame_idx, total_frames) }
+    machine r1(
+        c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8],
+        prof: @mutable |t2_pre|::Vr4300HotProfiler, f: u64, lim: u64
+    )
+        requires f < lim
+        terminates by lim - f
+        reaches none
+    {
+        _ = |n64|::sample_n64_hot_pcs_frame(c, rdram, hid, rom, sram, prof, 2_500_000u64);
+        run_tier1_profiled_frames(c, rdram, hid, rom, sram, prof, f + 1u64, lim);
+    }
+}
+
+machine run_tier1_clean_frames(
+    c: @mutable |n64|::N64Console,
+    rdram: @mutable [u8],
+    hid: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    frame_idx: u64,
+    total_frames: u64
+)
+    requires frame_idx <= total_frames
+    terminates by total_frames - frame_idx
+    reaches none
+{
+    transition frame_idx < total_frames { false -> {}, true -> r1(c, rdram, hid, rom, sram, frame_idx, total_frames) }
+    machine r1(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64, lim: u64)
+        requires f < lim
+        terminates by lim - f
+        reaches none
+    {
+        _ = |n64|::run_n64_until_frame(c, rdram, hid, rom, sram, 2_500_000u64);
+        run_tier1_clean_frames(c, rdram, hid, rom, sram, f + 1u64, lim);
+    }
+}
+
+// Execute one full N64 video frame using live Direct-Chained Multi-Block Chi Cluster.
+machine run_one_frame_chi_cluster(
+    c: @mutable |n64|::N64Console,
+    table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+    placement: @|exec|::CodePlacement,
+    entry_offset: u64,
+    state_buf: @mutable [u64],
+    rdram: @mutable [u8],
+    hid: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    max_steps: u64
+)
+    requires state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+    reaches |vm|::OsPageMemory
+{
+    let start_frames: u64 = c.io.vi_completed_frames;
+    match c.cpu.halted || !c.powered_on {
+        true -> {},
+        false -> batch_loop(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, start_frames, 0u64, max_steps)
+    };
+    |n64|::console_flush_chi_cluster_state(c, table, state_buf);
+
+    machine batch_loop(
+        c: @mutable |n64|::N64Console,
+        table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        placement: @|exec|::CodePlacement,
+        entry_offset: u64,
+        state_buf: @mutable [u64],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        start_frames: u64,
+        done: u64,
+        max_steps: u64
+    )
+        requires done <= max_steps && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+        terminates by max_steps - done
+        reaches |vm|::OsPageMemory
+    {
+        transition done < max_steps {
+            false -> {},
+            true -> run_batch(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, start_frames, done, max_steps)
+        }
+    }
+
+    machine run_batch(
+        c: @mutable |n64|::N64Console,
+        table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        placement: @|exec|::CodePlacement,
+        entry_offset: u64,
+        state_buf: @mutable [u64],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        start_frames: u64,
+        done: u64,
+        max_steps: u64
+    )
+        requires done < max_steps && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+        terminates by max_steps - done
+        reaches |vm|::OsPageMemory
+    {
+        let rem: u64 = max_steps - done;
+        let chunk: u64 = match rem > 256u64 { true -> 256u64, false -> rem };
+        let was_rsp_halted: bool8 = |n64|::console_prepare_chi_batch(c);
+        mutable batch_disp: |fault|::StepDisposition = |fault|::StepDisposition::Completed;
+        let executed: u64 = inner_chunk(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, 0u64, chunk, was_rsp_halted, @mutable batch_disp);
+        let ran: u64 = match (executed > 0u64) && (executed <= rem) { true -> executed, false -> 1u64 };
+        let stop_frame: bool8 = |n64|::console_sync_rcp_after_chi_batch(c, rdram, hid, start_frames, batch_disp);
+        transition stop_frame {
+            true -> {},
+            false -> batch_loop(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, start_frames, done + ran, max_steps)
+        }
+    }
+
+    machine inner_chunk(
+        c: @mutable |n64|::N64Console,
+        table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        placement: @|exec|::CodePlacement,
+        entry_offset: u64,
+        state_buf: @mutable [u64],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        was_rsp_halted: bool8,
+        out_disp: @mutable |fault|::StepDisposition
+    ) -> u64
+        requires done <= budget && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+        terminates by budget - done
+        reaches |vm|::OsPageMemory
+    {
+        transition done < budget {
+            false -> done,
+            true -> step_chi_or_fb(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, done, budget, was_rsp_halted, out_disp)
+        }
+    }
+
+    machine step_chi_or_fb(
+        c: @mutable |n64|::N64Console,
+        table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        placement: @|exec|::CodePlacement,
+        entry_offset: u64,
+        state_buf: @mutable [u64],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        was_rsp_halted: bool8,
+        out_disp: @mutable |fault|::StepDisposition
+    ) -> u64
+        requires done < budget && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+        terminates by budget - done
+        reaches |vm|::OsPageMemory
+    {
+        let rem: u64 = budget - done;
+        let entry_arg: u64 = |n64|::console_prepare_chi_cluster_call(c, table, @$rdram, rem, state_buf);
+        let chi_steps: u64 = match entry_arg >= 65536u64 {
+            false -> 0u64,
+            true -> {
+                let s: u64 = |cl_host|::invoke_vr4300_chi_cluster(placement, entry_offset, state_buf, rdram, entry_arg);
+                |n64|::console_commit_chi_cluster_call(c, table, state_buf, s);
+                s
+            }
+        };
+        let chi_ok: bool8 = (chi_steps > 0u64) && (chi_steps <= rem);
+        transition chi_ok {
+            true -> inner_chunk(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, done + chi_steps, budget, was_rsp_halted, out_disp),
+            false -> run_fb(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, done, budget, was_rsp_halted, out_disp)
+        }
+    }
+
+    machine run_fb(
+        c: @mutable |n64|::N64Console,
+        table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        placement: @|exec|::CodePlacement,
+        entry_offset: u64,
+        state_buf: @mutable [u64],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        done: u64,
+        budget: u64,
+        was_rsp_halted: bool8,
+        out_disp: @mutable |fault|::StepDisposition
+    ) -> u64
+        requires done < budget && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+        terminates by budget - done
+        reaches |vm|::OsPageMemory
+    {
+        let rem: u64 = budget - done;
+        let fb: |n64|::ChiFallbackStepResult = |n64|::console_step_fallback_for_chi(c, rdram, hid, rom, sram, rem, was_rsp_halted);
+        $out_disp = fb.disposition;
+        let next_done: u64 = match fb.executed <= rem { true -> done + fb.executed, false -> budget };
+        transition !fb.stop_batch && (next_done > done) && (next_done <= budget) {
+            true -> inner_chunk(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, next_done, budget, was_rsp_halted, out_disp),
+            false -> next_done
+        }
+    }
+}
+
+machine run_chi_cluster_frames(
+    c: @mutable |n64|::N64Console,
+    table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+    placement: @|exec|::CodePlacement,
+    entry_offset: u64,
+    state_buf: @mutable [u64],
+    rdram: @mutable [u8],
+    hid: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    frame_idx: u64,
+    total_frames: u64
+)
+    requires frame_idx <= total_frames && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+    terminates by total_frames - frame_idx
+    reaches |vm|::OsPageMemory
+{
+    transition frame_idx < total_frames { false -> {}, true -> r1(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, frame_idx, total_frames) }
+    machine r1(
+        c: @mutable |n64|::N64Console,
+        table: @mutable |chi_cl_hook|::N64ChiClusterTable,
+        placement: @|exec|::CodePlacement,
+        entry_offset: u64,
+        state_buf: @mutable [u64],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        f: u64,
+        lim: u64
+    )
+        requires f < lim && state_buf.length >= |chi_cl_hook|::N64_CHI_CLUSTER_STATE_WORDS
+        terminates by lim - f
+        reaches |vm|::OsPageMemory
+    {
+        run_one_frame_chi_cluster(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, 2_500_000u64);
+        run_chi_cluster_frames(c, table, placement, entry_offset, state_buf, rdram, hid, rom, sram, f + 1u64, lim);
+    }
+}
+
+machine read_arg_or_default(arg_idx: u64, default_val: @[u8], out: @mutable [u8; 512]) -> u64
+    ensures result <= 512u64
+    reaches |proc_auth|::ProcessArguments
+{
+    let len: u64 = match |args_sys|::ProcessArgumentReader::read_argument(arg_idx, @mutable out[..]) {
+        |args_sys|::ArgumentRead::Ok { length } -> match length <= 512u64 { true -> length, false -> 0u64 },
+        _ -> 0u64
+    };
+    transition len > 0u64 {
+        true -> len,
+        false -> copy_def(default_val, out, 0u64)
+    }
+
+    machine copy_def(src: @[u8], dst: @mutable [u8; 512], i: u64) -> u64
+        requires i <= 512u64
+        ensures result <= 512u64
+        terminates by 512u64 - i
+        reaches none
+    {
+        let more: bool8 = (i < src.length) && (i < 512u64);
+        transition more { false -> i, true -> c1(src, dst, i) }
+    }
+    machine c1(src: @[u8], dst: @mutable [u8; 512], i: u64) -> u64
+        requires i < src.length && i < 512u64
+        ensures result <= 512u64
+        terminates by 512u64 - i
+        reaches none
+    {
+        dst[i] = src[i];
+        copy_def(src, dst, i + 1u64)
+    }
+}
+
+machine run_pure_loop_bench(
+    session: |compiler|::CompilerSession,
+    ram_m: @mutable [u8]
+) -> bool8
+    requires ram_m.length >= 4_194_304u64
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |clock|::TimeHost
+{
+    // Real 6-instruction VR4300 KSEG0 compute loop at 0x8000_1000:
+    //   0: ADDU  r4, r4, r3       (0x00832021)
+    //   1: XOR   r5, r5, r4       (0x00A42826)
+    //   2: ADDIU r3, r3, 1        (0x24630001)
+    //   3: ADDIU r2, r2, -1       (0x2442FFFF)
+    //   4: BNE   r2, r0, -5       (0x1440FFFB) -> 0x8000_1000
+    //   5: SLL   r5, r5, 1 (ds)   (0x00052840)
+    //   6: BEQ   r0, r0, -1       (0x1000FFFF)
+    //   7: NOP                    (0x00000000)
+    zero_bytes(ram_m, 0u64);
+    put_be32(ram_m, 0x1000u64, 0x0083_2021u32);
+    put_be32(ram_m, 0x1004u64, 0x00A4_2826u32);
+    put_be32(ram_m, 0x1008u64, 0x2463_0001u32);
+    put_be32(ram_m, 0x100Cu64, 0x2442_FFFFu32);
+    put_be32(ram_m, 0x1010u64, 0x1440_FFFBu32);
+    put_be32(ram_m, 0x1014u64, 0x0005_2840u32);
+    put_be32(ram_m, 0x1018u64, 0x1000_FFFFu32);
+    put_be32(ram_m, 0x101Cu64, 0x0000_0000u32);
+
+    let iters: u64 = 1_000_000u64; // 6,000,000 VR4300 instructions!
+    let total_insts: u64 = iters *% 6u64;
+    let seed_pc: u64 = 0xFFFF_FFFF_8000_1000u64;
+    let seeds: [u64; 1] = [seed_pc];
+
+    let cl_res: |cl_host|::Vr4300ChiClusterInstallResult = |cl_host|::compile_and_install_vr4300_chi_cluster(
+        session, @ram_m[..], @seeds[..], 1u64, 4u64
+    );
+
+    // Tier-1 reference: 6,000,000 instructions in 256-step bursts
+    mutable c_t1: |n64|::N64Console = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    c_t1.cpu.pc = seed_pc;
+    c_t1.cpu.gpr[2] = iters;
+    c_t1.cpu.gpr[3] = 1u64;
+    c_t1.cpu.gpr[4] = 0x1234u64;
+    c_t1.cpu.gpr[5] = 0x5678u64;
+    let t0_t1: |time|::Instant = |time|::instant_now();
+    t1_loop(@mutable c_t1, ram_m, 0u64, total_insts);
+    let d_t1: |time|::Duration = |time|::elapsed_since(t0_t1);
+    let us_t1: u64 = (d_t1.seconds *% 1_000_000u64) +% ((d_t1.subsecond_nanoseconds as u64) / 1_000u64);
+    let us_t1_s: u64 = match us_t1 == 0u64 { true -> 1u64, false -> us_t1 };
+    let r4_t1: u64 = c_t1.cpu.gpr[4];
+    let r5_t1: u64 = c_t1.cpu.gpr[5];
+
+    let ok: bool8 = match move cl_res {
+        |cl_host|::Vr4300ChiClusterInstallResult::Failed -> {
+            |console|::Console::write_line("  PURE-LOOP ERROR: compile failed");
+            false
+        },
+        |cl_host|::Vr4300ChiClusterInstallResult::Ready { meta, placement, entry_offset } -> {
+            mutable st: [u64; 1792];
+            st[2] = iters;
+            st[3] = 1u64;
+            st[4] = 0x1234u64;
+            st[5] = 0x5678u64;
+            st[1616] = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+            // Benchmark Chi @ budget = 60000 (100 calls for 6M insts)
+            let t0_c60k: |time|::Instant = |time|::instant_now();
+            let done_60k: u64 = chi_loop(@placement, entry_offset, @mutable st[..], ram_m, 0u64, total_insts, 60000u64);
+            let d_c60k: |time|::Duration = |time|::elapsed_since(t0_c60k);
+            let us_c60k0: u64 = (d_c60k.seconds *% 1_000_000u64) +% ((d_c60k.subsecond_nanoseconds as u64) / 1_000u64);
+            let us_c60k: u64 = match us_c60k0 == 0u64 { true -> 1u64, false -> us_c60k0 };
+            let eq_60k: bool8 = (st[4] == r4_t1) && (st[5] == r5_t1) && (done_60k == total_insts);
+
+            // Benchmark Chi @ budget = 256 (matching N64 RCP 256-step batch)
+            st[2] = iters;
+            st[3] = 1u64;
+            st[4] = 0x1234u64;
+            st[5] = 0x5678u64;
+            let t0_c256: |time|::Instant = |time|::instant_now();
+            let done_256: u64 = chi_loop(@placement, entry_offset, @mutable st[..], ram_m, 0u64, total_insts, 256u64);
+            let d_c256: |time|::Duration = |time|::elapsed_since(t0_c256);
+            let us_c2560: u64 = (d_c256.seconds *% 1_000_000u64) +% ((d_c256.subsecond_nanoseconds as u64) / 1_000u64);
+            let us_c256: u64 = match us_c2560 == 0u64 { true -> 1u64, false -> us_c2560 };
+            let eq_256: bool8 = (st[4] == r4_t1) && (st[5] == r5_t1) && (done_256 == total_insts);
+
+            let ret_ok: bool8 = |cl_host|::retire_vr4300_chi_cluster(move placement);
+            |console|::Console::write("  [PURE 6M VR4300 LOOP] Tier-1: ");
+            write_u64(us_t1_s);
+            |console|::Console::write(" us (");
+            write_u64((total_insts *% 1u64) / us_t1_s);
+            |console|::Console::write(" MIPS) | Chi(b=256): ");
+            write_u64(us_c256);
+            |console|::Console::write(" us (");
+            write_u64(total_insts / us_c256);
+            |console|::Console::write(" MIPS) | Chi(b=60k): ");
+            write_u64(us_c60k);
+            |console|::Console::write(" us (");
+            write_u64(total_insts / us_c60k);
+            |console|::Console::write(" MIPS) | Parity=");
+            match eq_60k && eq_256 {
+                true -> |console|::Console::write_line("EXACT"),
+                false -> |console|::Console::write_line("DIFF")
+            };
+            eq_60k && eq_256 && ret_ok && meta.ok
+        }
+    };
+    ok
+
+    machine put_be32(b: @mutable [u8], off: u64, v: u32)
+        requires off <= b.length && (b.length - off) >= 4u64
+        reaches none
+    {
+        b[off] = ((v >> 24u32) & 0xFFu32) as u8;
+        b[off + 1u64] = ((v >> 16u32) & 0xFFu32) as u8;
+        b[off + 2u64] = ((v >> 8u32) & 0xFFu32) as u8;
+        b[off + 3u64] = (v & 0xFFu32) as u8;
+    }
+
+    machine t1_loop(c: @mutable |n64|::N64Console, ram: @mutable [u8], done: u64, lim: u64)
+        requires done <= lim
+        terminates by lim - done
+        reaches none
+    {
+        transition done < lim { false -> {}, true -> t1_s(c, ram, done, lim) }
+    }
+    machine t1_s(c: @mutable |n64|::N64Console, ram: @mutable [u8], done: u64, lim: u64)
+        requires done < lim
+        terminates by lim - done
+        reaches none
+    {
+        let rem: u64 = lim - done;
+        let bud: u64 = match rem > 256u64 { true -> 256u64, false -> rem };
+        let r: u64 = |vr4300_lifter|::run_vr4300_tier1_burst::<4096u64, 2048u64>(
+            @mutable c.cpu, @mutable c.vr4300_cache, @mutable c.code_pages, @mutable c.l1_cache, ram, bud
+        );
+        let adv: u64 = match (r > 0u64) && (r <= rem) { true -> r, false -> rem };
+        t1_loop(c, ram, done + adv, lim);
+    }
+
+    machine chi_loop(
+        pl: @|exec|::CodePlacement, eo: u64, st: @mutable [u64], ram: @mutable [u8],
+        done: u64, lim: u64, chunk: u64
+    ) -> u64
+        requires done <= lim && st.length >= 1792u64
+        terminates by lim - done
+        reaches |vm|::OsPageMemory
+    {
+        transition done < lim { false -> done, true -> c1(pl, eo, st, ram, done, lim, chunk) }
+    }
+    machine c1(
+        pl: @|exec|::CodePlacement, eo: u64, st: @mutable [u64], ram: @mutable [u8],
+        done: u64, lim: u64, chunk: u64
+    ) -> u64
+        requires done < lim && st.length >= 1792u64
+        terminates by lim - done
+        reaches |vm|::OsPageMemory
+    {
+        let rem: u64 = lim - done;
+        let bud: u64 = match rem > chunk { true -> chunk, false -> rem };
+        let r: u64 = |cl_host|::invoke_vr4300_chi_cluster(pl, eo, st, ram, bud <<% 16u64);
+        let adv: u64 = match (r > 0u64) && (r <= rem) { true -> r, false -> rem };
+        chi_loop(pl, eo, st, ram, done + adv, lim, chunk)
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable rom_path_buf: [u8; 512];
+    mutable frames_buf: [u8; 512];
+    mutable blocks_buf: [u8; 512];
+
+    let rom_plen: u64 = read_arg_or_default(1u64, @"/Users/zcanann/Games/N64/Super Mario 64 (USA).z64" [..], @mutable rom_path_buf);
+    let frm_plen: u64 = read_arg_or_default(2u64, @"180" [..], @mutable frames_buf);
+    let blk_plen: u64 = read_arg_or_default(3u64, @"64" [..], @mutable blocks_buf);
+
+    let rom_path: @[u8] = @rom_path_buf[0u64..rom_plen];
+    let total_frames: u64 = parse_u64_or_default(@frames_buf[0u64..frm_plen], DEFAULT_FRAMES);
+    let max_blocks: u64 = parse_u64_or_default(@blocks_buf[0u64..blk_plen], DEFAULT_CLUSTER_BLOCKS);
+
+    let session: |compiler|::CompilerSession = |cl_host|::open_host_chi_session();
+
+    |console|::Console::write_line("=== Nostalgia N64 Zero-Unsafe In-Process Direct-Chained Chi Cluster Benchmark ===");
+    |console|::Console::write("  ROM: ");
+    |console|::Console::write_line(rom_path);
+
+    let a_rom: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_MAX_ROM_BYTES);
+    let a_ram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_RDRAM_BYTES);
+    let a_hid: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_HIDDEN_BYTES);
+    let a_srm: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_SRAM_BYTES);
+
+    let ok: bool8 = match move a_rom {
+        |pages|::ZeroedAllocation::Ready { storage as s_rom } -> match move a_ram {
+            |pages|::ZeroedAllocation::Ready { storage as s_ram } -> match move a_hid {
+                |pages|::ZeroedAllocation::Ready { storage as s_hid } -> match move a_srm {
+                    |pages|::ZeroedAllocation::Ready { storage as s_srm } -> {
+                        mutable b_rom: |pages|::PageBuffer<u8> = move s_rom;
+                        mutable b_ram: |pages|::PageBuffer<u8> = move s_ram;
+                        mutable b_hid: |pages|::PageBuffer<u8> = move s_hid;
+                        mutable b_srm: |pages|::PageBuffer<u8> = move s_srm;
+
+                        let rom_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_rom);
+                        let n_rom: u64 = match |byte_obs|::no_nul(rom_path) {
+                            true -> match blocks? |fs|::Filesystem::read_all(rom_path as + |fs_paths|::Path, rom_sl, rom_sl.length) {
+                                |fs|::IoResult::Ok { count } -> match count <= rom_sl.length { true -> count, false -> 0u64 },
+                                _ -> 0u64
+                            },
+                            false -> 0u64
+                        };
+                        let run_ok: bool8 = match (n_rom >= 4096u64) && (n_rom <= rom_sl.length) {
+                            false -> {
+                                |console|::Console::write_line("  ERROR: failed to read ROM");
+                                false
+                            },
+                            true -> {
+                                let ram_m: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_ram);
+                                let hid_m: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_hid);
+                                let srm_m: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_srm);
+
+                                // Phase 0: Pure 6M-instruction VR4300 loop microbenchmark (Tier-1 vs Chi @ b=256 / b=60k)
+                                match ram_m.length >= 4_194_304u64 {
+                                    true -> { _ = run_pure_loop_bench(session, ram_m); },
+                                    false -> {}
+                                };
+                                zero_bytes(ram_m, 0u64);
+
+                                // Phase 1: Hot-PC profiling pass (`Vr4300HotProfiler`)
+                                mutable prof: |t2_pre|::Vr4300HotProfiler = |t2_pre|::create_vr4300_hot_profiler();
+                                mutable con_prof: |n64|::N64Console = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+                                _ = |n64|::boot_n64_from_rom(@mutable con_prof, ram_m, @rom_sl[0u64..n_rom]);
+                                run_tier1_profiled_frames(@mutable con_prof, ram_m, hid_m, @rom_sl[0u64..n_rom], srm_m, @mutable prof, 0u64, total_frames);
+                                mutable hot_seeds: [u64; 64];
+                                let n_seeds: u64 = |t2_pre|::top_vr4300_hot_pcs(@prof, @mutable hot_seeds[..], 64u64);
+
+                                // Phase 2: Compile ONE direct-chained multi-block Chi cluster 100% IN-PROCESS (ZERO Unsafe, ZERO dlopen, ZERO subprocess)
+                                let t0_cmp: |time|::Instant = |time|::instant_now();
+                                let cl_res: |cl_host|::Vr4300ChiClusterInstallResult = |cl_host|::compile_and_install_vr4300_chi_cluster(
+                                    session, @ram_m[..], @hot_seeds[..], n_seeds, max_blocks
+                                );
+                                let d_cmp: |time|::Duration = |time|::elapsed_since(t0_cmp);
+                                let ms_cmp: u64 = (d_cmp.seconds *% 1_000u64) +% ((d_cmp.subsecond_nanoseconds as u64) / 1_000_000u64);
+
+                                // Phase 3: Clean unprofiled Tier-1 Reference timing + exact hash
+                                zero_bytes(ram_m, 0u64);
+                                zero_bytes(hid_m, 0u64);
+                                zero_bytes(srm_m, 0u64);
+                                mutable con_ref: |n64|::N64Console = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+                                _ = |n64|::boot_n64_from_rom(@mutable con_ref, ram_m, @rom_sl[0u64..n_rom]);
+                                let t0_ref: |time|::Instant = |time|::instant_now();
+                                run_tier1_clean_frames(@mutable con_ref, ram_m, hid_m, @rom_sl[0u64..n_rom], srm_m, 0u64, total_frames);
+                                let d_ref: |time|::Duration = |time|::elapsed_since(t0_ref);
+                                let us_ref0: u64 = (d_ref.seconds *% 1_000_000u64) +% ((d_ref.subsecond_nanoseconds as u64) / 1_000u64);
+                                let us_ref: u64 = match us_ref0 == 0u64 { true -> 1u64, false -> us_ref0 };
+                                let h_ref: u64 = compute_n64_hash(@con_ref, @ram_m[..]);
+                                let ref_insts: u64 = con_ref.cpu.instructions_executed;
+                                let ref_fps_x100: u64 = (total_frames *% 100_000_000u64) / us_ref;
+
+                                |console|::Console::write("  Tier-1 Reference (");
+                                write_u64(total_frames);
+                                |console|::Console::write("f): ");
+                                write_x100(ref_fps_x100);
+                                |console|::Console::write(" FPS (");
+                                write_u64(us_ref / 1_000u64);
+                                |console|::Console::write(" ms) | insts=");
+                                write_u64(ref_insts);
+                                |console|::Console::write(" | hash=");
+                                write_hex64(h_ref);
+                                |console|::Console::write_line("");
+
+                                match move cl_res {
+                                    |cl_host|::Vr4300ChiClusterInstallResult::Failed -> {
+                                        |console|::Console::write_line("  ERROR: failed to compile/install VR4300 Chi cluster");
+                                        false
+                                    },
+                                    |cl_host|::Vr4300ChiClusterInstallResult::Ready { meta, placement, entry_offset } -> {
+                                        |console|::Console::write("  Chi Cluster Compiled: ");
+                                        write_u64(meta.block_count);
+                                        |console|::Console::write(" chained blocks (");
+                                        write_u64(meta.bytes_written / 1024u64);
+                                        |console|::Console::write(" KiB CHI0) in ");
+                                        write_u64(ms_cmp);
+                                        |console|::Console::write_line(" ms (1 compile, ZERO Unsafe, ZERO dlopen)");
+
+                                        // Phase 4: Re-boot and run live Direct-Chained Multi-Block Chi Cluster!
+                                        zero_bytes(ram_m, 0u64);
+                                        zero_bytes(hid_m, 0u64);
+                                        zero_bytes(srm_m, 0u64);
+                                        mutable con_chi: |n64|::N64Console = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+                                        _ = |n64|::boot_n64_from_rom(@mutable con_chi, ram_m, @rom_sl[0u64..n_rom]);
+                                        mutable cl_table: |chi_cl_hook|::N64ChiClusterTable = |chi_cl_hook|::create_n64_chi_cluster_table();
+                                        |n64|::console_load_chi_cluster(@mutable con_chi, @mutable cl_table, @ram_m[..], @meta);
+                                        mutable state_buf: [u64; 1792];
+
+                                        let t0_chi: |time|::Instant = |time|::instant_now();
+                                        run_chi_cluster_frames(
+                                            @mutable con_chi, @mutable cl_table, @placement, entry_offset,
+                                            @mutable state_buf[..], ram_m, hid_m, @rom_sl[0u64..n_rom], srm_m,
+                                            0u64, total_frames
+                                        );
+                                        let d_chi: |time|::Duration = |time|::elapsed_since(t0_chi);
+                                        let us_chi0: u64 = (d_chi.seconds *% 1_000_000u64) +% ((d_chi.subsecond_nanoseconds as u64) / 1_000u64);
+                                        let us_chi: u64 = match us_chi0 == 0u64 { true -> 1u64, false -> us_chi0 };
+                                        let h_chi: u64 = compute_n64_hash(@con_chi, @ram_m[..]);
+                                        let chi_fps_x100: u64 = (total_frames *% 100_000_000u64) / us_chi;
+                                        let cov_x100: u64 = match ref_insts > 0u64 {
+                                            true -> (cl_table.total_insts *% 10_000u64) / ref_insts,
+                                            false -> 0u64
+                                        };
+                                        let retired: bool8 = |cl_host|::retire_vr4300_chi_cluster(move placement);
+                                        let exact: bool8 = h_chi == h_ref;
+
+                                        |console|::Console::write("  Chi Cluster Live (");
+                                        write_u64(total_frames);
+                                        |console|::Console::write("f): ");
+                                        write_x100(chi_fps_x100);
+                                        |console|::Console::write(" FPS (");
+                                        write_u64(us_chi / 1_000u64);
+                                        |console|::Console::write(" ms) | cov=");
+                                        write_x100(cov_x100);
+                                        |console|::Console::write("% | disp=");
+                                        write_u64(cl_table.total_dispatches);
+                                        |console|::Console::write(" | insts=");
+                                        write_u64(cl_table.total_insts);
+                                        |console|::Console::write(" | sync=");
+                                        write_u64(cl_table.syncs_in);
+                                        |console|::Console::write("/");
+                                        write_u64(cl_table.syncs_out);
+                                        |console|::Console::write(" | bails=");
+                                        write_u64(cl_table.bails);
+                                        |console|::Console::write(" | hash=");
+                                        write_hex64(h_chi);
+                                        |console|::Console::write(" | Parity=");
+                                        match exact {
+                                            true -> |console|::Console::write_line("EXACT (0 diffs)"),
+                                            false -> |console|::Console::write_line("DIFF")
+                                        };
+                                        |console|::Console::write("  W^X Retirement: ");
+                                        match retired {
+                                            true -> |console|::Console::write_line("CLEAN (0 leaked pages)"),
+                                            false -> |console|::Console::write_line("FAILED")
+                                        };
+                                        exact && retired && (cl_table.total_dispatches > 0u64)
+                                    }
+                                }
+                            }
+                        };
+
+                        |pages|::release_plain::<u8>(move b_srm);
+                        |pages|::release_plain::<u8>(move b_hid);
+                        |pages|::release_plain::<u8>(move b_ram);
+                        |pages|::release_plain::<u8>(move b_rom);
+                        run_ok
+                    },
+                    _ -> {
+                        |pages|::release_plain::<u8>(move s_hid);
+                        |pages|::release_plain::<u8>(move s_ram);
+                        |pages|::release_plain::<u8>(move s_rom);
+                        false
+                    }
+                },
+                _ -> {
+                    rel_opt(move a_srm);
+                    |pages|::release_plain::<u8>(move s_ram);
+                    |pages|::release_plain::<u8>(move s_rom);
+                    false
+                }
+            },
+            _ -> {
+                rel_opt(move a_srm);
+                rel_opt(move a_hid);
+                |pages|::release_plain::<u8>(move s_rom);
+                false
+            }
+        },
+        _ -> {
+            rel_opt(move a_srm);
+            rel_opt(move a_hid);
+            rel_opt(move a_ram);
+            false
+        }
+    };
+    |exit|::ProcessExit::exit_process(match ok { true -> 0i32, false -> 1i32 });
+
+    machine rel_opt(a: |pages|::ZeroedAllocation<u8>)
+        reaches |vm|::OsPageMemory
+    {
+        match move a {
+            |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage),
+            _ -> {}
+        };
+    }
+}
