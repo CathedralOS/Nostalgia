@@ -88,6 +88,22 @@ A straight flank leaves the plinth tangent to the arc. It gains 7.05 mm in X ove
 
 The 28-ring loft uses three chords on each shelf fillet and on the roof roll. The wall turns around a 23.2 mm plan radius and rolls into the deck with a 1.60 mm outside radius. The [outer wings](n64_console_surface.omg) use one sloping plane per side with a tangent blend into the saddle and controls. The cap crowns follow the same deck. The guide seats, switch links and PCB remain at their assembly datums.
 
+### Front rise and nose roll
+
+Use `n64_cad_compile console` to inspect both `FRONT_RISE` lines. The [deck](n64_console_surface.omg) follows a fall of 0.0293 mm per millimetre toward the front. On the [direct Wesk conversion](https://github.com/CathedralOS/Nostalgia/blob/465c0294/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg), the mean of the two outer Y readings at X = ±32 goes from 66.27 at Z = 50 to 65.51 at Z = 78. A second drop of 2.65 mm had been spread over the length of the lid. Register the deck to the vent band with 0.37 mm of additional fall ending at Z = 36.80, before the lid seat.
+
+The previous roof also rounded off twice, first in the height field and again over the last four loft intervals. The [perimeter](../../../../../tools/n64_cad_compile/console/shoulder.omg) now carries the same nominal 1.60 mm sectional roll from the flanks across the nose. Its start follows the drafted plate above the central panel. Keep the 3.10 mm guide before the interior offset. The original tower diameters, seated plane, pilot depth, shelf and socket positions all remain fixed.
+
+To reproduce the review, intersect Y-parallel lines with the finished triangles. Use the greatest Y separately on each side. Start at |X| = 20, Z = 81, then at |X| = 36, 44 and 48 take Z = 46, 64, 82 and 86. Require all 13 per side, RMS below 0.25 mm and peak below 0.50 mm against the independent reference readings. The last row of each column catches a premature rollover even when the pitch is correct.
+
+| Design | Left RMS, peak in mm | Right RMS, peak in mm |
+| --- | --- | --- |
+| [Earlier shell](https://github.com/CathedralOS/Nostalgia/tree/fb595ade/consoles/n64/hardware/enclosure/assets) | 2.637, 4.261 | 2.853, 4.419 |
+| Pitch correction only | 0.936, 2.217 | 1.065, 2.375 |
+| Pitch and continuous roll | 0.136, 0.253 | 0.157, 0.269 |
+
+These readings compare two models in the same assembly frame. They do not establish mould or part tolerances. The centreline is a separate check near the plate. At X = 0, Z = 81 the revised shell reaches Y = 69.28 against 69.73 on the archive. At Z = 88 the height discrepancy exceeds 1 mm where the plate draft constrains the curved edge. Review [the fitted frontal and oblique views](../../../../../tools/n64_mechanics/README.md#front-cameras) together with the [lid travel](../../../../../tools/n64_cad_compile/console/expansion/README.md) and both switch strokes.
+
 ### Inner end of the shelf
 
 In the three-quarter photograph the inner shelf tips are near (1200,602) and (673,395). The joint below each is near (1200,625) and (673,420). Back-project the joint picks to Y = 30.725 with the loaded camera to get |X| ≈ 81.7 and 81.4 mm. A [second view](../../../../../tools/n64_cad_compile/console/controls/README.md#rear-approach-to-each-control) supports the same general location. Fit the same seven landmarks in the 800 × 800 image at (442,444), (576,443), (629,440), (390,356), (622,357), (393,247), (593,248). Starting from the centre (0,30,0), direction (−0.1,0.85,1) and 1000 mm distance gives 4.3 px RMS. The right tip at (666,428) intersects the nominal Y = 39.3 plane at X ≈ 81.5 mm. Shifting the last four picks by two pixels can move that estimate by 0.5 mm. These observations constrain placement only approximately.

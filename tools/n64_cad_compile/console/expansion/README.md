@@ -8,6 +8,8 @@ The [Evan-Amos view](https://commons.wikimedia.org/wiki/File:N64-Console-Set.jpg
 
 The [seat](cover.omg) follows the registered case roof and preserves the existing opening. The [rocker, spring and fixed hooks](release.omg) are a proposed serviceable mechanism. The photographs establish feature placement. They cannot establish the original latch mechanism, material, exact dimensions or force. No OEM interchangeability claim is made.
 
+The revised deck raises the front edge as the lid tips. Leave 0.43 mm nominal at the rim to clear the sweep with the seat, foot and pivot datums fixed. Raising the thumb surface from Y = 68.65 to 69.95 on its old centre exhausted slot clearance at 0.232 rad. Place the cap at Z = 42.50, 0.30 mm farther forward on the same arm. The 0.265 rad press now finishes with 0.238 mm reported slot clearance. The assembled arm to lid and holder to lid lower bounds are 0.215 and 0.173 mm. Retest after adjusting the camber. These nominal rigid checks do not include wear, adhesive variation or mould shrinkage.
+
 ## Assembly in millimetres
 
 1. Finish the cored lid with the 11.70 × 5.10 open slot, two front hooks, four grip points and recessed lettering. The 9.90 × 3.30 thumb cap has a rounded plan, taper and rolled contact edge. Preassemble the rocker, cradle and pin outside the lid. The side wall would obstruct axial pin insertion after bonding the carrier.
