@@ -1,0 +1,879 @@
+// 8-Cluster Live W^X Chi Pool Compilation, Cross-Cluster Frame Driver,
+// Dynamic Promotion, and 64-Instance Shared-Placement Fleet Harness
+// (`apps/chi_ps1_bench/pool_driver.omg`).
+
+use {omega}/compiler/compiler.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg;
+use {silicon_mips}/tier2_emitter.omg as mips_t2;
+use {silicon_mips}/tiers/r3000a_chi_cluster.omg as r3000_chi;
+use {nostalgia_host_chi}/chi_host.omg as chi_host;
+use {nostalgia_console_ps1}/console.omg as ps1;
+use cli.omg;
+use diag.omg;
+use workloads.omg;
+
+public data ChiWorkBuffers {
+    strings: [u8; 8192];
+    terms: [u8; 2048];
+    props: [u8; 2048];
+    exprs: [u8; 524_288];
+    stmts: [u8; 262_144];
+    machs: [u8; 16_384];
+    wire: [u8; 1_048_576];
+    code: [u8; 2_097_152];
+    desc: [u8; 262_144];
+    flat: [u8; 2_097_152];
+}
+
+public data BenchRunResult {
+    cpu_h: u64;
+    ram_h: u64;
+    vram_h: u64;
+    elapsed_ns: u64;
+    t1_ops: u64;
+    t1_ff_cyc: u64;
+    t0_ops: u64;
+}
+
+public data DynChiRunResult {
+    pool: |chi_host|::ChiClusterPool8;
+    res: BenchRunResult;
+    live_compile_ns: u64;
+}
+
+// ---------------------------------------------------------------------------
+// Live Chi JIT 8-Cluster Pool Frame Driver (zero `Unsafe`, zero `dlopen`)
+// ---------------------------------------------------------------------------
+
+public machine run_chi_frames<'m>(
+    con: @mutable |ps1|::Ps1Console<'m>,
+    table: @mutable |ps1|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64],
+    pool: @|chi_host|::ChiClusterPool8,
+    rem_frames: u64
+)
+    requires state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+    terminates by rem_frames
+    reaches |vm|::OsPageMemory
+{
+    transition rem_frames > 0u64 {
+        false -> {},
+        true -> step_one_frame(con, table, state_buf, pool, rem_frames)
+    }
+
+    machine step_one_frame<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        table: @mutable |ps1|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        pool: @|chi_host|::ChiClusterPool8,
+        rem_frames: u64
+    )
+        requires rem_frames > 0u64 && state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by rem_frames
+        reaches |vm|::OsPageMemory
+    {
+        let target: u64 = con.cpu.total_cycles +% |workloads|::PS1_FRAME_CYCLES;
+        run_frame_until(con, table, state_buf, pool, target, 1_000_000u64);
+        run_chi_frames(con, table, state_buf, pool, rem_frames - 1u64);
+    }
+
+    machine run_frame_until<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        table: @mutable |ps1|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        pool: @|chi_host|::ChiClusterPool8,
+        target: u64,
+        fuel: u64
+    )
+        requires state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by fuel
+        reaches |vm|::OsPageMemory
+    {
+        transition fuel == 0u64 {
+            true -> |ps1|::console_flush_chi_cluster_state(con, table, state_buf),
+            false -> pump_once(con, table, state_buf, pool, target, fuel)
+        }
+    }
+
+    machine pump_once<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        table: @mutable |ps1|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        pool: @|chi_host|::ChiClusterPool8,
+        target: u64,
+        fuel: u64
+    )
+        requires fuel > 0u64 && state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by fuel
+        reaches |vm|::OsPageMemory
+    {
+        let chi_arg: u64 = |ps1|::console_step_until_chi_or_target(con, table, state_buf, target, 1_000_000u64);
+        transition chi_arg == 0u64 {
+            true -> {},
+            false -> invoke_and_continue(con, table, state_buf, pool, target, chi_arg, fuel)
+        }
+    }
+
+    machine invoke_and_continue<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        table: @mutable |ps1|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        pool: @|chi_host|::ChiClusterPool8,
+        target: u64,
+        chi_arg: u64,
+        fuel: u64
+    )
+        requires fuel > 0u64 && state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by fuel
+        reaches |vm|::OsPageMemory
+    {
+        let total_cyc: u64 = chain_pool_hops(con, table, state_buf, pool, chi_arg, 0u64, 64u64);
+        |ps1|::console_commit_chi_cluster_call(con, table, state_buf, total_cyc);
+        run_frame_until(con, table, state_buf, pool, target, fuel - 1u64);
+    }
+
+    // Fast cross-cluster continuation: hops directly between clusters C0..C7 inside
+    // one hardware horizon without recomputing `build_ps1_mmio_snapshot` or leaving Chi!
+    machine chain_pool_hops<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        table: @mutable |ps1|::Ps1ChiClusterTable,
+        state_buf: @mutable [u64],
+        pool: @|chi_host|::ChiClusterPool8,
+        cur_arg: u64,
+        acc_cyc: u64,
+        hops_rem: u64
+    ) -> u64
+        requires state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by hops_rem
+        reaches |vm|::OsPageMemory
+    {
+        let cur_bud: u64 = (cur_arg >> 16u64) & 0xFFFF_FFFFu64;
+        let cyc: u64 = |chi_host|::invoke_r3000a_pool8(
+            pool, state_buf, @mutable con.board.memory.main_ram[..], cur_arg
+        );
+        let next_acc: u64 = acc_cyc +% cyc;
+        let next_arg: u64 = match (hops_rem > 1u64) && (cyc > 0u64) && (cyc < cur_bud) {
+            true -> |ps1|::console_try_chi_cross_cluster_hop(table, state_buf, cur_bud, cyc),
+            false -> 0u64
+        };
+        transition (next_arg != 0u64) && (hops_rem > 1u64) {
+            false -> next_acc,
+            true -> chain_pool_hops(con, table, state_buf, pool, next_arg, next_acc, hops_rem - 1u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cluster Coverage Accounting & Pool Compilation
+// ---------------------------------------------------------------------------
+
+public machine count_covered(metas: @[|r3000_chi|::R3000aChiClusterMeta; 8], cc: u64) -> u64
+    ensures result <= 512u64
+    reaches none
+{
+    let lim: u64 = match cc <= 8u64 { true -> cc, false -> 8u64 };
+    sum_c(metas, 0u64, lim, 0u64)
+    machine sum_c(ms: @[|r3000_chi|::R3000aChiClusterMeta; 8], i: u64, n: u64, acc: u64) -> u64
+        requires i <= n && n <= 8u64 && acc <= 512u64
+        ensures result <= 512u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> acc, true -> s1(ms, i, n, acc) }
+    }
+    machine s1(ms: @[|r3000_chi|::R3000aChiClusterMeta; 8], i: u64, n: u64, acc: u64) -> u64
+        requires i < n && n <= 8u64 && acc <= 512u64
+        ensures result <= 512u64
+        terminates by n - i
+        reaches none
+    {
+        let b: u64 = match ms[i].block_count <= 64u64 { true -> ms[i].block_count, false -> 64u64 };
+        let next_a: u64 = match acc +% b <= 512u64 { true -> acc +% b, false -> 512u64 };
+        sum_c(ms, i + 1u64, n, next_a)
+    }
+}
+
+public machine append_covered_pcs(
+    covered: @mutable [u32; 512], cov_n: u64,
+    meta: @|r3000_chi|::R3000aChiClusterMeta
+) -> u64
+    requires cov_n <= 512u64
+    ensures result <= 512u64
+    reaches none
+{
+    let bn: u64 = match meta.block_count <= 64u64 { true -> meta.block_count, false -> 64u64 };
+    a_loop(covered, cov_n, meta, 0u64, bn)
+    machine a_loop(c: @mutable [u32; 512], cn: u64, m: @|r3000_chi|::R3000aChiClusterMeta, i: u64, n: u64) -> u64
+        requires cn <= 512u64 && i <= n && n <= 64u64
+        ensures result <= 512u64
+        terminates by n - i
+        reaches none
+    {
+        transition (i < n) && (cn < 512u64) { false -> cn, true -> a1(c, cn, m, i, n) }
+    }
+    machine a1(c: @mutable [u32; 512], cn: u64, m: @|r3000_chi|::R3000aChiClusterMeta, i: u64, n: u64) -> u64
+        requires cn < 512u64 && i < n && n <= 64u64
+        ensures result <= 512u64
+        terminates by n - i
+        reaches none
+    {
+        c[cn] = m.block_pcs[i];
+        a_loop(c, cn + 1u64, m, i + 1u64, n)
+    }
+}
+
+public machine compile_pool_clusters(
+    ram: @[u32],
+    all_seeds: @[u32],
+    n_all_seeds: u64,
+    covered: @mutable [u32; 512],
+    cov_n: u64,
+    max_b: u64,
+    max_c: u64,
+    work: @mutable ChiWorkBuffers,
+    host_sess: @mutable |chi_host|::ChiHostSession,
+    pool: |chi_host|::ChiClusterPool8,
+    metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+    cid: u64
+) -> |chi_host|::ChiClusterPool8
+    requires cid <= max_c && max_c <= 8u64 && max_b <= 64u64 && n_all_seeds <= all_seeds.length && cov_n <= 512u64
+    terminates by max_c - cid
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+{
+    transition cid < max_c {
+        false -> move pool,
+        true -> compile_one_cluster(ram, all_seeds, n_all_seeds, covered, cov_n, max_b, max_c, work, host_sess, move pool, metas, cid)
+    }
+
+    machine compile_one_cluster(
+        ram: @[u32],
+        all_seeds: @[u32],
+        n_all_seeds: u64,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        pool: |chi_host|::ChiClusterPool8,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        cid: u64
+    ) -> |chi_host|::ChiClusterPool8
+        requires cid < max_c && max_c <= 8u64 && max_b <= 64u64 && n_all_seeds <= all_seeds.length && cov_n <= 512u64
+        terminates by max_c - cid
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        mutable c_exp: [u32; 64];
+        let excl_sl: @[u32] = @($covered)[..];
+        let n_exp: u64 = |r3000_chi|::collect_r3000a_hot_chi_pcs_excluding(
+            ram, all_seeds, n_all_seeds, excl_sl, cov_n, @mutable c_exp[..], max_b
+        );
+        transition n_exp == 0u64 {
+            true -> move pool,
+            false -> emit_and_install_cluster(ram, all_seeds, n_all_seeds, covered, cov_n, max_b, max_c, work, host_sess, move pool, metas, cid, c_exp, n_exp)
+        }
+    }
+
+    machine emit_and_install_cluster(
+        ram: @[u32],
+        all_seeds: @[u32],
+        n_all_seeds: u64,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        pool: |chi_host|::ChiClusterPool8,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        cid: u64,
+        c_exp: [u32; 64],
+        n_exp: u64
+    ) -> |chi_host|::ChiClusterPool8
+        requires cid < max_c && max_c <= 8u64 && max_b <= 64u64 && n_all_seeds <= all_seeds.length && cov_n <= 512u64 && n_exp <= 64u64
+        terminates by max_c - cid
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        let t_emit0: |time|::Instant = |time|::instant_now();
+        let mmio_mask: u64 = |diag|::compute_ps1_mmio_mask(ram, @c_exp[0u64..n_exp], n_exp);
+        let meta: |r3000_chi|::R3000aChiClusterMeta = |r3000_chi|::emit_r3000a_chi_cluster_ex(
+            ram, @c_exp[0u64..n_exp], n_exp, mmio_mask,
+            @mutable work.strings[..], @mutable work.terms[..], @mutable work.props[..],
+            @mutable work.exprs[..], @mutable work.stmts[..], @mutable work.machs[..], @mutable work.wire[..]
+        );
+        let emit_ns: u64 = |cli|::elapsed_nanos(t_emit0);
+
+        _ = |console|::Console::write_stdout_bytes("  Chi Emit [C");
+        |cli|::write_u64(cid);
+        _ = |console|::Console::write_stdout_bytes("]: ");
+        |cli|::write_u64(meta.block_count);
+        _ = |console|::Console::write_stdout_bytes(" blocks, ");
+        |cli|::write_u64(meta.bytes_written);
+        _ = |console|::Console::write_stdout_bytes(" wire bytes in ");
+        |cli|::write_fixed2(emit_ns / 10_000u64);
+        |console|::Console::write_line(" ms");
+
+        let wire_len: u64 = match meta.bytes_written <= work.wire.length { true -> meta.bytes_written, false -> 0u64 };
+        transition meta.ok && (wire_len > 0u64) {
+            false -> move pool,
+            true -> finish_one_cluster(ram, all_seeds, n_all_seeds, covered, cov_n, max_b, max_c, work, host_sess, move pool, metas, cid, meta, wire_len)
+        }
+    }
+
+    machine finish_one_cluster(
+        ram: @[u32],
+        all_seeds: @[u32],
+        n_all_seeds: u64,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        pool: |chi_host|::ChiClusterPool8,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        cid: u64,
+        meta: |r3000_chi|::R3000aChiClusterMeta,
+        wire_len: u64
+    ) -> |chi_host|::ChiClusterPool8
+        requires cid < max_c && max_c <= 8u64 && max_b <= 64u64 && n_all_seeds <= all_seeds.length && cov_n <= 512u64 && wire_len <= work.wire.length
+        terminates by max_c - cid
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        let t_comp0: |time|::Instant = |time|::instant_now();
+        let res: |chi_host|::ChiPoolAppendResult8 = |chi_host|::compile_and_append_pool8(
+            host_sess, move pool, @work.wire[0u64..wire_len],
+            @mutable work.code[..], @mutable work.desc[..], @mutable work.flat[..]
+        );
+        let comp_ns: u64 = |cli|::elapsed_nanos(t_comp0);
+        let ap: |chi_host|::ChiPoolAppendStatus = res.status;
+        let next_pool: |chi_host|::ChiClusterPool8 = move res.pool;
+        let next_cov: u64 = match ap.ok {
+            true -> {
+                metas[cid] = meta;
+                _ = |console|::Console::write_stdout_bytes("  Chi W^X  [C");
+                |cli|::write_u64(cid);
+                _ = |console|::Console::write_stdout_bytes("]: compiled + verified + installed ");
+                |cli|::write_u64(ap.image_bytes);
+                _ = |console|::Console::write_stdout_bytes(" B Mach-O 64 in ");
+                |cli|::write_fixed2(comp_ns / 10_000u64);
+                |console|::Console::write_line(" ms (0 Unsafe, 0 dlopen)");
+                append_covered_pcs(covered, cov_n, @meta)
+            },
+            false -> {
+                let dlen: u64 = match ap.diag_len <= 512u64 { true -> ap.diag_len, false -> 512u64 };
+                |console|::Console::write_line("  ERROR: in-process compile_and_append_pool8 failed");
+                match dlen > 0u64 {
+                    true -> {
+                        _ = |console|::Console::write_stdout_bytes("  DIAG : ");
+                        |console|::Console::write_line(@ap.diag_bytes[0u64..dlen]);
+                    },
+                    false -> {}
+                };
+                cov_n
+            }
+        };
+        transition ap.ok {
+            false -> move next_pool,
+            true -> compile_pool_clusters(ram, all_seeds, n_all_seeds, covered, next_cov, max_b, max_c, work, host_sess, move next_pool, metas, cid + 1u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference, Dynamic-Promotion Chi, and 64-Instance Fleet Runners
+// ---------------------------------------------------------------------------
+
+public machine run_std_workload(
+    bios: @[u8],
+    mounted_disc: @[u8],
+    slot: @mutable |workloads|::Ps1SlotMem,
+    sregs: @|ps1|::QuickSaveRegs,
+    sram: @|ps1|::QuickSaveRam,
+    enable_t1: bool8,
+    bf: u64
+) -> BenchRunResult
+    reaches |clock|::TimeHost
+{
+    let backing: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers_with_chd(bios, mounted_disc, @mutable slot.ram, @mutable slot.chd);
+    mutable con: |ps1|::Ps1Console = |ps1|::create_console(backing, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    _ = |ps1|::restore_quick_save(sregs, sram, @mutable con);
+    con.tier1_enabled = enable_t1;
+    let a0: |time|::Instant = |time|::instant_now();
+    |workloads|::run_std_frames(@mutable con, bf);
+    let elapsed_ns: u64 = |cli|::elapsed_nanos(a0);
+    BenchRunResult {
+        cpu_h: |workloads|::hash_cpu_state(@con),
+        ram_h: |workloads|::fnv1a_u32_slice(con.board.memory.main_ram[..]),
+        vram_h: |workloads|::fnv1a_u16_slice(con.board.memory.vram[..]),
+        elapsed_ns: elapsed_ns,
+        t1_ops: con.tier1_ops_executed,
+        t1_ff_cyc: con.tier1_ff_cycles,
+        t0_ops: con.tier0_ops_executed
+    }
+}
+
+public machine run_chi_workload(
+    bios: @[u8],
+    mounted_disc: @[u8],
+    slot: @mutable |workloads|::Ps1SlotMem,
+    sregs: @|ps1|::QuickSaveRegs,
+    sram: @|ps1|::QuickSaveRam,
+    metas: @[|r3000_chi|::R3000aChiClusterMeta; 8],
+    cluster_count: u64,
+    chi_tbl: @mutable |ps1|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64],
+    pool: @|chi_host|::ChiClusterPool8,
+    inst_id: u32,
+    bf: u64,
+    enable_diag_prof: bool8,
+    out_missed_prof: @mutable |mips_t2|::MipsHotProfiler
+) -> BenchRunResult
+    requires cluster_count <= 8u64 && state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+    reaches |vm|::OsPageMemory + |clock|::TimeHost
+{
+    let backing: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers_with_chd(bios, mounted_disc, @mutable slot.ram, @mutable slot.chd);
+    mutable con: |ps1|::Ps1Console = |ps1|::create_console(backing, inst_id, |fault|::FaultPolicy::HaltOnFatalCrash);
+    _ = |ps1|::restore_quick_save(sregs, sram, @mutable con);
+    con.tier1_enabled = true;
+    con.profile_hot_pcs = enable_diag_prof;
+    con.hot_profiler = |mips_t2|::create_hot_profiler();
+    con.tier1_ops_executed = 0u64;
+    con.tier1_ff_cycles = 0u64;
+    con.tier0_ops_executed = 0u64;
+    load_all_clusters(@mutable con, chi_tbl, metas, 0u64, cluster_count);
+    let c0: |time|::Instant = |time|::instant_now();
+    run_chi_frames(@mutable con, chi_tbl, state_buf, pool, bf);
+    let elapsed_ns: u64 = |cli|::elapsed_nanos(c0);
+    match enable_diag_prof {
+        true -> { $out_missed_prof = con.hot_profiler; },
+        false -> {}
+    };
+    BenchRunResult {
+        cpu_h: |workloads|::hash_cpu_state(@con),
+        ram_h: |workloads|::fnv1a_u32_slice(con.board.memory.main_ram[..]),
+        vram_h: |workloads|::fnv1a_u16_slice(con.board.memory.vram[..]),
+        elapsed_ns: elapsed_ns,
+        t1_ops: con.tier1_ops_executed,
+        t1_ff_cyc: con.tier1_ff_cycles,
+        t0_ops: con.tier0_ops_executed
+    }
+
+    machine load_all_clusters<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        ms: @[|r3000_chi|::R3000aChiClusterMeta; 8],
+        i: u64, n: u64
+    )
+        requires i <= n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> l1(con, tbl, ms, i, n) }
+    }
+    machine l1<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        ms: @[|r3000_chi|::R3000aChiClusterMeta; 8],
+        i: u64, n: u64
+    )
+        requires i < n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        match i == 0u64 {
+            true -> |ps1|::console_load_chi_cluster(con, tbl, @ms[0u64]),
+            false -> { _ = |ps1|::console_append_chi_cluster(con, tbl, @ms[i]); }
+        };
+        load_all_clusters(con, tbl, ms, i + 1u64, n);
+    }
+}
+
+public machine run_chi_workload_dynamic(
+    cfg: @|cli|::BenchConfig,
+    bios: @[u8],
+    mounted_disc: @[u8],
+    slot: @mutable |workloads|::Ps1SlotMem,
+    sregs: @|ps1|::QuickSaveRegs,
+    sram: @|ps1|::QuickSaveRam,
+    work: @mutable ChiWorkBuffers,
+    host_sess: @mutable |chi_host|::ChiHostSession,
+    covered: @mutable [u32; 512],
+    init_cov: u64,
+    max_b: u64,
+    max_c: u64,
+    metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+    chi_tbl: @mutable |ps1|::Ps1ChiClusterTable,
+    state_buf: @mutable [u64],
+    pool: |chi_host|::ChiClusterPool8,
+    bf: u64,
+    out_missed_prof: @mutable |mips_t2|::MipsHotProfiler
+) -> DynChiRunResult
+    requires init_cov <= 512u64 && max_b <= 64u64 && max_c <= 8u64 && state_buf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+{
+    let backing: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers_with_chd(bios, mounted_disc, @mutable slot.ram, @mutable slot.chd);
+    mutable con: |ps1|::Ps1Console = |ps1|::create_console(backing, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    _ = |ps1|::restore_quick_save(sregs, sram, @mutable con);
+    con.tier1_enabled = true;
+    con.profile_hot_pcs = cfg.diag || (cfg.dynamic_promote && (pool.count < max_c));
+    con.hot_profiler = |mips_t2|::create_hot_profiler();
+    con.tier1_ops_executed = 0u64;
+    con.tier1_ff_cycles = 0u64;
+    con.tier0_ops_executed = 0u64;
+    let init_cc: u64 = match pool.count <= 8u64 { true -> pool.count, false -> 8u64 };
+    load_init_clusters(@mutable con, chi_tbl, @$metas, 0u64, init_cc);
+
+    mutable exec_ns_box: [u64; 2] = [0u64, 0u64];
+    mutable comp_ns_box: [u64; 1] = [0u64];
+    let final_pool: |chi_host|::ChiClusterPool8 = step_dyn_frames(
+        cfg, @mutable con, chi_tbl, state_buf, work, host_sess, covered, init_cov, max_b, max_c, metas,
+        move pool, @mutable exec_ns_box, @mutable comp_ns_box, bf
+    );
+    match cfg.diag {
+        true -> { $out_missed_prof = con.hot_profiler; },
+        false -> {}
+    };
+    let r: BenchRunResult = BenchRunResult {
+        cpu_h: |workloads|::hash_cpu_state(@con),
+        ram_h: |workloads|::fnv1a_u32_slice(con.board.memory.main_ram[..]),
+        vram_h: |workloads|::fnv1a_u16_slice(con.board.memory.vram[..]),
+        elapsed_ns: exec_ns_box[0u64],
+        t1_ops: con.tier1_ops_executed,
+        t1_ff_cyc: con.tier1_ff_cycles,
+        t0_ops: con.tier0_ops_executed
+    };
+    DynChiRunResult { pool: move final_pool, res: r, live_compile_ns: comp_ns_box[0u64] }
+
+    machine load_init_clusters<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        ms: @[|r3000_chi|::R3000aChiClusterMeta; 8],
+        i: u64, n: u64
+    )
+        requires i <= n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> l1(con, tbl, ms, i, n) }
+    }
+    machine l1<'a>(
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        ms: @[|r3000_chi|::R3000aChiClusterMeta; 8],
+        i: u64, n: u64
+    )
+        requires i < n && n <= 8u64
+        terminates by n - i
+        reaches none
+    {
+        match i == 0u64 {
+            true -> |ps1|::console_load_chi_cluster(con, tbl, @ms[0u64]),
+            false -> { _ = |ps1|::console_append_chi_cluster(con, tbl, @ms[i]); }
+        };
+        load_init_clusters(con, tbl, ms, i + 1u64, n);
+    }
+
+    machine step_dyn_frames<'a>(
+        cfg: @|cli|::BenchConfig,
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        sbuf: @mutable [u64],
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        pool: |chi_host|::ChiClusterPool8,
+        exec_ns_box: @mutable [u64; 2],
+        comp_ns_box: @mutable [u64; 1],
+        rem: u64
+    ) -> |chi_host|::ChiClusterPool8
+        requires cov_n <= 512u64 && max_b <= 64u64 && max_c <= 8u64 && sbuf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by rem
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        transition rem > 0u64 {
+            false -> move pool,
+            true -> run_one_dyn_frame(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem)
+        }
+    }
+
+    machine run_one_dyn_frame<'a>(
+        cfg: @|cli|::BenchConfig,
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        sbuf: @mutable [u64],
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        pool: |chi_host|::ChiClusterPool8,
+        exec_ns_box: @mutable [u64; 2],
+        comp_ns_box: @mutable [u64; 1],
+        rem: u64
+    ) -> |chi_host|::ChiClusterPool8
+        requires rem > 0u64 && cov_n <= 512u64 && max_b <= 64u64 && max_c <= 8u64 && sbuf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by rem
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        let before_cyc: u64 = tbl.total_cycles;
+        let before_syncs: u64 = tbl.syncs_in;
+        let t0: |time|::Instant = |time|::instant_now();
+        run_chi_frames(con, tbl, sbuf, @pool, 1u64);
+        exec_ns_box[0u64] = exec_ns_box[0u64] +% |cli|::elapsed_nanos(t0);
+        let frame_chi_cyc: u64 = tbl.total_cycles -| before_cyc;
+        let frame_syncs: u64 = tbl.syncs_in -| before_syncs;
+        let low_frame: bool8 = (frame_chi_cyc < 485_452u64) || (frame_syncs >= 400u64); // < 86% Chi OR >= 400 syncs/frame
+        // Cumulative low-frame counter (only reset on promotion) so 30 FPS games
+        // that alternate heavy render frames with VSync-idle frames still promote!
+        match low_frame {
+            true -> { exec_ns_box[1u64] = exec_ns_box[1u64] +% 1u64; },
+            false -> {}
+        };
+
+        let want_promote: bool8 = cfg.dynamic_promote
+            && (pool.count < max_c)
+            && low_frame
+            && (exec_ns_box[1u64] >= 3u64)
+            && (con.hot_profiler.total_samples >= 4u64);
+        match want_promote {
+            true -> { exec_ns_box[1u64] = 0u64; },
+            false -> {}
+        };
+        transition want_promote {
+            false -> step_dyn_frames(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem - 1u64),
+            true -> try_live_promote(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem)
+        }
+    }
+
+    machine try_live_promote<'a>(
+        cfg: @|cli|::BenchConfig,
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        sbuf: @mutable [u64],
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        pool: |chi_host|::ChiClusterPool8,
+        exec_ns_box: @mutable [u64; 2],
+        comp_ns_box: @mutable [u64; 1],
+        rem: u64
+    ) -> |chi_host|::ChiClusterPool8
+        requires rem > 0u64 && cov_n <= 512u64 && max_b <= 64u64 && max_c <= 8u64 && sbuf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by rem
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        let cid: u64 = pool.count;
+        let t_live0: |time|::Instant = |time|::instant_now();
+        mutable seeds: [u32; 128];
+        let n_s: u64 = |mips_t2|::top_hot_pcs(@con.hot_profiler, @mutable seeds[..], 128u64);
+        mutable c_exp: [u32; 64];
+        let excl_sl: @[u32] = @($covered)[..];
+        let n_exp: u64 = match (cid < 8u64) && (n_s > 0u64) {
+            true -> |r3000_chi|::collect_r3000a_hot_chi_pcs_phase(
+                con.board.memory.main_ram[..], @seeds[..], n_s, excl_sl, cov_n, @mutable c_exp[..], max_b
+            ),
+            false -> 0u64
+        };
+        let can_emit: bool8 = (cid < 8u64) && (n_exp > 0u64);
+        match !can_emit {
+            true -> { con.hot_profiler = |mips_t2|::create_hot_profiler(); },
+            false -> {}
+        };
+        transition can_emit {
+            false -> step_dyn_frames(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem - 1u64),
+            true -> do_live_compile(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem, cid, c_exp, n_exp, t_live0)
+        }
+    }
+
+    machine do_live_compile<'a>(
+        cfg: @|cli|::BenchConfig,
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        sbuf: @mutable [u64],
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        pool: |chi_host|::ChiClusterPool8,
+        exec_ns_box: @mutable [u64; 2],
+        comp_ns_box: @mutable [u64; 1],
+        rem: u64,
+        cid: u64,
+        c_exp: [u32; 64],
+        n_exp: u64,
+        t_live0: |time|::Instant
+    ) -> |chi_host|::ChiClusterPool8
+        requires rem > 0u64 && cid < 8u64 && cov_n <= 512u64 && max_b <= 64u64 && max_c <= 8u64 && n_exp <= 64u64 && sbuf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by rem
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        let mmio_mask: u64 = |diag|::compute_ps1_mmio_mask(con.board.memory.main_ram[..], @c_exp[0u64..n_exp], n_exp);
+        let meta: |r3000_chi|::R3000aChiClusterMeta = |r3000_chi|::emit_r3000a_chi_cluster_ex(
+            con.board.memory.main_ram[..], @c_exp[0u64..n_exp], n_exp, mmio_mask,
+            @mutable work.strings[..], @mutable work.terms[..], @mutable work.props[..],
+            @mutable work.exprs[..], @mutable work.stmts[..], @mutable work.machs[..], @mutable work.wire[..]
+        );
+        let wire_len: u64 = match meta.ok && (meta.bytes_written <= work.wire.length) { true -> meta.bytes_written, false -> 0u64 };
+        match wire_len == 0u64 {
+            true -> { con.hot_profiler = |mips_t2|::create_hot_profiler(); },
+            false -> {}
+        };
+        transition wire_len == 0u64 {
+            true -> step_dyn_frames(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem - 1u64),
+            false -> install_live_cluster(cfg, con, tbl, sbuf, work, host_sess, covered, cov_n, max_b, max_c, metas, move pool, exec_ns_box, comp_ns_box, rem, cid, meta, wire_len, t_live0)
+        }
+    }
+
+    machine install_live_cluster<'a>(
+        cfg: @|cli|::BenchConfig,
+        con: @mutable |ps1|::Ps1Console<'a>,
+        tbl: @mutable |ps1|::Ps1ChiClusterTable,
+        sbuf: @mutable [u64],
+        work: @mutable ChiWorkBuffers,
+        host_sess: @mutable |chi_host|::ChiHostSession,
+        covered: @mutable [u32; 512],
+        cov_n: u64,
+        max_b: u64,
+        max_c: u64,
+        metas: @mutable [|r3000_chi|::R3000aChiClusterMeta; 8],
+        pool: |chi_host|::ChiClusterPool8,
+        exec_ns_box: @mutable [u64; 2],
+        comp_ns_box: @mutable [u64; 1],
+        rem: u64,
+        cid: u64,
+        meta: |r3000_chi|::R3000aChiClusterMeta,
+        wire_len: u64,
+        t_live0: |time|::Instant
+    ) -> |chi_host|::ChiClusterPool8
+        requires rem > 0u64 && cid < 8u64 && cov_n <= 512u64 && max_b <= 64u64 && max_c <= 8u64 && wire_len <= work.wire.length && sbuf.length >= |ps1|::PS1_CHI_CLUSTER_STATE_WORDS
+        terminates by rem
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |compiler|::CompilerInvocation
+    {
+        let res: |chi_host|::ChiPoolAppendResult8 = |chi_host|::compile_and_append_pool8(
+            host_sess, move pool, @work.wire[0u64..wire_len],
+            @mutable work.code[..], @mutable work.desc[..], @mutable work.flat[..]
+        );
+        let live_ns: u64 = |cli|::elapsed_nanos(t_live0);
+        comp_ns_box[0u64] = comp_ns_box[0u64] +% live_ns;
+        let ap: |chi_host|::ChiPoolAppendStatus = res.status;
+        let next_pool: |chi_host|::ChiClusterPool8 = move res.pool;
+        let next_cov: u64 = match ap.ok {
+            true -> {
+                metas[cid] = meta;
+                _ = |ps1|::console_append_chi_cluster(con, tbl, @meta);
+                _ = |console|::Console::write_stdout_bytes("  Chi Live [C");
+                |cli|::write_u64(cid);
+                _ = |console|::Console::write_stdout_bytes("]: +");
+                |cli|::write_u64(meta.block_count);
+                _ = |console|::Console::write_stdout_bytes(" blocks (");
+                |cli|::write_u64(meta.bytes_written);
+                _ = |console|::Console::write_stdout_bytes(" wire B -> ");
+                |cli|::write_u64(ap.image_bytes);
+                _ = |console|::Console::write_stdout_bytes(" B Mach-O) in ");
+                |cli|::write_fixed2(live_ns / 10_000u64);
+                |console|::Console::write_line(" ms");
+                append_covered_pcs(covered, cov_n, @meta)
+            },
+            false -> cov_n
+        };
+        con.hot_profiler = |mips_t2|::create_hot_profiler();
+        con.profile_hot_pcs = cfg.diag || (next_pool.count < max_c);
+        step_dyn_frames(cfg, con, tbl, sbuf, work, host_sess, covered, next_cov, max_b, max_c, metas, move next_pool, exec_ns_box, comp_ns_box, rem - 1u64)
+    }
+}
+
+public machine run_64_shared_fleet(
+    bios: @[u8],
+    mounted_disc: @[u8],
+    slot: @mutable |workloads|::Ps1SlotMem,
+    sregs: @|ps1|::QuickSaveRegs,
+    sram: @|ps1|::QuickSaveRam,
+    metas: @[|r3000_chi|::R3000aChiClusterMeta; 8],
+    cluster_count: u64,
+    pool: @|chi_host|::ChiClusterPool8,
+    ref_cpu: u64,
+    ref_ram: u64,
+    ref_vram: u64,
+    bf: u64
+) -> bool8
+    requires cluster_count <= 8u64
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost
+{
+    let f_frames: u64 = match bf <= 12u64 { true -> bf, false -> 12u64 };
+    let t0: |time|::Instant = |time|::instant_now();
+    let det_ok: u64 = run_fleet_loop(
+        bios, mounted_disc, slot, sregs, sram, metas, cluster_count, pool, f_frames, 0u64, 0u64, 0u64, 0u64, 0u64
+    );
+    let fleet_ns: u64 = |cli|::elapsed_nanos(t0);
+    let agg_fps: u64 = |cli|::fps_x100(64u64 *% f_frames, fleet_ns);
+    let _rc: u64 = ref_cpu ^ ref_ram ^ ref_vram;
+    _ = |console|::Console::write_stdout_bytes("  64-Fleet : 1 shared W^X CodePlacement x 64 PS1 instances (");
+    |cli|::write_u64(f_frames);
+    _ = |console|::Console::write_stdout_bytes("f each) -> ");
+    |cli|::write_fixed2(agg_fps);
+    _ = |console|::Console::write_stdout_bytes(" agg FPS | Det=");
+    |cli|::write_u64(det_ok);
+    |console|::Console::write_line("/64");
+    det_ok == 64u64
+
+    machine run_fleet_loop(
+        bios: @[u8], mounted_disc: @[u8], slot: @mutable |workloads|::Ps1SlotMem,
+        sregs: @|ps1|::QuickSaveRegs, sram: @|ps1|::QuickSaveRam,
+        metas: @[|r3000_chi|::R3000aChiClusterMeta; 8], cluster_count: u64,
+        pool: @|chi_host|::ChiClusterPool8,
+        f_frames: u64, idx: u64, ok_cnt: u64, r_cpu: u64, r_ram: u64, r_vram: u64
+    ) -> u64
+        requires idx <= 64u64 && cluster_count <= 8u64
+        terminates by 64u64 - idx
+        reaches |vm|::OsPageMemory + |clock|::TimeHost
+    {
+        transition idx < 64u64 {
+            false -> ok_cnt,
+            true -> step_fleet_inst(bios, mounted_disc, slot, sregs, sram, metas, cluster_count, pool, f_frames, idx, ok_cnt, r_cpu, r_ram, r_vram)
+        }
+    }
+
+    machine step_fleet_inst(
+        bios: @[u8], mounted_disc: @[u8], slot: @mutable |workloads|::Ps1SlotMem,
+        sregs: @|ps1|::QuickSaveRegs, sram: @|ps1|::QuickSaveRam,
+        metas: @[|r3000_chi|::R3000aChiClusterMeta; 8], cluster_count: u64,
+        pool: @|chi_host|::ChiClusterPool8,
+        f_frames: u64, idx: u64, ok_cnt: u64, r_cpu: u64, r_ram: u64, r_vram: u64
+    ) -> u64
+        requires idx < 64u64 && cluster_count <= 8u64
+        terminates by 64u64 - idx
+        reaches |vm|::OsPageMemory + |clock|::TimeHost
+    {
+        mutable tbl: |ps1|::Ps1ChiClusterTable = |ps1|::create_ps1_chi_cluster_table();
+        mutable sbuf: [u64; 512];
+        mutable dummy_prof: |mips_t2|::MipsHotProfiler = |mips_t2|::create_hot_profiler();
+        let res: BenchRunResult = run_chi_workload(
+            bios, mounted_disc, slot, sregs, sram, metas, cluster_count, @mutable tbl, @mutable sbuf[..], pool, (idx & 0xFFFFu64) as u32, f_frames, false, @mutable dummy_prof
+        );
+        let nc: u64 = match idx == 0u64 { true -> res.cpu_h, false -> r_cpu };
+        let nr: u64 = match idx == 0u64 { true -> res.ram_h, false -> r_ram };
+        let nv: u64 = match idx == 0u64 { true -> res.vram_h, false -> r_vram };
+        let matched: bool8 = (res.cpu_h == nc) && (res.ram_h == nr) && (res.vram_h == nv);
+        let next_ok: u64 = match matched { true -> ok_cnt +% 1u64, false -> ok_cnt };
+        run_fleet_loop(bios, mounted_disc, slot, sregs, sram, metas, cluster_count, pool, f_frames, idx + 1u64, next_ok, nc, nr, nv)
+    }
+}
