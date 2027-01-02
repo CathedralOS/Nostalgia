@@ -6,6 +6,6 @@ console, use the [runtime datums](../../../consoles/n64/hardware/enclosure/conso
 
 - For the front profile, check the [apron](apron/README.md) and [shoulder](shoulder.omg).
 - For travel and clearance, start with the [switch guides](controls/guides.omg) or [expansion cover](expansion/cover.omg).
-- For the lower shell, compare the [underbody](underbody.omg), [sole](sole.omg) and [sole gauge](sole_gauge.omg).
+- For the lower shell, compare the [underbody](underbody.omg), [sole](sole.omg) and [sole gauge](sole_gauge.omg). Use the [archived lower sections](apron/lower_reference.omg) to check the finished skirt, channel and ledge around each front foot.
 - For a stack height, follow the [fasteners](fastener_stack.omg) and [thermal fit](heat_fit.omg).
 - For openings, follow the [grille](grille.omg), [louvers](louvers.omg) or [rear panel](rear.omg).
