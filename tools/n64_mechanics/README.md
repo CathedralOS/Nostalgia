@@ -143,6 +143,8 @@ At `c39a3d1e` the grey gate missed vertically by +13.93 px with the old heights 
 
 Run `n64_inspect lr-board` for the [unpowered L/R daughterboard](shoulder/README.md). Check its two plated terminations and open contact gap before fitting the web. The same bare board serves both shoulders.
 
+Run `n64_inspect four-lr-wires` for the [open terminals, webs and formed leads](shoulder/README.md#inspect-the-mounted-webs-and-leads) on both shoulders.
+
 Two vertical probes within the clear centre of the D-pad bearing measure the finished rocker and laminate from opposite directions. The proposed resting separation is 0.200 mm. This checks the assembled nominal geometry. The [bearing and switch report](../n64_cad_compile/qualification/joints/README.md) treats manufactured tolerances and the open margin separately.
 
 Run `../inspect/n64_inspect switches` from an empty review directory. This explicit command writes twenty section images and two pairs of parts for bonding trials. The ordinary `all` image set excludes coupon export. Review the [proposed switch stack](../../consoles/n64/hardware/board/controller_reference.md#proposed-switch-stack) before fabricating anything.
