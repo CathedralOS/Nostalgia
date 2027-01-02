@@ -67,6 +67,33 @@ Use `loaded` to inspect the populated console with a seated Game Pak and open do
 
 For an independent camera, `loaded` also writes `alternate.png` using the [800 × 800 view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp). Use the three visible port faces, two cap centres and two cartridge walls at the deck as in the original view. The first registration gave 2.39 px RMS and 3.98 px worst error. Compare the width of the vent row and the two short outlets against the unobstructed grille. The controller in the photograph hides P1. Neither view supplies a calibrated scale for the slot ends.
 
+### Check the switches without fitting to them
+
+Use `loaded` and inspect the four `HOLDOUT` rows. The [landmarks](landmarks.omg)
+use P2–P4 and the two cartridge ends to register each camera once.
+[Fabrica](https://github.com/CathedralOS/Fabrica/blob/43a1526/source/rendering/diagnostics/registration.omg)
+then scores each control in both detents without moving the lens. X is
+positive right and Y positive down. Each pair gives predicted minus observed
+pixels. POWER and RESET centres use nominal heights of 55 and 54 mm. The
+first view also compares the actual scene's highest POWER rib vertices
+against the observation at (805, 282). The second lacks a separate rib reading.
+
+| View | Anchors RMS | Forward POWER | Rear POWER | RESET | Rib forward | Rib rear |
+| --- | ---: | --- | --- | --- | --- | --- |
+| Evan-Amos | 5.02 | −16.14, +9.69 | −7.34, +1.43 | +9.70, −2.08 | −18.56, +10.96 | −9.75, +2.72 |
+| Alternate | 1.09 | −1.09, +4.30 | −1.58, −1.27 | −0.26, +1.27 | — | — |
+
+Compare `heldout.png` and `heldout-alternate.png` to the two sources with
+the unpowered slider at the rear. This stop is closer in both views. Inspect
+the opposite horizontal offsets of the controls in the first view, along
+with the outer corners and slot ends. The inferred distance changes from
+1415 to 1774 mm in that view when excluding the two switches. Lighting,
+uncertain heights, placement and camera assumptions still affect the result.
+Keep using [independent sections](../n64_cad_compile/console/controls/README.md#opening-registration)
+for dimensions. Use the seven-point views above to reproduce earlier comparisons.
+
+### Inspect the pair
+
 Run `pair` for the [two products in that same photograph](landmarks.omg). The seven console observations fix the camera. Settle the populated controller on its lower shell and solve only for its translation on the desk and yaw from eight button centres. Keep both devices at assembly scale. This view omits the flexible lead and plug. Use `connected` for the workbench harness and P1 inserted. Report samples of both boards before any reduction. The same commands support `four-` and `trace-` prefixes.
 
 Keep all three grip ends out of both fits. Compare the bottom silhouette of the plastic with the observed tangencies, excluding the shadow. The inspection projects shell vertices before clipping, so tips outside the image still report a displacement. For the #922 shell, the button RMS is 8.29 px and the left, centre and right vertical errors are +30.23, +28.57 and +15.37 px. Two tips extend below the photograph. Pixel observations, perspective, button heights and the support pose all contribute uncertainty. These residuals cannot serve as machining dimensions.
