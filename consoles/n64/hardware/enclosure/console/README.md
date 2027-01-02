@@ -21,7 +21,7 @@ The [material proposal](n64_console_details.omg) uses a single graphite ABS pigm
 | Game Pak | [cartridge.omg](../../board/layout/cartridge.omg), [nus01_board.omg](../peripherals/nus01_board.omg), [nus01_shield.omg](../peripherals/nus01_shield.omg), [n64_cartridge_mesh.omg](../peripherals/n64_cartridge_mesh.omg) | Board, guide, RF sheets and [two case halves](../../../../../tools/n64_cad_compile/cartridge/README.md) |
 | Game Pak guide and dust doors | [cartridge_guide.omg](../../../../../tools/n64_cad_compile/console/cartridge_guide.omg), [nus01_door.omg](../peripherals/nus01_door.omg) | Stepped nest on J1, through pins and hinged leaves |
 
-The board origin is its front-left corner. Convert micrometres to console millimetres with X = (board X − 109000) / 1000 and Z = (72500 − board Y) / 1000. Y points up. The board fits in a 218 × 145 × 1.6 mm envelope and rests at Y = 15.2. Two [rear cutbacks](../../board/nus_fabrica_pcb.omg) stop at Z = −52.50 and −64.50 under the connectors. Scene vertices use centimetres. The compiler emits millimetre solids and the viewer scales them once.
+The board origin is its front-left corner. Convert micrometres to console millimetres with X = (board X − 109000) / 1000 and Z = (72500 − board Y) / 1000. Y points up. The board fits in a 218 × 137 × 1.6 mm envelope and rests at Y = 15.2. The [stepped rear edge](../../board/nus_fabrica_pcb.omg) stops at Z = −52.50 and −64.50 under the connectors. Hold the front at Z = 72.50 when changing the depth. Scene vertices use centimetres. The compiler emits millimetre solids and the viewer scales them once.
 
 ## Mounting design
 
@@ -278,7 +278,7 @@ Shorter roof slots reduce nominal projected open area from about 1,000 to 714 mm
 
 ### Board scale and evidence
 
-The authored board is a 218 × 145 mm design. The independent [OpeN64 revision 03 layout](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.kicad_pcb) has Edge.Cuts extrema X = 58.68 to 217.61, Y = 31.14 to 157.47 mm. Its 158.93 × 126.33 mm envelope is 59.07 mm narrower and 18.67 mm shorter. The [drill and interface comparison](../../board/motherboard_reference.md) checks these units against cartridge pitch, Joybus spacing and the hole pattern. Neither file establishes factory CPU-04 dimensions. Verify a single board revision, including its connector axes, shield tabs and fastener stack, before attempting a donor fit or manufacturing release.
+The authored board is a 218 × 137 mm design. The independent [OpeN64 revision 03 layout](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/OpeN64/OpeN64.kicad_pcb) has Edge.Cuts extrema X = 58.68 to 217.61, Y = 31.14 to 157.47 mm. Its 158.93 × 126.33 mm envelope is 59.07 mm narrower and 10.67 mm shorter. The [drill and interface comparison](../../board/motherboard_reference.md) checks these units against cartridge pitch, Joybus spacing and the hole pattern. Neither file establishes factory CPU-04 dimensions. Verify a single board revision, including its connector axes, shield tabs and fastener stack, before attempting a donor fit or manufacturing release.
 
 ### Game Pak assumptions
 

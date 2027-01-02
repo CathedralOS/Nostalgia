@@ -122,7 +122,7 @@ do
 done
 ```
 
-Expect 218 × 145 × 1.60 with 14 nonplated holes on the motherboard and 96 × 56 × 1.20 with two on the cartridge. The [workbench](../../apps/workbench/nus001/README.md) uses reduced electrical designs. Do not order its simulated circuits.
+Expect 218 × 137 × 1.60 with 14 nonplated holes on the motherboard and 96 × 56 × 1.20 with two on the cartridge. The [workbench](../../apps/workbench/nus001/README.md) uses reduced electrical designs. Do not order its simulated circuits.
 
 ## Qualification still required
 
