@@ -4,9 +4,9 @@ The [controller compiler](../../controller_compile.omg) calls [loft.replace](lof
 
 | File | Edit here |
 | --- | --- |
-| [guides.omg](guides.omg) | Plan curves of the raised crown and its rolled edge. The intermediate guide distributes sections across the control face. |
+| [guides.omg](guides.omg) | Crest, landing, grip knuckle and [lip setback](registration.md#keep-the-ledge-and-its-cutter-registered). The intermediate guide distributes sections across the control face. |
 | [survey.omg](survey.omg) | Crown heights, central spine and the [horizontal sections through both arches](#shape-the-two-front-arches). |
-| [section.omg](section.omg) | Profile joins, grip knuckles, landing and cavity section constraints. |
+| [section.omg](section.omg) | Profile joins, landing and cavity section constraints. |
 | [Registration and ledge sections](registration.md) | Separate archival pose from physical terrace shape and reproduce the finished `WING_LEDGE` tests. |
 | [Paired upper](../upper_cage.omg) and [lower](../lower_cage.omg) cages | Grip widths, wing cutbacks, center stem, rear shoulders and common plan sections at the parting rim. |
 | [form.omg](form.omg) | Stock for the three recessed controls and [grip core taper](#grip-tooling-and-stock). |
@@ -218,7 +218,7 @@ tangents. Keep the five rows separately editable. A control point is an
 input to subdivision. The first upper row is removed when this deck is
 installed, but still sets the retained tangent. Moving only the common
 rim left a fold under the crown. Fit the side and rear stations with the
-[crest, landing](guides.omg) and [knuckle](section.omg), then inspect the
+[crest, landing](guides.omg) and [knuckle](guides.omg), then inspect the
 cavity over the same interval. At the tightest turn the cavity needs a
 direct return to the tangent ring. Delaying the blend into the knuckle
 keeps those sections ordered.
@@ -366,7 +366,7 @@ Subtract its height from both flank heights, on both hands. Compare the
 rounded to 0.01 mm. Revision `9d7b774b` fails the new check at the two
 stations above. Keep registration and seating independent of this fit.
 
-[The revised meridians](section.omg) raise the inner and outer knuckles
+[The revised meridians](guides.omg) raise the inner and outer knuckles
 on the cover and cavity. Adjust the cubic end slopes through the palm.
 [The exterior strips](loft.omg) take three intermediate samples of the
 same curve on each of meridians 29 through 55. Terminate each narrow
@@ -994,11 +994,12 @@ is near Z = −0.28 mm and Y = 24.18 mm. The finished wall must reach
 the nearby probe at Z = −0.85 mm on each side. This detects a missing
 landing even if a silhouette and the exposed deck appear continuous.
 
-`GRIP_PARTING_OK` requires [17 paired rays](../feature_checks.omg) through
+`GRIP_PARTING_OK` requires [19 paired rays](../feature_checks.omg) through
 the exterior step after Boolean operations and mesh cleanup. Compare
-the midpoint of the physical air gap to the nominal archived upper
+the midpoint of the physical air gap to the nominal reference
 height within 0.65 mm and the measured separation to the design clearance
-within 0.01 mm. These are design checks. They cannot establish mold
+within 0.01 mm. The two [distal shoulder probes](../shoulder/README.md#parting-along-the-grip)
+use both archived lips. These are design checks. They cannot establish mold
 shrinkage or part tolerance. For a negative control use both cages and
 the unblended inverse distance field from `74f2f884`. The projected tip
 lengths alone miss the seam error. Inspect shoulder and arch tangents
@@ -1008,7 +1009,7 @@ in the oblique and side views too.
 
 A palm fit can still leave an overfilled root. At X = 45.5 and Z = −2.5 the first depth fit put the lower surface 9.51 mm too far down. Its original 12 palm measurements and 17 joint rays all passed. Probe the underside separately with [the independent lower STL review](../../review/README.md#inspect-the-grip-roots). The [measurements](../../qualification/shape/roots.omg) refer to the stored archive, with the 2.436 mm overlap and the 0.180 mm joint gap removed. The largest remaining vertical errors occur on the steep flanks. No scale, camera pose or per-grip offsets are fitted in the review.
 
-The [lower control net](../lower_cage.omg) needs separate rows for the rising floor, inside flank and tangent guide. Adjust the rows straddling the turn together. Bring the outside of the common rim and the two tangent rows inward at the wing, retaining the joint immediately next to the arch. The [knuckle](section.omg) follows this change up to the end of the web. Moving the crest forward at the same time formed a 65.8° turn in one trial. Another change left two unresolved faces where the first screw post entered the cover. Use the printed `WING_RETURN` and `SURFACE_SCREEN` locations to find both errors on the actual solids.
+The [lower control net](../lower_cage.omg) needs separate rows for the rising floor, inside flank and tangent guide. Adjust the rows straddling the turn together. Bring the outside of the common rim and the two tangent rows inward at the wing, retaining the joint immediately next to the arch. The [knuckle](guides.omg) follows this change up to the end of the web. Moving the crest forward at the same time formed a 65.8° turn in one trial. Another change left two unresolved faces where the first screw post entered the cover. Use the printed `WING_RETURN` and `SURFACE_SCREEN` locations to find both errors on the actual solids.
 
 The combined fit brings 234 underside readings from 4.735 mm RMS to 0.826 mm. Peak vertical error falls from 9.513 to 1.803 mm. The close fit shares some of the measured stations, so these are regression statistics. An intermediate trial reached 0.821 mm RMS but formed a 38.7° crease. Moving the support profile toward the front also made the controller balance on a screw recess. Check the contacts and fit the accessory on the desk before accepting any change in these sections.
 

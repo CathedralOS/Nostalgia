@@ -157,6 +157,46 @@ is 1.96 mm on both shells. Oblique rays can intersect the fastener
 stock. Keep the independent wall, draft and non-neighbor checks
 before considering manufacture.
 
+## Keep the ledge and its cutter registered
+
+Use the [paired section review](../../review/README.md#compare-an-assembled-shell-to-a-registered-archive)
+on the two finished STLs before changing the rear of the deck. The
+[guides](guides.omg) now hold the knuckle and the plan setback alongside
+the crest and landing. A single interpolated setback locates both ends
+of the outside roll relative to the cavity datum. It reaches −0.64 mm
+at stations 32–33, +0.14 mm at 48–50 and −0.06 mm at 56, then runs
+out before the centre grip. Keep the [surface builder](section.omg)
+responsible for constructing the spans. Moving the cutter with the roll
+changes the material left at the control guides.
+
+Compare with [the previous profiles](https://github.com/CathedralOS/Nostalgia/tree/32fc1aeb/tools/n64_cad_compile/controller/deck).
+The common height RMS at |X| = 56 fell from 0.277 to 0.066 mm.
+At 68 mm it fell from 0.252 to 0.133 mm. An intermediate fit reduced
+the RMS at 48 mm to 0.435 but drove the rise at X = ±44 to 0.220 mm.
+The allowed rise is 0.150. Changing the landing and knuckle together
+gave 0.143 mm rise, 0.165 mm depth and 0.482 mm RMS at 48 mm.
+The steepest measured return is still 34.496°. Check the inner wings
+in the [face and joint cameras](../../../n64_mechanics/README.md).
+
+For an interleaved review, hold out |X| = 48.4…62.4 every 2 mm at
+Z = −13.7…+2.3 every mm. Take the highest Y after registration of each
+half. The 136 pairs give the following RMS errors in mm. For the two
+fall columns, find each profile's largest fall over the specified
+distance after averaging the two sides. Compare the two peak falls.
+
+| Shell | Common | Differential | Pooled | 1 mm fall | 3 mm fall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 0.261 | 0.212 | 0.336 | 0.182 | 0.286 |
+| Revised | 0.113 | 0.212 | 0.240 | 0.110 | 0.125 |
+
+The left and right source heights disagree by 1.619 mm at |X| = 50.4,
+Z = −4.7. The common improvement does not transfer equally to both
+sides. At |X| = 48, Z = 2 the right-hand height still differs by
+2.688 mm. The closest triangle there is 0.930 mm away across the arch.
+These are interpolation checks against one archive. The physical
+dimensions, the steep flank and the tooling failures in the
+[qualification report](../../qualification/README.md) remain open.
+
 ## Following the split through both finger arches
 
 At the parting cut, straight spans between the original meridians
