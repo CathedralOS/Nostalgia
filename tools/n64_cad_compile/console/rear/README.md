@@ -11,6 +11,10 @@
 | Check an insertion | [Solid checks](fit.omg), [contact stock](../../../../consoles/n64/hardware/enclosure/console/rear_contacts.omg), [runtime registration](../../../../consoles/n64/hardware/enclosure/console/rear_io.omg) |
 | Regenerate or export | [Compiler and manifest](../../README.md#regenerate-and-inspect) |
 
+## Rounded web
+
+The bay and cavity cutters use concentric R2.60 and R4.80 quarter circles, each with the same ten intervals. The 9° steps keep the larger arc's chord error at 0.0148 mm and the web between matching flats at 2.1932 mm, before intersections with other features. The narrower R1.10 jack corners share the 0.015 mm chord budget. Earlier five-sector core rounds changed direction by 18° across long strips above the power tray. Check these surfaces on both shell halves after regeneration.
+
 ## Inspect the fit
 
 Use `n64_cad_compile console` and inspect the `REAR AV`, `REAR PSU` and `BRICK` lines. All positions are in assembly mm. Translate toward +Z for insertion. The case checks sample the two laps, through windows, panel stock, ten ribs, adjacent channels and both sill ramps after the shell is finished.
