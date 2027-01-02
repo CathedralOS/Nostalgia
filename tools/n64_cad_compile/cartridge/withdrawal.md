@@ -53,8 +53,8 @@ Translate the first post in XZ by (0, 0), (40, 0), (40, 32), (86, 0) and (128, 3
 
 Repeat the same comparison with the [revised guide and leaf](../../../consoles/n64/hardware/enclosure/console/README.md#bearing-clearances-at-assembly-limits).
 Replace the guide STL with the 1,104 triangle version whose hash begins
-`bc9c1c0bf17e43a2`. The 136 triangle leaf STL begins
-`11ebe742edd10395`. At both X stations the walls stay 2.00 thick at
+`bc9c1c0bf17e43a2`. The R47 leaf STL begins
+`11ebe742edd10395`. The [section-driven leaf](../../../consoles/n64/hardware/enclosure/console/README.md#from-a-section-to-a-moving-part) begins `53d3a929cb18ba29`. Both use 136 triangles and the same planar tip. At both X stations the walls stay 2.00 thick at
 Y 37.928–37.977 in the seated sweep, 30.528–30.577 at the front label
 handoff and 32.528–32.577 at the rear. These use the nominal pivot
 height with ±0.245 lateral movement applied to the profile.
