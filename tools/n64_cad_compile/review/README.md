@@ -15,6 +15,7 @@ omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.
 build/trace/n64_deck_trace --grille build/n64_cad_top.stl
 build/trace/n64_deck_trace --rims build/n64_cad_top.stl
 build/trace/n64_deck_trace --shelf build/n64_cad_top.stl
+build/trace/n64_deck_trace --rear-roll build/n64_cad_top.stl
 ```
 
 For each [archive reading](../console/grille_reference.omg), the first
@@ -27,8 +28,19 @@ The [measurements](../../../consoles/n64/hardware/enclosure/console/README.md)
 give nine estimates per side. Both include the central outlet. The last
 outer outlet on each side lacks a reliable archive endpoint. The compiler
 checks all nineteen apertures against the drawing, gauges their clearance
-and inspects the remaining webs, turns and stock separately. Use the other
-two commands for control rims and the front shelf.
+and inspects the remaining webs, turns and stock separately. Use `--rims` for the
+control openings and `--shelf` for the front shelf. Use `--rear-roll` to
+measure the [40 rear witnesses](../console/rear/README.md#roll-over-the-rear-corners)
+and [72 wall patches](../console/rear/README.md#rear-saddle) on the full STL.
+Keep `REAR_ROLL` in the compiler log for angular
+coverage on paired edges.
+
+Run `n64_deck_trace --chute build/n64_cad_top.stl` for the
+[cartridge opening](../cartridge/opening.omg). It reports the minimum
+error shared by the two archives before inspecting the shell. The full
+comparison returns nonzero on either failed group, missing observations
+or [incompatible references](../../../consoles/n64/hardware/enclosure/console/README.md#game-pak-assumptions).
+Replaying both the prior and revised STL exposes opposite failures.
 
 ## Compare an assembled shell to a registered archive
 
@@ -174,7 +186,7 @@ or frame selection based on test results is permitted.
 Pinned r2 and r5 controls already use the drawing frame, including
 when supplied as candidates. Candidate limits still apply. Use
 `--drawing-form upper.stl` or `--drawing-roots lower.stl` for other
-pre-registration archives. The console commands `--rims` and `--shelf`
+pre-registration archives. The console commands `--grille`, `--rims`, `--shelf` and `--rear-roll`
 do not apply the controller transform.
 
 ## Inspect the grip roots
