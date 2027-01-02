@@ -279,3 +279,58 @@ toward −Z and measure the distance along assembly Y from the highest
 lower surface to the lowest upper surface. All 522 samples on these
 STLs give 0.180 mm to three decimals. This checks the nominal cut.
 It says nothing about shrinkage or required production tolerances.
+
+### Refining the split outline
+
+Use [Fabrica section guides](https://github.com/CathedralOS/Fabrica/tree/c2b849a/source/geometry/solid_kernel/sections)
+and [local section samples](https://github.com/CathedralOS/Fabrica/tree/c2b849a/source/design/process).
+Run `n64_cad_compile qualify` and select features 54 and 55 in
+`build/qualification.json`. The first run returned 617 verdicts, retaining
+the existing 26 failures and 88 unknowns. In the matched arch views the
+seam turns more gradually. The silhouette below the seam still contains
+long straight segments. This operation leaves the lower return alone.
+
+The [lip refinement](tips.omg) acts on the exposed master after
+forming the two mating tools and the cavity. An earlier trial refined
+the offset source as well. It increased projected blocked pair area
+from 46.0749 to 47.4185 mm² upper and 109.5486 to 109.9145 mm² lower.
+One new strip near |X| = 48.63, Z = 0.128 mm carried a 0.0504 mm
+overhang across the 0.70 mm lap. These are finished assembly
+coordinates. The strip width is along the (−1, +1) direction
+in |X|, Z on the +Y draw projection.
+
+For chords crossing the web, require normal projection of both ends
+within 0.25 mm of the rim land. Preserve their mean signed departure
+from the land when computing a midpoint. Split for a correction above
+0.05 mm or a correction over half the chord steeper than 2.5°.
+Limit displacement by the MJF PA12 reserve at the 1.200 mm outer lip,
+0.0488 mm. This limits the design step and does not guarantee the
+finished wall. An uncapped trial retaining the original offset tools
+failed the localized PA12 screen on both lower lips.
+
+On these paired STLs, 14 new master vertices change triangle counts
+from 32638 / 26358 to 32688 / 26386. The 522 nominal gaps remain
+0.180 mm. Plan turns at |X| = 47.1 mm fall from 17.861° and 17.613°
+to 14.031° and 14.229°. Elevation maxima change from 7.257° / 9.066°
+to 6.600° / 9.126°. On the upper split outline from 45.0 through
+48.5 mm in 0.1 mm steps, RMS axial Z difference to the same side
+of the archive drops from 0.549 to 0.513 mm left and 0.845 to
+0.818 mm right. The right peak remains 1.252 mm. Fixed-X rays
+near a tangent are especially sensitive to registration error.
+
+The [local wall survey](../../qualification/joints/films.omg)
+applies checks 4260 and 4261 to the two arches of each final shell.
+Select faces by centroid, 19.5 ≤ |X| ≤ 52, 13 ≤ Y ≤ 26 and
+−9 ≤ Z ≤ 11 mm in assembly coordinates. Cast from the centroid
+and six points near the corners and edge midpoints, each inset
+by a barycentric weight of 0.02. Search the first 12 mm, accepting
+opposed exits within 30° of the face normal. Report coverage
+and the smallest observed PA12 lower bound on each side.
+
+Replaying those checks on the exported meshes found 0.983626 and
+0.991712 mm on the uncapped lower. With the cap, lower minima are
+1.007115 and 1.006534 mm on 3225 and 3237 accepted probes. The
+corresponding upper values are 1.089412 and 1.072269 mm. The worst
+remaining margin to 1 mm is only 0.006534 mm. These are samples
+under an assumed process window. Projected blocked pair area remains
+45.9904 and 109.5365 mm². Straight-pull tooling remains unresolved.

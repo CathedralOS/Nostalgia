@@ -41,6 +41,7 @@ build/n64-compiler/n64_cad_compile verify
 | Trace the whole PCB outline | [perimeter.omg](joints/perimeter.omg) | Every edge through the stock band, including rotation and part tolerances |
 | Bound moving surface clearance | [rocking.omg](joints/rocking.omg) | D-pad sweep with free and coupled plunge |
 | Follow a hinged shoulder | [Paddle, sockets and motion](../controller/shoulder/README.md), [evidence](joints/shoulder.omg) | Whole-stroke shell and bare-board separation, sampled bearing material, axial overlap and assumed wear, switch plate insertion, J3/J4 leads and local wall sections |
+| Inspect the shoulder walls and arch lips | [Local sections](joints/films.omg) and [split outline](../controller/deck/registration.md#refining-the-split-outline) | 4228–4229 and 4260–4261 share a spatial index on each finished shell |
 | Inspect seats and travel | [assembly.omg](joints/assembly.omg) | All seven screws, pilot, radial paths, H1/H6, rocker to contact plane |
 | Inspect the screw wall | [web.omg](joints/web.omg) | Three bearing sections, mouths at axes 6 and 7, common seat widths and mean pressure |
 | Compare processes | [process.omg](process.omg) | PA12 printing, ABS tooling, locator pitch and load assumptions |
@@ -74,6 +75,7 @@ build/n64-compiler/n64_cad_compile verify
 | 45, 46 | Z signal and return wire paths |
 | 50–52 | Recessed badge seat, wordmark and C inscription |
 | 53 | Stepped parting joint |
+| 54–55 | Left and right arch lips on each finished shell. 4260 gives the sampled lower bound. 4261 checks usable measurements and unambiguous rays. A successful probe set can include misses and grazing exits. |
 | 54–56 | Rear identification field, raised wordmark and model code |
 | Checks 5192–5195 | [Lower support stock, registration reserve, underside clearance and Z wire paths](joints/backing.omg) |
 | Checks 5201–5204 | [Front](../controller/controls/legends.omg) and [rear](../controller/controls/rear_legend.omg) stamp width, first backing exit and supplier resolution |
