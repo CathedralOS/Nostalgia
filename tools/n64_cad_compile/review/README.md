@@ -4,6 +4,25 @@
 
 The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
 
+## Register archived shells against the controller board
+
+This read-only mode uses the [archived FCAD reductions](../controller/README.md#face-and-grip-reference) and the [drill datums](../../../consoles/n64/hardware/board/controller_profile.omg). It does not load a current generated part. Use a checkout with the history of `ee3d767e`. Keep each file as a single base64 string without whitespace. The driver checks SHA-256 before decoding each file.
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+dir=$(mktemp -d)
+for half in upper lower
+do
+  git show "ee3d767e:consoles/n64/hardware/enclosure/assets/n64_ctrl_${half}_asset.omg" |
+    sed -n 's/^    "\([A-Za-z0-9+\/=]*\)"$/\1/p' | tr -d '\n' > "$dir/$half.b64"
+done
+status=0
+build/trace/n64_deck_trace --datums "$dir/upper.b64" "$dir/lower.b64" || status=$?
+test "$status" -eq 1
+```
+
+The current archive is a negative control. Exit 1 means incomplete evidence for a secondary fit. Missing, swapped, edited or extra inputs and a missing primary registration exit 2. Exit 0 would establish coverage only. [Registration](registration.omg) prints the raw post fit first, then independent features in mechanical X,Y,Z. The two drift terms are millimetres per metre of Y. See [the registration study](../controller/deck/registration.md#check-the-mechanical-frame) for limits, feature order and rejected evidence.
+
 ## Inspect the grip roots
 
 ```sh

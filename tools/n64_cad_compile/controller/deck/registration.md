@@ -36,8 +36,8 @@ Y =  0.026192    x + 0.992124    y − 0.122487    z + 0.55
 Z =  0.009484130 x + 0.122277070 y + 0.992450688 z − 4.803278
 ```
 
-The +0.55 mm Y translation approximately places the rear posts at
-the board surface. It remains uncertain. Rotating the cover alone
+The +0.55 mm Y translation fixes a provisional origin near the rear
+posts. It does not establish the board seating height. Rotating the cover alone
 would displace the rear of the shell by several millimetres and
 break the mating assumptions for the PCB, grip joint and cord.
 A mechanical redesign would require simultaneous measurements of
@@ -50,6 +50,29 @@ tilt and preserves the previous [crown Z registration](README.md)
 and [wing height allowance](README.md#transverse-camber-between-the-knuckles).
 Use this same rigid transform for all the archive sections below.
 Leave the built part in its native coordinates.
+
+## Check the mechanical frame
+
+Reproduce the [independent survey](../../review/README.md#register-archived-shells-against-the-controller-board) before using these poses. The historical fit above accepted connected components. The [new extraction](../../review/centers.omg) uses [Fabrica section loops, axis fitting and rigid registration](https://github.com/CathedralOS/Fabrica/tree/64ec6cf/source/design/datum). It requires a unique mutual endpoint match within 0.000001 mm at both ends of every edge in a loop. Unused edges across the whole part are reported for every survey. They cannot supply missing contour evidence. Component matching is limited to the specified size and proximity windows. The target windows limit which holes the survey can discover.
+
+* POST uses 104 raw Y cuts from −16.13 to 35.37 mm at 0.50 mm pitch. The same seven windows return 29, 28, 36, 36, 34, 12 and 20 sections. Require 5 mm span per post. The common slopes are 0.026707 and −0.123073 with 0.039 mm radial RMS and 0.205 mm peak. Project only the last two mean points against H1 and H6. The measured pitch is 70.020 mm and the drill pitch is 69.950 mm. Leave the 0.035 mm residual at each anchor. Keep the provisional +0.55 mm for comparisons in this survey.
+* PIN uses 135 cuts from Y 23.173 to 36.573 mm in 0.10 mm steps. Hold out the six small pins and both large J1 registration features. Find unique section centres within 1 mm of the projected holes, with widths in [1.4, 2.5) or [3.3, 4.9) mm respectively. As for POST and SUPPORT, reject absolute differences in width and depth of 0.4 mm or more. Require 2 mm span on each pin. The 540 centre samples give residual slopes of +0.001972 and −0.002380 relative to the post frame, with 0.053 mm RMS about their own tracks. The larger residuals against actual hole locations below matter for assembly.
+
+| Holdout | H2 | H3 | H4 | H5 | H7 | H8 | J1 left | J1 right |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Radial offset in mm | 0.193 | 0.161 | 0.082 | 0.107 | 0.247 | 0.376 | 0.128 | 0.115 |
+
+For example, a 2.2 mm hole cannot accept a circular pin larger than 1.448 mm at the measured H8 offset without interference. The archive is too coarse to certify diameters or clearances. The current design locates from the lower shell at H2 and H7. The archive features descend from the upper.
+
+For SUPPORT, first shift only the archived lower by −2.616 mm in raw Y to account for its stored separation. Apply the upper registration unchanged. Use 89 cuts from Y 19.073 to 27.873 mm at 0.10 mm pitch. Accept centres within 1 mm of the switch datums and widths in [5.5, 6.35) mm, or [18, 20) mm at the D-pad. Require 4 mm span on every track. The fit fails even with 349 observations. The last row below is a separate maximum over actual vertices within 3.5 mm in plan, or 10.4 mm at the D-pad. START contributes only to this last measurement.
+
+| Lower | A | B | C-up | C-down | C-left | C-right | D-pad | START |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sections | 57 | 54 | 38 | 71 | 53 | 62 | 14 | — |
+| Span in mm | 5.6 | 5.3 | **3.7** | 7.0 | 5.2 | 6.1 | **1.3** | — |
+| Local peak Y in mm | 27.533 | 27.511 | 27.111 | 27.197 | 27.482 | 27.175 | 27.482 | 27.336 |
+
+The peaks span 0.422 mm and give an experimental seating range. A trial board underside of Y = 27.2 maps to the current 22.4 mm by shifting both shells −4.8 mm in mechanical Y. Some peaks would intrude by 0.33 mm. Keep the raw residuals. The actual bearing plane under preload and switch stack heights still need independent measurement.
 
 ## Check the actual ledge
 
