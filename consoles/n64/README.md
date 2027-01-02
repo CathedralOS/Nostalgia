@@ -16,6 +16,13 @@ and lift count still match. Each batch checks PI timing and reads a
 fresh sample. The path expires on return, including a read watch or
 early exit, and adds nothing to snapshots.
 
+Both Tier 2 entry points in [console.omg](core/console.omg) use
+`run_tier2_frame`. [Pack dispatch](core/tier2_host.omg) differs between
+the host callback and the build-selected provider. On a miss, the same
+remaining grant goes to Tier 1, then to a single bus step if necessary.
+Each batch runs at most 256 instructions before synchronizing the devices
+and checking for a frame, Transfer Pak request, GPU flush or read watch.
+
 ## VR4300 Chi execution
 
 Start at the [core console](core/console.omg). The host invokes the
