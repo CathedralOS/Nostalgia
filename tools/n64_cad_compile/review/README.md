@@ -4,6 +4,16 @@
 
 The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. For controller inspections use the local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
 
+## Check the four split port openings
+
+Build the driver as below. Pass the upper and lower case in assembly coordinates, in that order.
+
+```sh
+build/trace/n64_deck_trace --ports build/n64_cad_top.stl build/n64_cad_bot.stl
+```
+
+The [port survey](../joybus/aperture.omg) samples the rim of each opening on both finished parts. Inspect the fit to the socket and the errors at the original [measurement stations](../joybus/README.md#register-a-split-opening). Compare the complete converted opening and the reduced exterior separately. The source line reports any mutually incompatible station readings. Exit 0 requires both comparisons for every opening. Exit 1 means a comparison failed. Exit 2 indicates an unreadable, incomplete or missing survey. An assembly can pass the stock and clearance checks and still return 1 here.
+
 ## Inspect the console grille on an exported STL
 
 Run these checks from the Nostalgia root with the upper shell in assembly

@@ -2,7 +2,7 @@
 
 [Console datums](../console/nus001_datums.omg) · [Board interface](joybus_board.omg) · [CAD and verification](../../../../../tools/n64_cad_compile/joybus/README.md) · [Installed assets](../assets/joybus/)
 
-Use millimetres and the assembled NUS-001 frame. Local +Z points out along a port's cable. The four port axes at Y = 31.40 follow the footprint centres in X. Their yaws are −5°, −2.8°, +2.8° and +5° from left to right. The case cutters, sockets, plug tests and P1 cable use these same axes.
+Use millimetres and the assembled NUS-001 frame. Local +Z points out along a port's cable. The four port axes at Y = 29.67 follow the footprint centres at X = −64, −36, 36 and 64. Their yaws are −5°, −2.8°, +2.8° and +5° from left to right. The case cutters, sockets, plug tests and P1 cable use these same axes.
 
 ## Evidence and limits
 
@@ -19,7 +19,7 @@ Measure Y from the pin axis. In the loopj STEP, circle #155 has R8.555 with cent
 
 The 0.15 × 45° carrier bevel leaves a nominal 0.35 land below each Ø3.52 bore on the face, increasing to 0.50 behind it. Verify that thin edge with the chosen process. The carrier and plug floor follow the STEP depth stack with 1.00 axial clearance in the seated pair. The earlier 3.05 carrier setback left only 0.40 of insulation ahead of the pins.
 
-The aftermarket R9.825 exterior (#157) ends at Y = −5.67, above the identification marks on our paired housings. The proposed 21.60 wide bezel has tangent R7.50 sides and an R19 lower arc. Its low point remains at −8.60. This removes the 5.20 wide flat while retaining stop support, the case shoulder and the same case cut. The round recesses have approximately the area of the earlier 1.44 × 0.68 bounding rectangle. At 142 pixels across the bezel these project to about 7 pixels on both axes instead of 9 × 4 before perspective. The rim radii, bevel and pockets are design choices pending donor measurements.
+The aftermarket R9.825 exterior (#157) ends at Y = −5.67, above the identification marks on our paired housings. For the four [paired case openings](../../../../../tools/n64_cad_compile/joybus/README.md#register-a-split-opening), use a Ø21.60 bezel with three stations on the 0.60 rim break. Concentric Ø22.60 cuts through both shells give 0.50 radial play. The mating D and the round outside are different features. The former R7.50 sides and R19 base raised the lower edge by 2.20 mm. Each circular identification pocket is 1.12 across and 0.48 deep. Its centre lies at Y = −7.50. The bezel, relief and pockets remain proposals pending physical measurements.
 
 ## Proposed assembly
 
