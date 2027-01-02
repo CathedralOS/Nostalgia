@@ -26,6 +26,24 @@ Use `n64_cad_compile console` and inspect the `REAR AV`, `REAR PSU` and `BRICK` 
 
 Fabrica checks continuous translation over the last 48 mm against the shell for the plug bodies, 40 mm for tray and closure and 4 mm against each jack. The power test uses all six turned insulating barrels in their installed frame. It checks the carrier seat and wall clearance, board-edge envelope, socket travel and that the blades cannot engage at the reversed stop. It also demands actual interference of both reversed plug bodies. A straight rear view can hide the open slot behind a partial stop. The compiler checks 21 sections across the mouth at each of Z −53.30, −52.60 and −51.30. Inspect the missing-floor case from above with the camera directed toward (−70.84, 21.20, −56.50) from (0.10, 0.14, −1.00) and (0.40, 0.41, −1.00) using a 46 mm horizontal span. The camera views are additional evidence. Review the empty rear, side and loaded hardware in [the inspector](../../../n64_mechanics/README.md).
 
+## Seat the guide between the rear jacks
+
+The [lower receiver](../../cartridge/seating.md#installed-trial) puts
+the guide below the tops of both board anchors. Their footprints and
+the two plug cavities stay fixed. The [paired cuts](guide_fit.omg)
+leave 0.35 mm between the guide and the housings. On the power side
+relieve the underside to Y 27.55 outboard of X −58.99 and behind
+Z −37.035. On the A/V side use X 58.15 and Z −37.145. Leave 0.80
+between that cut and the inside wall at X 57.35.
+
+The first A/V insert prevents cutting the full overlap from the guide.
+Lower the inboard end of the anchor to Y 23.75 back to Z −47.75,
+leaving the full height from X 58.50. The nearest insert begins at
+X 58.92, just 0.42 away. Check that remaining wall, fill and retention
+on a real moulding. [Socket sections](fit.omg) and [rail sections](../cartridge_guide.omg)
+sample the finished parts 0.05 either side of the cuts to catch removal
+of excess stock as well as missing cuts.
+
 ## Evidence
 
 Use the [archived lower case](https://github.com/CathedralOS/Nostalgia/blob/ee3d767e/consoles/n64/hardware/enclosure/assets/n64_console_bottom_asset.omg) as a secondary lateral reference. Rearward sections through the old recesses support roughly 111 mm across the power bay and 40 mm across A/V. The former shallow depth conflicted with a complete insert.
