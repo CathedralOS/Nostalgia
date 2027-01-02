@@ -6,6 +6,7 @@ Start with the [console assembly notes](console/README.md) and the [controller n
 |---|---|
 | [n64_primitives.omg](n64_primitives.omg) | Live scene capacities, `N64MeshPool` buffers and primitive helpers |
 | [mesh_capacity.omg](mesh_capacity.omg) | Decoded FCAD, controller clamshell, console print plate and binary STL storage |
+| [Solid placement](peripherals/n64_plug_solid.omg) | `ingest_solid_to_scene_framed` indexes exact per-corner position, normal and UV data in the plate scratch before placing each rigid part. Reserve three index words per plate vertex so the scene never has to stage unshared corners for these parts. |
 | `n64_mesh.omg` | Top-level N64 studio assembly (console + internals + controller + cart + PVM CRT + cables) |
 | [visibility.omg](visibility.omg) | Workbench unit filters by joint ancestry, after resolving the assembly pose |
 | [print_panel.omg](print_panel.omg) | Registration and meshing of the Game Pak artwork and console underside labels. [PrintStockTests](../manufacturing/print_test.omg) checks each source run, its colour and the total area in square micrometres. |
