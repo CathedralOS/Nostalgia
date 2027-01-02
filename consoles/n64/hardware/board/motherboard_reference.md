@@ -97,7 +97,7 @@ The [connector lands](../enclosure/console/contact_lands.omg) follow the actual 
 
 The Gerbers specify artwork in the board plane. The KiCad drawing declares 1.600 mm general thickness without a copper stack drawing. Confirm whether a fabricator quotes core or finished thickness, then measure the pressed laminate, finished copper and mask under the supports. ENIG finish thickness, solder height, stencil thickness, lead springback and housing warpage remain unqualified. Measure the formed feet and run a soldering trial before releasing a drawing. A printed plastic fit sample cannot validate this metal stack.
 
-The same CPU-04 foil assumption feeds the ICs, cans and J1. The rear contacts use plated holes. The board display still places the D1 and R31 end strips on bare stock, 0.035 mm below their nominal copper seat. Recheck the light pipe and optical gap when those parts receive raised lands. Switches, expansion housing and remaining passive envelopes alone cannot establish solder joints.
+The same CPU-04 foil assumption feeds the ICs, cans, J1 and [D1 and R31](supply.md#power-indicator). The rear contacts use plated holes. Switches, expansion housing and remaining passive envelopes alone cannot establish solder joints.
 
 ## Rear connector drills
 
