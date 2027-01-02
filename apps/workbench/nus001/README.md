@@ -96,6 +96,12 @@ The published build uses [Binaryen version 134.a](https://github.com/WebAssembly
 
 For playback timings, load a ROM with the normal animation loop and sample the completed VI count in [the rig profiler](workbench_rig.omg) against elapsed browser time. Measure a busy scene separately from startup. The `audit` query parameter drives extra frames for deterministic captures and overrides normal pacing.
 
+## Moving J1 contacts
+
+The [eight-leaf connector](../../../consoles/n64/hardware/enclosure/console/edge/README.md) follows cartridge withdrawal and workbench explosion. [Scene refresh](workbench/scene.omg) runs only for packets that contain J1. Equal relative height skips the solve. Equal deflection skips geometry and GPU updates. The initial mesh upload and unit changes still use `mesh_generation`. A changed load replaces one span of 1,792 vertices without replacing indices or the rest of the mesh. [Wasm](wasm/wasm_main.omg) publishes `mesh_vertex_first`, `mesh_vertex_count` and `mesh_vertex_revision` together. Metal orders the previous draw before writing shared vertices.
+
+The native [view check](view_check.omg) prints `J1_MOTION` after passing the [indexed contact audit](workbench/contact_test.omg). For browser verification, open Workbench, collapse the explosion and advance the cartridge slider through 0%, 4%, 5%, 6%, 7%, then return to zero. Capture vertex writes through WebGPU `queue.writeBuffer` or WebGL2 `bufferSubData`. Compare the changed range with the corresponding `mesh_verts_ptr` bytes before drawing. Each distinct revision needs 71,680 bytes on this assembly. Stationary holds should upload no contact bytes. Check the settled page separately for idle frame scheduling. Instrumented host checks can verify byte ranges and scheduling, but provide no device timing.
+
 ## Browser PCB uploads
 
 The [Wasm export](wasm/wasm_main.omg) accepts the last uploaded texture generation. Adjacent generations can update only changed copper. [Input activity](workbench/activity.omg) keeps two changed-net masks. Fabrica indexes their hits into 18 horizontal bands, then packs the enclosing RGBA8 rectangles in the final 256 KiB of the Wasm session. Neither idle frames nor unchanged activity trigger packing.
