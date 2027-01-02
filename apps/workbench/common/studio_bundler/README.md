@@ -18,6 +18,8 @@ Use the [Linux Omega setup](../../../../tools/n64_cad_compile/README.md#toolchai
 
 The [bundler](studio_bundler.omg) compiles shaders from the sibling modules and reads their matching web host files at runtime. Gui `25ecf62` reintroduced the reserved WGSL field name `meta`. The shader in Gui `dcf8920` fails Dawn validation at five locations. Keep the bundler on the listed web revision until a replacement has passed shader compilation. Use separate checkout directories for the module build and the bundler, each with its own sibling Gui.
 
+The bundler checks the embedded GUI shader with [the same field check](../../../../host/web/web.omg) as the [page verifier](../../../../tools/perceptual_qa/report/web_bundle_check.omg). It exits before writing a page when a reserved `meta` field is present. Rebuild the bundler with the shader revision above. Replacing the JavaScript alone leaves the compiled shader unchanged. Inspect the actual output with the page verifier and a shader compiler too.
+
 ## Rebuild
 
 From the module tree's Nostalgia root, select the target's [build plan](../../README.md). For example, DOL-001 uses a separate Wasm directory. AGB-001, AGS-101, CGB-001 and SCPH-1001 use `wasm_build.omg` directly in the model directory.
