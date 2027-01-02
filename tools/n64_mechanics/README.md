@@ -258,6 +258,18 @@ Run `apertures` to probe the installed [Joybus housings](../n64_cad_compile/joyb
 
 Run `connected` to repeat both power positions and then add a third image with a complete controller plugged into P1 at its bench pose. Compare the two empty and occupied socket views with the identical camera.
 
+The same `apertures` run checks the [closed dust leaves](../../consoles/n64/hardware/enclosure/console/README.md#bearing-clearances-at-assembly-limits).
+Place 129 columns at 1 mm pitch and 17 rows at 2 mm pitch on the CPU
+board surface around the J1 centre. Send each sample through five rows
+of 115 targets at hinge height. Use X = −57 through +57, with row
+offsets of −90%, −45%, 0%, 45% and 90% of the half gap in Z. Trace
+from 0.002 mm beyond the source to 30 mm beyond the target. Require
+`APERTURE leaf paths=1260975 exposed=0`. In a separate negative build,
+setting the hidden flag on `PART_CART_SHROUD` immediately before scene
+preparation opened 242,065 paths with all four socket checks still clear.
+The first reached the seam near X −57, Z −35.610. This is a sampling
+test of board visibility in the nominal pose.
+
 In the first loaded view, pixel (1007, 536) hit the main board near (12.52, 16.80, 72.03) mm. Using the reported camera eye, a ray through the exported shell and port meshes missed the face and flange. Offsetting it laterally by −0.1 mm hit the upper shell. At +0.1 mm it hit the port. Keep this oblique view in the suite when adjusting the port profile or location.
 
 Compare the shell boundary, arches, ridge transitions and stick independently

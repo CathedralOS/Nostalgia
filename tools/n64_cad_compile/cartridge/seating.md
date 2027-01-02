@@ -67,14 +67,14 @@ checks that the A/V housing and inserts contribute 104 and 720
 triangles in this run, and the power pair 92 and 408. Require both
 materials on each jack even when a future tessellation changes the counts.
 
-The [hinge check](../../../consoles/n64/hardware/enclosure/console/edge/doors.omg)
-gives only 0.029318 nominal bearing clearance at the polygon apothem,
+The [R46 hinge check](https://github.com/CathedralOS/Nostalgia/blob/27dc527d/consoles/n64/hardware/enclosure/console/edge/doors.omg)
+gave only 0.029318 nominal bearing clearance at the polygon apothem,
 from 0.26 cos(π/15) − 0.225. Both floating bores and the 0.11 card
 allowance together leave 0.020 at the hub. The margins over the trial
 limits are only 0.004318 and 0.005 respectively. A 0.005 change in
 pin radius in either direction can already breach one of these limits.
 Measure concentricity, the assembled hinge and the tongue before
-releasing any dimensions for production.
+releasing any dimensions for production. See the [new bearing study](../../../consoles/n64/hardware/enclosure/console/README.md#bearing-clearances-at-assembly-limits) for the false clearance at tolerance limits.
 
 ### How much does the exposed height change?
 
