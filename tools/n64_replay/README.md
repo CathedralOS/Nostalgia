@@ -139,3 +139,44 @@ host instructions before, 3,789,521,533 after the pixel change and
 counts were 3,217,661,664, 2,681,235,183 and 1,988,379,095.
 LZ77 had the same 1,385,119,453 instructions at eight calls before
 and after both changes. These gains depend on the RDP modes in use.
+
+## Reusing a checked PI poll path
+
+Compare Nostalgia `cd89b209` and Silicon `bc6067b` with the same
+board using a run-local [poll path](../../consoles/n64/README.md#frame-scheduling)
+and [Silicon `32bb1d0`](https://github.com/CathedralOS/Silicon/commit/32bb1d0).
+Use release Omega `67a11e155d7` for both. The scheduler still samples
+PI status on each grant. Only the validated list of block visits
+survives from one batch to the next, within a single frame call.
+
+Count host instructions with Callgrind over the complete short runs.
+On LZ77 the scan and padding helpers together went from 84,531,848
+instructions to 60,523. The console still credits each visited block.
+
+| Program | Calls | Before | With path | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| LZ77 | 8 | 1,314,516,412 | 1,231,454,888 | 6.32% |
+| Cube | 64 | 2,249,068,600 | 2,166,205,155 | 3.68% |
+| N64NICCC | 64 | 1,984,995,084 | 1,902,291,773 | 4.17% |
+
+Use tmpfs and four ABBA BAAB cycles for 16 launches per build per
+row. Compare the full output on every launch. Report median wall /
+user CPU milliseconds. The short and long runs on CPU 3 each saw
+six throttled periods. A repeat on CPU 4 saw 93.
+
+| CPU | Program | Calls | Before ms | With path ms |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | LZ77 | 8 | 176 / 154.5 | 168 / 150 |
+| 3 | Cube | 64 | 274 / 248.5 | 277 / 245 |
+| 3 | N64NICCC | 64 | 265.5 / 244 | 255 / 233.5 |
+| 3 | LZ77 | 64 | 363 / 332.5 | 363 / 325.5 |
+| 3 | Cube | 256 | 851 / 796 | 855 / 789.5 |
+| 3 | N64NICCC | 256 | 826.5 / 787 | 844 / 790.5 |
+| 4 | LZ77 | 8 | 98.5 / 79 | 93.5 / 76.5 |
+| 4 | Cube | 64 | 150 / 132.5 | 147 / 132.5 |
+| 4 | N64NICCC | 64 | 140 / 126.5 | 136 / 120.5 |
+
+All 288 timed outputs and all seven separate replay records per build
+matched. The similar absolute instruction savings across the short
+runs reflect a shared startup cost. Longer timings were mixed.
+Compare times within each row because the CPUs differed in throughput.
