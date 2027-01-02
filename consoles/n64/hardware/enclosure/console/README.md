@@ -335,6 +335,7 @@ To inspect the inputs and repeat the profile checks, use the assembly frame with
 | End refit | 0.152 / 0.313 | 0.382 | 0.421 | 0.424 / 0.954 |
 | Full ellipse | 0.152 / 0.313 | 0.382 | 0.421 | 0.425 / 0.954 |
 | Steeper approach | 0.159 / 0.313 | 0.332 | 0.421 | 0.427 / 0.951 |
+| Outer return | 0.159 / 0.312 | 0.332 | 0.421 | 0.427 / 0.951 |
 
 The 7febbb15 upper passed the previous 0.50 mm rise RMS and 20% minimum fraction limits. At |X| = 9.3 the crest height was within 0.02 mm of the direct target, yet the shoulder at Z = 14 stood 1.83 mm above the two-side mean. The first shoulder refit reduced this to 1.46 mm. Its rise across the 4 mm chord is 1.654 mm against a target of 2.119 mm. The steeper approach leaves 1.22 mm of excess height at Z = 14 and delivers 1.692 mm of rise. Some loss of curvature remains. Require all 20 signed readings, crest height RMS below 0.30 mm and peak below 0.50 mm. Require rise RMS below 0.43 mm and more than 40% of the reference rise in **every** section. These are regression limits on the design. A chord cannot establish the true fillet radius.
 
@@ -363,12 +364,20 @@ Also compare the same 1,470 direct points to the closest triangle anywhere on th
 
 The surface remains shallower than the conversion at **all 30 sections**. On each vertical YZ section, centre a 1 mm chord every 0.125 mm from Z − 2.5 to Z + 0.5 and take the largest uphill angle. Using readings rounded to 0.001 mm, the RMS difference from 465c0294 falls from 7.51° to 6.53°. The largest remaining difference is at X = +38.0. The conversion reaches 52.69° there and the STL only 40.10°. The matched `four-vents` captures show a narrower highlight along the central approach in `vent-crest` and a broad, soft return in `vent-end`. Check these angles even when distance limits pass.
 
-Extend this independent comparison along the two returns using the same pitch and bounds at the following additional paired stations. Each side contributes 980 points. The left RMS / peak falls from 0.218 / 0.533 mm to 0.204 / 0.451 mm. The right RMS falls from 0.230 to 0.228 mm and its peak rises from 0.459 to 0.468 mm. With the steeper approach the left and right RMS / peak read 0.198 / 0.455 and 0.226 / 0.468 mm respectively. All 3,430 reference heights and corresponding segments were present. These are directed distances to sampled polylines. They do not bound the surface error between sections.
+Extend this independent comparison along the two returns using the same pitch and bounds at the following additional paired stations. Each side contributes 980 points. The left RMS / peak falls from 0.218 / 0.533 mm to 0.204 / 0.451 mm. The right RMS falls from 0.230 to 0.228 mm and its peak rises from 0.459 to 0.468 mm. With the steeper approach the left and right RMS / peak read 0.198 / 0.455 and 0.226 / 0.468 mm respectively. With the revised outer return they read 0.198 / 0.455 and 0.226 / 0.462 mm. All 3,430 reference heights and corresponding segments were present. These are directed distances to sampled polylines. They do not bound the surface error between sections.
 
 ```text
 |X|  41.25 42.0 42.75 43.5 44.25 45.15 45.75 46.5 47.25 48.0 48.75 49.5 50.25 51.0 51.75  52.5  53.25 54.0  54.75  55.5
  Z    9.5   9.0  8.5   8.0  7.5   6.875 6.25  5.5  4.75  4.0  3.25  2.5  1.5   0.5 −0.375 −1.25 −2.0 −2.5  −3.125 −3.5
 ```
+
+##### Outer return
+
+In the `vent-crest` view, the small rise behind the last slot near pixel (725, 218) on [53c64393](https://github.com/CathedralOS/Nostalgia/tree/53c64393) falls near X = −52, Z = −6. There the uphill angle over a centred 1 mm span was 5.82°. At the same station in 465c0294 it was 12.24° on the left and 10.15° on the right. The surface also stood 0.405 and 0.223 mm above those references at Z = −8. The revised part gives 8.81°, with offsets of 0.266 and 0.084 mm at Z = −8.
+
+Adjust only Y on the outer four columns at |X| = 45, 49, 52.7 and 56.2. A trial extending the changes to the seventh pair produced a 14.22° break near |X| = 50.85, Z = 0.84. Extending the lateral subdivision by one column added 14 points per skin and failed to reduce the peak. Keep the 607 points and restrict correction to the first five pairs. The largest change lowers the station at |X| = 52.7, Z = −7.456 by 0.152 mm.
+
+For an additional independent check, take 20 sections per side at |X| = 51.125…55.875 every 0.25 mm. At Z = −9.875…−4.125 every 0.25 mm, compare the uppermost direct sample to the nearest triangle of each exported upper STL, including the slot walls. On those 960 samples the RMS / peak change from 0.225 / 0.447 mm to 0.189 / 0.449 mm. Compare the uphill angle of a 1 mm chord centred at each station separately. Its RMS difference changes from 4.73° to 3.78°. At |X| < 53 the 384 directed distances improve from 0.254 / 0.442 to 0.158 / 0.312 mm. Farther out they worsen from 0.204 / 0.447 to 0.207 / 0.449 mm. The largest remaining distance occurs at X = 55.875 and Z = −8.625, where the outer wing is still too low.
 
 ##### Photographic review
 
@@ -387,7 +396,7 @@ Inspect both returns with `four-vents`. In plan the former long straight middle 
 
 The 17-slot reconstruction places land at X = ±21.70 and Z = −9, 7 and 11. The new 19-slot pattern cuts all six positions. Preserve all 60 legacy samples on the blank and require the change of state at all six positions after cutting. Check four more positions at (−0.50, −9.375), (±16.8, −9) and (0, 14.50). Every one of these ten must have 1.80–3.20 mm of vertical stock before cutting and through air afterwards. On the finished upper retain the other 54 legacy samples and add six neighbouring lands from 465c0294. At Z = −10.50 use Y = 56.297 and 56.371 for X = +21.70 and −21.70 respectively. At Z = 7 and 11 use Y = 58.461 and 60.535 for X = +18.50, and 58.720 and 60.552 for X = −18.50.
 
-`GRILLE_HOLDOUT` requires less than 0.50 mm RMS and 1.00 mm peak with more than 1.80 mm vertical stock on both sets. The blank reads 0.448 / 0.951 mm and the punched part 0.427 / 0.951 mm with 2.169 mm minimum stock in both. Compare the change in Euler characteristic after opening all 19 paths. Require air 0.10 mm inside and 1.80–3.20 mm stock 0.10 mm outside four edge midpoints per slot. Repeat at the front 0.70 mm outboard and at the forward extreme of the inboard corner. Locate that extreme by fitting a 0.70 mm disk under the curve using 129 chords, independently of the sketch solver. An earlier centre-only cutter failed the outboard test at X = −50.20 and Z = −4.693 with its original 18 mm radius.
+`GRILLE_HOLDOUT` requires less than 0.50 mm RMS and 1.00 mm peak with more than 1.80 mm vertical stock on both sets. The blank reads 0.448 / 0.951 mm and the punched part 0.427 / 0.951 mm with 2.165 mm minimum stock in both. Compare the change in Euler characteristic after opening all 19 paths. Require air 0.10 mm inside and 1.80–3.20 mm stock 0.10 mm outside four edge midpoints per slot. Repeat at the front 0.70 mm outboard and at the forward extreme of the inboard corner. Locate that extreme by fitting a 0.70 mm disk under the curve using 129 chords, independently of the sketch solver. An earlier centre-only cutter failed the outboard test at X = −50.20 and Z = −4.693 with its original 18 mm radius.
 
 The first full-depth trial left 3.365 mm of axial stock 0.10 mm ahead of the opening at X = −5.30. Raise the core at the fourth and fifth stations by 0.09 and 0.15 mm at |X| = 0, by 0.15 and 0.23 mm at |X| = 6, and by 0.06 and 0.09 mm at |X| = 12. Preserve the exterior in this step.
 
@@ -395,15 +404,15 @@ Steepening the exterior without moving the core left only 1.749 mm of stock at (
 
 `GRILLE_TURN` compares the geometric normals on both sides of each edge at Y = 45…72. Include diagonals and require both normals to have a +Y component of at least 0.01, excluding vertical punch walls and the underside. These local design budgets catch a steep, irregular break between apparently acceptable height samples. The right and left shoulders are tested separately. Compare the full upper after punching. Extending the slots rearwards exposed an 8.46° edge near X = −35.69, Z = −9. Extend local subdivision from columns 18…28, rows 19…21 to columns 16…30, rows 19…22. This changes 562 additional stations per skin to 607. Relative to 2cf93239 the upper grows from 38,974 to 39,804 triangles and from 903,676 to 926,848 encoded bytes.
 
-| Finished part check | Earlier grid (5df9c30b) | Shoulder refit | Full ellipse | Steeper approach | Limit |
+| Finished part check | Earlier grid (5df9c30b) | Shoulder refit | Full ellipse | Outer return | Limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Land heights after cutting, RMS / peak mm | 0.211 / 0.760 | 0.423 / 0.950 | 0.425 / 0.954 | 0.427 / 0.951 | 0.50 / 1.00 |
-| Trough, abs(X) ≤ 57 and Z = −15…6 | 14.26° | 9.27° | 8.92° | 9.31° | 10° |
+| Trough, abs(X) ≤ 57 and Z = −15…6 | 14.26° | 9.27° | 8.92° | 9.83° | 10° |
 | Crest, abs(X) ≤ 37 and Z = 6…24 | 43.75° | 9.29° | 9.59° | 9.63° | 10° |
 | Each shoulder, abs(X) = 37…57 and Z = 6…24 | 31.90° | 9.39° | 9.23° | 9.47° | 10° |
 | Long slots, abs(X) ≤ 36 and Z = −10…6 (formerly −9…6) | 11.19° | 7.65° | 7.44° | 7.53° | 8° |
 
-The grille also has a local sheet inspection. Within |X| ≤ 54, Y = 45…70 and Z = −11…8, test every triangle centroid whose normal is within 45° of either vertical direction. Each probe must see air outwards and one opposing skin 1.80–3.20 mm away inwards along Y. The mean uses projected area. Straight slot walls can acquire tiny slopes when quantized. Limit the total projection of excluded faces to a 0.001 mm strip around the bounding rectangles of the 19 full-size punches. The 1,885 probes cover 2,732.449 mm² in projection, with no stacked or ambiguous hits. Minimum, mean and maximum axial stock are 2.153, 2.445 and 2.928 mm. Check wall thickness normal to the surface separately.
+The grille also has a local sheet inspection. Within |X| ≤ 54, Y = 45…70 and Z = −11…8, test every triangle centroid whose normal is within 45° of either vertical direction. Each probe must see air outwards and one opposing skin 1.80–3.20 mm away inwards along Y. The mean uses projected area. Straight slot walls can acquire tiny slopes when quantized. Limit the total projection of excluded faces to a 0.001 mm strip around the bounding rectangles of the 19 full-size punches. The 1,884 probes cover 2,732.776 mm² in projection, with no stacked or ambiguous hits. Minimum, mean and maximum axial stock are 2.072, 2.437 and 2.928 mm. Check wall thickness normal to the surface separately.
 
 The compiler checks the following passages and clearances on finished nominal meshes.
 
