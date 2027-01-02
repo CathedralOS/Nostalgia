@@ -2,7 +2,7 @@
 
 [Hardware](../README.md) · [Console assembly](../enclosure/console/README.md) · [Authored layout](nus_fabrica_pcb.omg) · [Rear drill map](#rear-connector-drills) · [Pin assignments](supply.md#rear-contact-assignments) · [Assembly datums](../enclosure/console/nus001_datums.omg)
 
-**The current console is designed around a custom 218 × 145 mm simulation board.** Its `NUS-CPU-04` name does not establish a donor pattern. Do not mount a donor PCB on its posts or transfer those posts onto a drilled reference board.
+**The current console is designed around a custom 218 × 137 mm simulation board.** Its `NUS-CPU-04` name does not establish a donor pattern. Do not mount a donor PCB on its posts or transfer those posts onto a drilled reference board.
 
 ## Simulation packages
 
@@ -60,8 +60,8 @@ The dimensions below are in millimetres. Read the Gerber X coordinates directly 
 
 | Feature | OpeN64 revision 03 | Authored CPU-04 |
 | --- | --- | --- |
-| Edge.Cuts bounds | X 58.68–217.61, Y 31.14–157.47 | X 0–218, Y 0–145 |
-| Width × depth | 158.93 × 126.33 | 218 × 145 |
+| Edge.Cuts bounds | X 58.68–217.61, Y 31.14–157.47 | X 0–218, Y 0–137 |
+| Width × depth | 158.93 × 126.33 | 218 × 137 |
 | Side mounting examples | Ø3.30 PTHs (62.96, 103.84) and (212.85, 103.66), X span 149.89 | Front outer Ø3.20 NPTHs (20, 6) and (198, 6), X span 178 |
 | Four Joybus middle contact X values | 74.06, 101.93, 173.89, 201.76 | 45.80, 74, 144, 172.20 |
 | Outer Joybus span | 127.70 | 126.40 |
@@ -100,7 +100,7 @@ KiCad's absolute metric Excellon export prints the source Y as −v. For example
 
 J_PWR centres on (38.160, 113.385), giving X −70.840 and Z −40.885 in the case. Its centre column is 0.010 mm to the right. J_AV centres on (174.510, 113.295), giving X 65.510 and Z −40.795. The unequal column pitches survive registration. No common scale change or rounding to a regular grid was applied.
 
-The [housings and plug tests](../../../../tools/n64_cad_compile/console/rear/README.md) project the tails to different mating planes. The custom rear edge steps to board Y 125 across X 0–145 and Y 137 across X 151–218, leaving the full 145 depth between them. The three rear Ø3.2 supports sit at (65, 118), (109, 122) and (199, 132). Check the tray, board and web together. A centred drill pattern cannot determine the connector height, shoulder, key, blade protrusion or solder allowance. Verify these dimensions against a specific physical sample.
+The [housings and plug tests](../../../../tools/n64_cad_compile/console/rear/README.md) project the tails to different mating planes. The custom rear edge steps to board Y 125 across X 0–145 and Y 137 across X 145–218. Trimming the former 6 × 8 mm tab leaves the drill and connector datums fixed. The three rear Ø3.2 supports sit at (65, 118), (109, 122) and (199, 132). Check the tray, board and web together. A centred drill pattern cannot determine the connector height, shoulder, key, blade protrusion or solder allowance. Verify these dimensions against a specific physical sample.
 
 ## Copper and drill readback
 
@@ -111,7 +111,7 @@ kicad-cli pcb export drill --format excellon --excellon-separate-th --excellon-u
 kicad-cli pcb drc --refill-zones --all-track-errors --severity-error -o board.drc board.kicad_pcb
 ```
 
-- The direct `pth-drill.drl` uses board coordinates. Add 145 mm to the signed Y in KiCad’s `board-PTH.drl`. Match by tool diameter and endpoints in integer µm, independent of drill order. All 128 plated operations match, including 24 unique matches to the registered P4 and P7 source drills. For J_PWR.10 the Ø4.25 tool travels from X 56.580 to 57.580 at Y 117.845 in a G85 cycle. The separate `npth-drill.drl` has six Ø3.20 and eight Ø2.60 holes.
+- The direct `pth-drill.drl` uses board coordinates. Add 137 mm to the signed Y in KiCad’s `board-PTH.drl`. Match by tool diameter and endpoints in integer µm, independent of drill order. All 128 plated operations match, including 24 unique matches to the registered P4 and P7 source drills. For J_PWR.10 the Ø4.25 tool travels from X 56.580 to 57.580 at Y 117.845 in a G85 cycle. The separate `npth-drill.drl` has six Ø3.20 and eight Ø2.60 holes.
 - The authored annular allowance is 0.350 mm. Compare dark Gerber flashes at each of the 24 centres on each layer. Expect twelve Ø1.875, two Ø4.800, six Ø2.250, two Ø3.000, one Ø4.200 and one 5.950 × 4.950 rectangular land. The ground plane clears the 13 non-ground sites, and the split power plane clears all 24 sites before the land flashes. The source used Ø1.660 on P7 contacts, Ø2.500 on P4 contacts, Ø5.000 on its large round ground and 6.300 × 5.100 on the slot. Check the changed annuli and mask clearances before ordering.
 - [`n64_inspect copper`](../../../../tools/n64_mechanics/README.md#inspect-the-plotted-copper) reopens the emitted artwork independently of nominal net checks. The CPU board reports 39 connected components and 666 layer contacts at both 25 and 10 µm sampling, with no splits, shorts or floating islands. Count one contact per surface pad and four per plated path. Six components are deliberately isolated A/V terminals. The model assumes conductive barrels. A grid can miss smaller defects.
 - The separate [substrate check](../../../../tools/n64_mechanics/substrate.omg) reopens the actual assembly mesh. It resolved 14 mounting bores and all 128 plated paths with material at the former U1.6 and CE1.1 via positions. Check the overflow flag before using the counts.
