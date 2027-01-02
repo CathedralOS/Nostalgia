@@ -130,6 +130,14 @@ Repeat the paired cold runs above on R34 and R35. In this replay the two medians
 
 The native scene reports 23,839 depth candidates, including 50 with partial projected overlap, and 29,688 unclassified edge turns. The full scene check still exits with failure. It reports zero pinched triangles and zero clearance violations. The rear, underside, controller visibility, socket depth, seated parts and all 1,664 board supports pass their own screens. The three unpowered board archives match the preceding native exports byte for byte.
 
+### R40 controller grip roots
+
+[This build](https://github.com/CathedralOS/Nostalgia/tree/e4f28224) fits the [upright walls above the joint](../../../tools/n64_cad_compile/controller/deck/README.md) to paired sections. Peak depth error on the new bend checks fell from 0.852 to 0.175 mm. The wall blends into the grip with a softer highlight, while straight segments remain on the seam. Individual archive sides still differ locally by over 1 mm. Qualification has 512 checks including four new sampled results. The existing 26 failed and 88 unknown checks remain.
+
+Geometry counts, page size, module size and session bytes match R39. The plate restored all 841,041 indices and the three board downloads matched the unpowered archives. The closed assembly has zero pinched triangles and no clearance flags on this screen. Native inspection flagged 23,601 near and 38,023 far depth pairs. The controller added 51 unexpected edge turns, bringing the total to 30,120. The largest common-surface rise on part 23 fell from 0.859 to 0.769 mm.
+
+Without a gamepad the host replay recorded no callbacks or draws during ten idle seconds. It submitted all 15, 30 and 36 drag frames at 60, 120 and 144 Hz. Across 13 alternating launches during other builds R39's median was 445 ms and R40's was 476 ms. Four R40 runs came in under 400 ms. These timings include load variation.
+
 ### R39 vent and curved surfaces
 
 [This build](https://github.com/CathedralOS/Nostalgia/tree/c88075f7) uses [connected normal fans](https://github.com/CathedralOS/Fabrica/pull/378) along freeform surfaces. This removes artificial creases across the grip roots. The physical controller contours still have angular spans. The [console grille](../../../consoles/n64/hardware/enclosure/console/README.md) now uses measured returns. A [span limit on new panel edges](https://github.com/CathedralOS/Fabrica/pull/383) and intermediate actuator stations cleared 26 pinched triangles found in the first export.
