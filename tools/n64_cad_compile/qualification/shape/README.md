@@ -67,3 +67,41 @@ Both checks retain the worst station and face. An incomplete chord
 makes the result unknown and blocks acceptance. The limits are design
 assumptions for this model. The separate vertical lean and bow checks
 still apply.
+
+## Check the targets before fitting a symmetric part
+
+Run `n64_cad_compile references` before changing the shell. The
+[adapter](metrology.omg) supplies two registered archive targets to
+[Fabrica's common profile check](https://github.com/CathedralOS/Fabrica/tree/fb59b6e/source/design/metrology#check-two-targets-before-fitting-a-shared-profile).
+No candidate geometry enters this comparison. The shared shape is a
+design assumption. A physical donor may have intentional asymmetry.
+
+Each row has 17 pairs at 1 mm pitch. Read the projected side outlines
+at |X| = 55…71 and the centre at X = −8…8. Mirror the latter about X = 0,
+including the unchanged centre. Keep the upper and lower projections
+independent. Height sections use X = ±56 at identical Z = −14…2. The
+printed positions use these X or Z coordinates. Heights in the log are
+in µm to distinguish the 0.5 µm steps introduced by halving the stored
+gaps. The archive has no such certified accuracy.
+
+| Raw pair | Disjoint height bands | Peak floor, mm | RMS floor, mm | Turn bound, degrees |
+| --- | ---: | ---: | ---: | ---: |
+| Upper side grips | 0 | 0.4605 | 0.2349 | 7.887 |
+| Lower side grips | 0 | 0.2790 | 0.1587 | 6.115 |
+| Upper centre | 0 | 0.4150 | 0.2207 | 5.685 |
+| Lower centre | 0 | 0.4950 | 0.2667 | 7.228 |
+| Upper deck | 17 | 1.6435 | 1.4505 | 9.529 |
+
+At Z = −4 the original deck heights are 32.778 and 29.491 mm.
+The half-gap of 1.6435 mm exceeds the 0.45 mm peak allowance. Even
+the best unconstrained worst-side RMS exceeds 0.225 mm. At Z = −6 the
+turns differ by about 19.058°, exceeding twice the allowed 6°.
+The independent outline limits are 0.65 mm, 0.325 mm and 8°.
+An absence of detected conflicts gives no guarantee of a feasible surface.
+
+Keep 6100–6115 in the original archive frame for reproducible
+regressions. Inspect [registration](../../controller/deck/registration.md)
+before interpreting those failures. In R42 the left deck peak is
+3.198 mm and its RMS is 2.193 mm. The inconsistency alone cannot
+explain those errors. Retain the separate checks of the finished
+edges, gaps, thickness and motion.
