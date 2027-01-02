@@ -1303,3 +1303,53 @@ The lower STEP and STL, draw and shadow reports are byte-identical.
 All 597 verdicts are unchanged, including 26 failures
 and 88 unknowns. Both shells still trap a straight tool. The residual
 at the outer grip needs a different return design.
+
+### Measuring remaining taper on the paired solids
+
+Before replacing the deck, [form.relieve](form.omg) selects the
+upright inner faces of the arch above the joint overlap and below
+the knuckle, within 7 mm of the web in assembly Y. The pull is the
+assembled +Y direction expressed in the exterior frame. Fabrica's
+[Fabrica’s section operation](https://github.com/CathedralOS/Fabrica/blob/16cccf5/source/platform/headless/solid/README.md#add-stock-to-an-offset-from-measured-sections) samples the paired master and offset surfaces
+at intervals up to 0.125 mm back to the web. At each active vertex
+the ray direction is the local offset projected across the pull.
+
+The trial asks for 2° along each section. It retains existing stock
+and limits added stock at the terminal point to a total radial wall
+of 3.5 mm. This provisional growth limit leaves thicker sections
+alone. Neither a section angle nor a radial depth establishes the
+true draft angle or normal wall thickness. The first unconstrained
+trial inverted four faces. Limit movement against adjacent face
+orientation and repeat verification on the final split parts.
+
+Of 174 profiles, four have conflicting growth limits. The operation
+moves 83 points, 12 by less than requested. The maximum move is
+0.648 mm and the largest unmet request is 0.900 mm. The minimum
+paired normal dot remains 0.263 with zero inverted faces.
+
+To check the exported upper independently of the construction grid,
+reuse the four stations above and their X mirrors. Intersect the
+section plane with triangle edges, then test each resulting height,
+the interval ends and the midpoints. Apply a 1° slope to the
+second-hit depth. The maximum fall in detrended depth from a
+preceding peak is the stock still needed for that section.
+
+| Absolute X in mm | Before, +X / −X in mm | After, +X / −X in mm |
+| --- | ---: | ---: |
+| 21.1888 | 0.047 / 0.048 | 0.047 / 0.048 |
+| 19.1838 | 0.018 / 0.019 | 0.000 / 0.000 |
+| 44.7669 | 0.321 / 0.323 | 0.211 / 0.211 |
+| 49.1412 | 0.586 / 0.588 | 0.157 / 0.157 |
+
+The upper projected pair sum falls from 52.069 to 43.472 mm²,
+projected blocked centroid area from 84.240 to 67.662 mm², and
+area below 1° from 6025.405 to 5981.340 mm². The 96 area strata
+shift with the surface change. Check 5104 now sees 4 blocked
+paths among 85 tested, up from 1. Replaying all five sampled
+pairs against both exports finds the same obstructions at the
+same faces in each. Under check 5106 the complete blocked
+centroid set shrinks from 2372 to 2319 with no additions.
+Both checks still fail. The lower STEP and STL remain identical
+and the 609 qualification verdicts stand. Rebuild both runtime halves to
+refresh their mutual visibility. The remaining
+outboard return and lap still require tooling review.
