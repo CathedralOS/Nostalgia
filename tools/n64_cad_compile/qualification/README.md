@@ -4,6 +4,15 @@
 
 **Mechanical prototype. Manufacturing release is blocked.** This adapter applies Fabrica’s general checks to one controller. All dimensions are millimetres unless a unit is shown. Y is up and +Z points toward the player. The controller has its own origin.
 
+All reported witness positions use the **assembly frame** of the
+exported STL. Face indices address those same triangles. [The fixed
+fixture](../controller/fixture.omg) projects a copy of each finished
+shell into the drawing frame for the archived grip, crown and deck
+comparisons. Relative drops, reach and section errors refer to those
+original drawing directions. Axis 2 in the deviation array denotes drawing Y
+and axis 3 denotes drawing Z. Draw, shadow, motion, tool access and
+board fit continue to use the physical assembly.
+
 ## Run headlessly
 
 Use the [pinned Omega compiler](../README.md#toolchain) with sibling repositories. Run from the Nostalgia root to resolve the board references. Use a clean output directory for comparison. A failed run may leave partial files.
@@ -59,9 +68,12 @@ build/n64-compiler/n64_cad_compile verify
 | 22–24 | Left and right inspection paths, central grip and spine. The two inspection paths lie on one continuous face. |
 | 25–28 | C groove, left and right shoulder, cable |
 | 29, 30 | Continuous exterior control deck and interior relief |
+| 31–44 | [SW1–SW11 support lands, rocker pivot and second lands at SW4 and START](joints/README.md#switch-support) |
+| 45, 46 | Z signal and return wire paths |
 | 50–52 | Recessed badge seat, wordmark and C inscription |
 | 53 | Stepped parting joint |
 | 54–56 | Rear identification field, raised wordmark and model code |
+| Checks 5192–5195 | [Lower support stock, registration reserve, underside clearance and Z wire paths](joints/backing.omg) |
 | Checks 5201–5204 | [Front](../controller/controls/legends.omg) and [rear](../controller/controls/rear_legend.omg) stamp width, first backing exit and supplier resolution |
 | Checks 5205–5206 | [Opposing walls](process.omg) of the D-pad well, C engraving and remaining stock |
 | Check 5207 | [Straight pull](run.omg) of the three front marks |
@@ -71,12 +83,14 @@ build/n64-compiler/n64_cad_compile verify
 | Checks 6312–6315 | [Sampled front profiles](shape/front.omg) for lip concentration, arch lean limits and arch bow. The design limits are recorded as assumptions. |
 | Checks 6318–6319 | [Horizontal bend sections](shape/README.md#measure-the-front-arches) on both sides of the upper |
 | Checks 6320–6325 | Non-neighbor separation, housing and engraving wall bounds |
-| Checks 4100–4231, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
+| Checks 4100–4251, 5100–5199, 6100–6299 | Assembly, process, archival comparison |
 | 7101, 7200–7203, 7300–7317, 7400–7405, 8100–8157 | Feature survival, gauge, screw wall, open scope, trial |
 
 For the patch witness, face and neighbor identify the right and left anchor faces on the same component. For each return seam they identify the two meeting surfaces at the outside anchor. The [form contract](shape/deck.omg) uses independently declared regions, a face-normal limit, constrained paths and the [rail checks](shape/deck_trace.omg). The limits describe design intent and do not establish an OEM manufacturing tolerance.
 
 ### Limits on interpretation
+
+- The r20 plan registers the drawing against the board, checks both the slope and height of the rocker, and measures contact travel, wire clearance and stock at the switch supports. Inspect the [joint checks](joints/README.md) and the [blank](joints/locator.omg) before selecting a machining setup.
 
 - The board has no copper or components. The pinned 140 × 60 × 1.60 mm KiCad gauge preserves 26 lines, eight arcs and ten drills. Match drills by dimension and position because the gauge renumbered its holes. H1/H6 in the donor correspond to screw axes 6 and 7. Board stock, solder mask, populated geometry and drill tolerances need supplier data. The [electrical reference](../../../consoles/n64/hardware/board/reference/electrical.md) has unresolved DRC findings. Simulation Gerbers cannot be ordered as this controller.
 - Each bearing web is checked at 0.02 mm, one quarter and half the head height from the seat. The outer end of the nominal head has a separate continuity check for a 3 mm radius ring at axes 6 and 7. Measure head protrusion directly. The annular check alone cannot establish it.

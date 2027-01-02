@@ -4,6 +4,19 @@
 
 The [review program](../trace_build.omg) reads a finished shell in binary STL millimetres. Use the controller's local coordinate system with Y up and +Z toward the player. Its inspection inputs are the triangle coordinates in their original file order. It needs no face labels, images, board or feature manifest.
 
+## Inspect a pair of mating lips
+
+Run the [paired survey](joint.omg) on the exported assembly. It reuses one triangle buffer for both files. Keep the board pose fixed.
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+build/trace/n64_deck_trace --joint build/n64_ctrl_upper.stl build/n64_ctrl_lower.stl
+```
+
+For each hand, find the front edge of the downward land in the grip region at 261 stations from |X| = 23 to 49 mm in 0.1 mm steps. Move 0.5 mm in −Z and cast opposing rays through the full parts to measure the two Y heights. Both probes must hit. [Fabrica](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/reference/joint.omg) measures signed gap, plan turn over a 0.5 mm half-span, and changes of inclination on the two lips and their midpoint over a 0.4 mm half-span. Exit 1 for a gap outside 0.17–0.19 mm, a plan turn above 20° or a change of inclination above 10°. Exit 2 for incomplete input or a missing section.
+
+A trial before the [elevation fit](../controller/deck/registration.md#elevation-across-the-web) held 0.180 mm everywhere. It still failed at X = +25.9 mm with a 13.275° change at the midpoint. The revised right joint peaks at 9.066° at X = +23.8 mm. These readings follow the assembled upper land. The independent drawing-frame study uses the mean outline of both lips and reports slightly different positions. These are local design checks. They do not establish a physically measured tolerance.
+
 ## Register archived shells against the controller board
 
 This read-only mode uses the [archived FCAD reductions](../controller/README.md#face-and-grip-reference) and the [drill datums](../../../consoles/n64/hardware/board/controller_profile.omg). It does not load a current generated part. Use a checkout with the history of `ee3d767e`. Keep each file as a single base64 string without whitespace. The driver checks SHA-256 before decoding each file.
@@ -23,6 +36,21 @@ test "$status" -eq 1
 
 The current archive is a negative control. Exit 1 means incomplete evidence for a secondary fit. Missing, swapped, edited or extra inputs and a missing primary registration exit 2. Exit 0 would establish coverage only. [Registration](registration.omg) prints the raw post fit first, then independent features in mechanical X,Y,Z. The two drift terms are millimetres per metre of Y. See [the registration study](../controller/deck/registration.md#check-the-mechanical-frame) for limits, feature order and rejected evidence.
 
+## Controller assembly coordinates
+
+Controller exports use the **mechanical assembly frame**. The driver
+checks file identity on the original bytes, then projects each vertex
+once through the [fixed inverse registration](../controller/fixture.omg)
+before measuring the drawing sections. Face numbers and winding stay
+unchanged. The printed `FRAME` identifies the input. No shape fitting
+or frame selection based on test results is permitted.
+
+Pinned r2 and r5 controls already use the drawing frame, including
+when supplied as candidates. Candidate limits still apply. Use
+`--drawing-form upper.stl` or `--drawing-roots lower.stl` for other
+pre-registration archives. The console commands `--rims` and `--shelf`
+do not apply the controller transform.
+
 ## Inspect the grip roots
 
 ```sh
@@ -33,7 +61,7 @@ build/trace/n64_deck_trace --adjust base.stl trial-a.stl trial-b.stl
 
 The [root survey](../qualification/shape/roots.omg) compares the minimum Y at each of 13 X × 9 Z positions on both sides with the mirrored archive mean. Move the archived lower down 2.616 mm to register its rim to the upper with the planned parting gap. The mean removes first-order roll. These are vertical discrepancies even on steep flanks. A missing section or invalid STL exits 2. A complete survey above 1 mm RMS or 2 mm maximum exits 1. This screen alone cannot qualify the housing.
 
-For a negative control, compile the lower at `b1b58a7c`. Its palm test passes. The independent survey returns 4.735 mm RMS and 9.513 mm peak near X = 45.5 and Z = −2.5.
+For a negative control, compile the lower at `b1b58a7c` and pass it to `--drawing-roots`. Its palm test passes. The independent survey returns 4.735 mm RMS and 9.513 mm peak near X = 45.5 and Z = −2.5.
 
 For a trial, begin with a baseline and produce two further lower STLs, each with one independent parameter or group changed by its full permitted step. Keep all other dimensions and the assembly frame fixed. Use the baseline first, then the two variants. The [bounded fit](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/reference/adjustment.omg) reports the fraction of each step to add to the original controls and the predicted RMS. The fractions may be negative. Duplicate or missing directions exit 2. Always rebuild and run the complete assembly. The solver only sees these samples. A trial here reached 0.821 mm RMS yet formed a 38.7° crease and was rejected.
 

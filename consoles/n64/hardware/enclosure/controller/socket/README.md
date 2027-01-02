@@ -15,13 +15,25 @@ The origin on the controller board is the midpoint of the Ø4.30 mounting holes,
 | Board mounting | Ø3.90 × 1.40 posts at X ±20 relative to J1. Wings bear on the underside at Y 22.40. Tail tips finish 0.55 beyond the 1.60 board. |
 | Through contacts | 0.60 × 0.16 strip through Ø1.00. Minimum radial clearance to a corner is 0.190. |
 | Ground tabs | 0.36 × 1.50 and 0.36 × 2.05 through 1.35 wide rounded slots, minimum end clearance to a corner 0.303. |
-| Shield | 8.80 deep through a 9.20 passage. The shield projects into the passage to Y 11.50. |
+| Shield | 8.80 deep through an 11.00 passage. The shield projects into the passage to Y 11.50. |
 | Guides | Side lead-in from X ±13.45 to ±12.85. Bare outer margins ride between V ±0.68 rails. The inner funnel opens to V ±2.20 and stops at ±1.00 above the plated fingers. |
 | Contact | Coined crown at Y 16.00. Each unloaded face stands 0.50 from the centre plane. Straight clamp starts at Y 20.20. Tip bevel reduces the card to 0.80 over its last 0.50. |
 
 The entrance accepts more translation than the constrained portion. The model checks aligned insertion and the final guide limits. It does not simulate capture from an oblique or misaligned approach. Confirm friction, lead-in clearance and stiffness before relying on self-centring.
 
 ## Interpret the checks
+
+In the [population fit](../../../../../../tools/n64_cad_compile/qualification/joints/population_fit.omg)
+check both body envelopes against the finished lower. The 8.80 mm shield
+overlaps the full thickness of the floor above Y = 11.50. It leaves
+0.20 mm per side in the old 9.20 mm passage. The uncertainty bound at
+this footprint adds 0.853 mm per side for board drift and placement.
+That moved the shield into the rear lip at Z = −63.803, Y = 13.80.
+Check 5181 measured −2.65 mm in the closing direction. The revised
+opening reaches Z = −64.05, leaving 0.247 mm beyond the expanded
+box along Z. The locating wings sit higher and need their own sweep.
+The 1.15 mm land to the rear sleeve wall is a nominal drawing dimension.
+Check it after any change to the card offset, corner radius or sleeve.
 
 The proposed spring stock uses E = 110 GPa. The ideal cantilever estimate uses a 4.20 mm span and 0.135 mm nominal lift. It gives 123 mN transverse tip load per strip and 202 MPa root bending stress. At the ±0.08 transverse guide limit the minimum load is 50 mN and the opposite strip reaches 322 MPa. At ±0.15 lateral displacement the smallest finger edge margin is just 0.048 mm. Include board routing, drill position, plating and stamping tolerances before choosing a process. Neither that margin nor the unqualified stock establishes reliable service.
 
