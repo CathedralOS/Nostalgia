@@ -10,19 +10,30 @@
 | Change the case interlock | [joint.omg](joint.omg) sets the gap and edge break. See the [closure and sightline budgets](../../../../consoles/n64/hardware/enclosure/console/README.md#front-corner-shoulders). |
 | Locate the installed parts | [n64_console_details.omg](../../../../consoles/n64/hardware/enclosure/console/n64_console_details.omg) uses the compiled solids in their assembly coordinates. |
 
-Run [the compiler](../../README.md) in `console` mode for the shell and the print stock. The compiler checks the uncut stock and the finished rebate at its centre and 48 outline stations. The test uses the original shell coordinates along Z and requires more than 1.20 mm of sampled wall. An independent surface separation checks the proposed 0.150 mm bond allowance on the final meshes. The proposed plate stock is 1.10 mm, with 0.25 mm nominal clearance around the outside and a rolled outer edge.
+Run [the compiler](../../README.md) in `console` mode for the shell and the print stock. The compiler checks the uncut stock and the finished rebate at its centre and 48 outline stations. The test uses the original shell coordinates along Z and requires more than 1.20 mm of sampled wall. An independent surface separation checks the proposed 0.150 mm bond allowance on the final meshes. The proposed plate stock is 2.00 mm, with a 0.25 mm nominal allowance around the outside and a rolled outer edge.
 
 ### Panel and registration
 
-The central [apron](../shoulder.omg) follows a continuous draft between the P2 and P3 axes. The same plane shapes the blank and the outside. Its Z coordinate falls 0.110 mm per millimetre of rise, with 0.68 mm reserved along Z for the rebate. Carrying the earlier step through the centre would leave too little stock under a taller plate. The new plate is 43.80 mm wide at nominal midspan, with 6.80 mm of total flare, 24.80 mm nominal height and a 1.80 mm top bow. Machine the floor through X = 0, Y = 46.95, Z = 89.57 with the same slope as the panel.
+The central [apron](../shoulder.omg) follows a continuous draft between the P2 and P3 axes. Set the flat seat through X = 0, Y = 48.50, Z = 88.87 mm. Z falls 0.073 mm per mm of rise. Add `2.05 − 0.00085 X²` mm in Z to form the bowed outer panel before cutting the pocket. Blend the profile out by the socket axes. The plate is 45.20 mm wide at nominal midspan. Its 26.95 mm high profile has 11 mm of total flare, R6.6 corners and a 2.38 mm quartic bow across the top. The formed part reaches |X| = 24.12 mm and spans Y = 34.14 to 63.51 mm.
 
-The [seven-landmark camera](../../../n64_mechanics/landmarks.omg) excludes the plate. The previous 39.80 × 19.40 mm profile left much larger borders than the reference view, especially at the bottom. Camera residuals of about 9 px RMS and the lack of a clean recess on the archived surface preclude using either as calibrated tooling data. These dimensions describe the replacement design.
+The [direct Wesk conversion](https://github.com/CathedralOS/Nostalgia/blob/465c0294/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) has openings in the panel. At X = 0 the floor still reads Z = 89.339 and 88.012 mm at Y = 42.125 and 60.125, while the surrounding wall reaches 92.081 and 89.695 at Y = 32.125 and 65.125. Compare additional stations with the [scattered section check](../../axial.omg). It takes the greatest Z on the finished upper and retains the two sides separately. The [oblique camera](../../../n64_mechanics/landmarks.omg) excludes this part from its fit. Inspect `loaded` and `fascia` to review the fitted result. Camera residuals around 9 px RMS and the uncertainty of the archive preclude using either as calibrated tooling data.
+
+For a separate contour check, start at |X| = 12 and step outward in 0.40 mm increments. Read the first Z more than 0.65 mm above the fitted floor at each height, starting at Y = 34.125 and stepping 2 mm through 62.125. The half-width agrees to one station on both sides at 13 of 15 heights. At the lower tangent the replacement reaches 15.60 instead of 12.40–13.20. At Y = 58.125 it reaches 24.00 instead of 24.80–25.20. The upper corners leave room for the plugs. The archive has a rounded transition to the recess, so this threshold depends on the edge treatment.
+
+### Backing and fit
+
+Cutting a 2.05 mm recess into a 2.20 mm blank alone would leave only 0.15 mm of nominal stock at the centre. Fuse a chamfered backing to the inside before cutting. Taper it from 1.40 mm at the seat datum by 0.0075 mm per millimetre of local rise. The first 1.50 mm constant-thickness trial left only about 0.15 mm between the backing and the upper screw tower at X = 12, Z = 82.30. A narrow connecting web would leave two similarly restricted passages. The taper preserves both the existing screw and a wider passage.
+
+Check the passage with a physical sample before selecting a manufacturing process. It opens up again above the backing. Verify wash access and complete resin removal for a print. For moulding, review the undercut, core access, shrinkage, sink and stress around the post. The nominal gaps below exclude process tolerances.
 
 | Console diagnostic | What it checks |
 |---|---|
-| `BADGE_STOCK` | 97 additional normal sections on the finished shell. Trace the centre, all corners of a profile 0.03 mm inside the cutter allowance, and the midpoints. The first continuous wall must exceed 1.20 mm. The measured minimum was 1.524 mm. |
+| `BADGE_PROFILE` | 14 sections per side with RMS below 0.20 mm and peak below 0.40 mm. Left and right RMS fell from 0.771 and 0.786 on [the 0.68 mm pocket](https://github.com/CathedralOS/Nostalgia/tree/46e00a0a/consoles/n64/hardware/enclosure/assets) to 0.053 and 0.042 mm. Peak errors fell from 1.362 and 1.407 to 0.098 and 0.079 mm. |
+| `BADGE_LAND` | Project the widest plate section into the narrowest cutter section. Require at least 0.20 mm normal to each edge and at least 0.50° of cutter draft. The minimum inset was 0.219 mm and the minimum taper was 0.053 mm in 3.00 mm. |
+| `BADGE_BACKING` | Keep the full backing at least 0.30 mm ahead of the [upper post](../fastener_stack.omg) before forming their unions. The Z intervals give 0.348 mm of separation. |
+| `BADGE_STOCK` | 97 additional normal sections on the finished shell. Trace the centre, all corners of a profile 0.03 mm inside the cutter allowance, and the midpoints. The first continuous wall must exceed 1.20 mm. The measured minimum was 1.286 mm. |
 | `JOYBUS badge` | Screen each finished two-port housing against the plate. The [plug tests](../../joybus/inspection.omg) also reserve 0.35 mm outside its X extent along all four extraction paths. |
-| `TRANSFER_FACE` | Require every finished stroke to lie at least 2.00 mm inside the flat face. Check its contact plane and 0.08 mm dry height within 0.001 mm. The measured minimum inset was 3.869 mm. |
+| `TRANSFER_FACE` | Require every finished stroke to lie at least 2.00 mm inside the flat face. Check its contact plane and 0.08 mm dry height within 0.001 mm. The measured minimum inset was 5.362 mm. |
 
 ### Print stock
 

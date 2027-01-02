@@ -100,9 +100,9 @@ To reproduce the review, intersect Y-parallel lines with the finished triangles.
 | --- | --- | --- |
 | [Earlier shell](https://github.com/CathedralOS/Nostalgia/tree/fb595ade/consoles/n64/hardware/enclosure/assets) | 2.637, 4.261 | 2.853, 4.419 |
 | Pitch correction only | 0.936, 2.217 | 1.065, 2.375 |
-| Pitch and continuous roll | 0.136, 0.253 | 0.157, 0.269 |
+| Pitch, continuous roll and deeper plate seat | 0.136, 0.253 | 0.157, 0.270 |
 
-These readings compare two models in the same assembly frame. They do not establish mould or part tolerances. The centreline is a separate check near the plate. At X = 0, Z = 81 the revised shell reaches Y = 69.28 against 69.73 on the archive. At Z = 88 the height discrepancy exceeds 1 mm where the plate draft constrains the curved edge. Review [the fitted frontal and oblique views](../../../../../tools/n64_mechanics/README.md#front-cameras) together with the [lid travel](../../../../../tools/n64_cad_compile/console/expansion/README.md) and both switch strokes.
+These readings compare two models in the same assembly frame. They do not establish mould or part tolerances. The centreline is a separate check near the plate. At X = 0, Z = 81 the revised shell reaches Y = 69.28 against 69.73 on the archive. At Z = 88 the [revised panel and plate seat](../../../../../tools/n64_cad_compile/console/apron/README.md#panel-and-registration) bring the height from 67.469 to 69.061 mm against 69.224. At Z = 89 the height is 68.573 against 68.590. Review [the fitted frontal and oblique views](../../../../../tools/n64_mechanics/README.md#front-cameras) together with the [lid travel](../../../../../tools/n64_cad_compile/console/expansion/README.md) and both switch strokes.
 
 ### Inner end of the shelf
 
