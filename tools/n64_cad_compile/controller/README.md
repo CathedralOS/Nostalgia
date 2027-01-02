@@ -158,7 +158,7 @@ against the grommet seat. Neither tool action has been qualified.
 
 ### Side-action study
 
-After the [brow return](deck/README.md#inside-the-brow-above-the-cable),
+At `43189045`, after the [brow return](deck/README.md#inside-the-brow-above-the-cable),
 the paired Y survey still reports blocked regions. Check possible
 directions from the exported shells in their common millimetre frame.
 A die insert must clear both opposing walls and have room to withdraw.
@@ -189,6 +189,16 @@ captured features needing a different parting surface, split insert or
 redesign. The three sampled directions cannot rule out an oblique tool.
 The screen leaves slide thickness, shutoffs, travel and whole-tool
 interference unverified. It changes no qualification result.
+
+The [revised shoulder return](shoulder/README.md#inspect-the-hinge-end)
+reduces the sum of upper obstruction pairs from 71.154 to 45.333 mm².
+The 26/27 exit pairs now round to 0.000 mm². Pairs where those
+features are the entry still include small overlaps near the hinge.
+On the lower half the all-pair sum goes from 109.142 to 109.153 mm².
+Both halves remain blocked. The upper and lower blocked face counts
+change from 2210 and 3214 to 2060 and 3216, while the sparse ray test
+changes from 3 and 4 to 5 and 3. Ray and face locations move with
+the tessellation. Compare fixed-location columns as well.
 
 ## Optical stick and rear Z button
 
