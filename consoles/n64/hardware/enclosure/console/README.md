@@ -349,9 +349,9 @@ For an additional check between fitted columns, sample the uppermost Y on both s
  Z   18.5   18.375  18.125  17.875  17.5  17.125  16.75  16.25  15.625  14.875  14.0  12.875  11.875  11.25  10.5
 ```
 
-From Z − 4 to Z + 2 at 0.125 mm pitch, measure each direct hit to the nearest segment of the exported YZ section within ±2 mm in Z, sampled at the same pitch. Never connect across missing hits. Repeating these 1,470 point comparisons at full decoded precision gives 0.362 mm RMS and 2.436 mm peak on the first refit. The end refit gives 0.344 and 2.409 mm. With the new openings those values worsen to **0.405 and 4.076 mm**. Keep this result. At X = −4.5 and Z = 14.375 the archive has Y = 59.895. The new opening is through there. Its first subsequent top sample at Z = 14.750 has Y = 63.953. A vertical wall can be absent from an upper envelope.
+From Z − 4 to Z + 2 at 0.125 mm pitch, measure each direct hit to the nearest segment of the exported YZ section within ±2 mm in Z, sampled at the same pitch. Never connect across missing hits. Repeating these 1,470 point comparisons at full decoded precision gives 0.362 mm RMS and 2.436 mm peak on the first refit. The end refit gives 0.344 and 2.409 mm. With the initial revised openings those values worsen to 0.405 and 4.076 mm. With the current clearance allowance they measure **0.408 and 4.076 mm**. Keep this result. At X = −4.5 and Z = 14.375 the archive has Y = 59.895. The new opening is through there. Its first subsequent top sample at Z = 14.750 has Y = 63.953. A vertical wall can be absent from an upper envelope.
 
-Also intersect each triangle of each finished part with the same X plane. Measure the shortest distance from every one of the same 1,470 archive points to these YZ segments, including vertical walls and the underside. This broader search gives 0.333 / 1.061 mm on the first refit, 0.315 / 0.986 on the end refit and 0.304 / 0.906 on the new openings. The last peak is at X = 13.5 and Z = 13.5. A nearby inner face can satisfy this distance test. It cannot resolve the difference in opening coverage. Confirm wall position and through depth on physical sections before tooling.
+Also intersect each triangle of each finished part with the same X plane. Measure the shortest distance from every one of the same 1,470 archive points to these YZ segments, including vertical walls and the underside. This broader search gives 0.333 / 1.061 mm on the first refit, 0.315 / 0.986 on the end refit and 0.304 / 0.906 on the initial revised openings (peak at X = 13.5, Z = 13.5) and 0.304 / 0.949 with the clearance allowance (peak at X = −4.5, Z = 14.375). A nearby inner face can satisfy this distance test. It cannot resolve the difference in opening coverage. Confirm wall position and through depth on physical sections before tooling.
 
 Extend this independent comparison along the two returns using the same pitch and bounds at the following additional paired stations. Each side contributes 980 points. The left RMS / peak falls from 0.218 / 0.533 mm to 0.204 / 0.451 mm. The right RMS falls from 0.230 to 0.228 mm and its peak rises from 0.459 to 0.468 mm. All 3,430 reference heights and corresponding segments were present. These are directed distances to sampled polylines. They do not bound the surface error between sections.
 
@@ -419,7 +419,23 @@ The largest remaining lower-wall discrepancy is 1.93 mm near the rear. The rear 
 
 Run `n64_cad_compile console` and check all four `LOUVERS` records. The compiler samples the finished shell independently of the cutter locations at Y = 15.63 and 21.63 mm from Z = 7.463 down to −77.537 in 0.10 mm steps. Fabrica brackets every gap with material and air samples. Require 14 per side, widths within 2.20–2.60 mm, at least 2.60 mm between them and centre brackets within 0.15 mm of the nominal pattern. The previous 5.80 mm pitch also gave 14 openings, but its first centre bracket missed by up to 3.663 mm. The new bound is 0.063 mm. These are sampled opening checks. The separate elbow and ramp gauges test the paths behind the wall.
 
-Shorter roof slots reduce nominal projected open area from about 1,000 to 714 mm², using the actual cutter polygons. The [electrical thermal model](../../electrical/power_tree.omg) uses assumed thermal resistances. Recheck cooling under sustained load, especially with an Expansion Pak. The gauges test local paths. Neither these areas nor the clearance checks establish airflow, cooling, strength or RF performance. Verify package sourcing, thermal contact, preload, tab relief, springback, bend allowances, grounding, isolation and heat flux on a physical assembly. The exports are formed shapes without a flat-pattern development.
+Use `n64_deck_trace --grille build/n64_cad_top.stl` to check the
+[finished case](../../../../../tools/n64_cad_compile/console/grille.omg).
+The nineteen cutter polygons total **896.973 mm²**. For the STL, read
+`GRILLE_AREA` only after all 608 strips have cleared. The inscribed
+rectangles total **888.439 mm²**. The earlier 714 mm² estimate referred
+to a different slot bank.
+
+Each slot uses 32 [closed strips](https://github.com/CathedralOS/Fabrica/blob/6944f18/source/geometry/reference/README.md#measure-a-clear-opening-through-a-part)
+with 0.01 mm reserved at each outer side. Each rectangle spans the
+common Z interval through the full shell around the nominal mid-depth.
+A hidden web at X = 0.227…0.233, Z = 2.64…2.86 mm in a trial mesh
+cleared all 18 centreline checks. The strip at X = 0.164…0.247 caught
+it. Look up `blocked_face` in the original triangle order. A blocked
+or unbounded strip stops the measurement. The shell projection
+excludes the cartridge doors, shielding and boards.
+
+The [electrical thermal model](../../electrical/power_tree.omg) uses assumed thermal resistances. Recheck cooling under sustained load, especially with an Expansion Pak. The gauges test local paths. Neither these areas nor the clearance checks establish airflow, cooling, strength or RF performance. Verify package sourcing, thermal contact, preload, tab relief, springback, bend allowances, grounding, isolation and heat flux on a physical assembly. The exports are formed shapes without a flat-pattern development.
 
 ### Board scale and evidence
 
