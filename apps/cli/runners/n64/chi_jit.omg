@@ -1,0 +1,509 @@
+// Zero-`Unsafe` In-Process VR4300 Chi JIT CLI Runner (`apps/cli/runners/n64/chi_jit.omg`).
+//
+// Compiles or loads up to 4 disjoint 64-block VR4300 Chi clusters (256 hot KSEG0 blocks)
+// via `host/chi_jit/provider_cache.omg` (BLAKE3 + Mach-O64/ELF64 verified on-disk cache),
+// executes live frames using `invoke_vr4300_chi_pool4` + `console_step_scheduled_for_chi`,
+// and retires every linear `CodePlacement` cleanly (`0` leaked W^X pages).
+
+use {omega}/compiler/compiler.omg as compiler;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {system}/executable_installation/executable_installation.omg as exec;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_mips}/vr4300_lifter.omg as vr4300_lifter;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/chi_cluster_hook.omg as chi_hook;
+use {nostalgia_host_chi_jit}/vr4300_chi_cluster_host.omg as chi_host;
+use {nostalgia_host_chi_jit}/provider_cache.omg as chi_cache;
+
+const CLI_CHI_MAX_BLOCKS_PER_CLUSTER: u64 = 64u64;
+const CLI_CHI_STEPS_PER_FRAME: u64 = 2_500_000u64;
+
+public data CliChiJitStats [copy] {
+    active: bool8;
+    clusters: u64;
+    blocks: u64;
+    cache_hits: u64;
+    dispatches: u64;
+    insts: u64;
+    retired_clean: bool8;
+}
+
+public machine run_n64_cli_chi_jit_frames<'mem>(
+    console: @'mem mutable |n64_core|::N64Console,
+    rdram: @'mem mutable [u8],
+    hidden: @'mem mutable [u8],
+    rom_z64: @'mem [u8],
+    sram: @'mem mutable [u8],
+    cache_dir: @[u8],
+    frames: u64
+) -> CliChiJitStats
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable hot_pcs: [u64; 256];
+    let n_hot: u64 = |n64_core|::extract_n64_hot_tier1_pcs(@$console, @mutable hot_pcs[..], 256u64);
+    let session: |compiler|::CompilerSession = |chi_host|::open_host_chi_session();
+    let stats: CliChiJitStats = match (session.session_token != 0u64) && (n_hot > 0u64) && (frames > 0u64) {
+        false -> {
+            step_fallback_frames(console, rdram, hidden, rom_z64, sram, frames);
+            CliChiJitStats { retired_clean: true, .. }
+        },
+        true -> blocks? load_c0(console, rdram, hidden, rom_z64, sram, session, cache_dir, @hot_pcs[..], n_hot, frames)
+    };
+    stats
+
+    machine with_retired(s: CliChiJitStats, clean: bool8) -> CliChiJitStats reaches none {
+        CliChiJitStats {
+            active: s.active,
+            clusters: s.clusters,
+            blocks: s.blocks,
+            cache_hits: s.cache_hits,
+            dispatches: s.dispatches,
+            insts: s.insts,
+            retired_clean: clean
+        }
+    }
+
+    machine load_c0(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        hot_pcs: @[u64],
+        n_hot: u64,
+        frames: u64
+    ) -> CliChiJitStats
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable excl: [u64; 256];
+        let r0: |chi_cache|::Vr4300ChiCachedResult = blocks? |chi_cache|::compile_or_load_cached_vr4300_chi_cluster(
+            session, cache_dir, @$rdram, hot_pcs, n_hot, @excl[..], 0u64, CLI_CHI_MAX_BLOCKS_PER_CLUSTER
+        );
+        let out: CliChiJitStats = match move r0 {
+            |chi_cache|::Vr4300ChiCachedResult::Failed { .. } -> {
+                step_fallback_frames(console, rdram, hidden, rom_z64, sram, frames);
+                CliChiJitStats { retired_clean: true, .. }
+            },
+            |chi_cache|::Vr4300ChiCachedResult::Ready { meta as m0, placement as p0, entry_offset as off0, cache_hit as h0, cache_key as _ } -> {
+                mutable tbl: |chi_hook|::N64ChiClusterTable = |chi_hook|::create_n64_chi_cluster_table();
+                |n64_core|::console_load_chi_cluster(console, @mutable tbl, @$rdram, @m0);
+                mutable ex1: u64 = 0u64;
+                |chi_host|::append_cluster_pcs_to_excl(@mutable excl, @mutable ex1, @m0);
+                let ch0: u64 = match h0 { true -> 1u64, false -> 0u64 };
+                blocks? load_c1(console, rdram, hidden, rom_z64, sram, session, cache_dir, hot_pcs, n_hot, @mutable excl, ex1, @mutable tbl, move p0, off0, ch0, frames)
+            }
+        };
+        out
+    }
+
+    machine load_c1(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        hot_pcs: @[u64],
+        n_hot: u64,
+        excl: @mutable [u64; 256],
+        ex_cnt: u64,
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        p0: |exec|::CodePlacement,
+        off0: u64,
+        hits: u64,
+        frames: u64
+    ) -> CliChiJitStats
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let r1: |chi_cache|::Vr4300ChiCachedResult = blocks? |chi_cache|::compile_or_load_cached_vr4300_chi_cluster(
+            session, cache_dir, @$rdram, hot_pcs, n_hot, @excl[..], ex_cnt, CLI_CHI_MAX_BLOCKS_PER_CLUSTER
+        );
+        let out: CliChiJitStats = match move r1 {
+            |chi_cache|::Vr4300ChiCachedResult::Failed { .. } -> {
+                let s: CliChiJitStats = run_pool_frames(console, rdram, hidden, rom_z64, sram, tbl, @p0, off0, @p0, 0u64, @p0, 0u64, @p0, 0u64, hits, frames);
+                let rt0: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p0);
+                with_retired(s, rt0)
+            },
+            |chi_cache|::Vr4300ChiCachedResult::Ready { meta as m1, placement as p1, entry_offset as off1, cache_hit as h1, cache_key as _ } -> {
+                _ = |n64_core|::console_append_chi_cluster(console, tbl, @$rdram, @m1);
+                mutable ex2: u64 = ex_cnt;
+                |chi_host|::append_cluster_pcs_to_excl(excl, @mutable ex2, @m1);
+                let ch1: u64 = hits +% (match h1 { true -> 1u64, false -> 0u64 });
+                blocks? load_c2(console, rdram, hidden, rom_z64, sram, session, cache_dir, hot_pcs, n_hot, excl, ex2, tbl, move p0, off0, move p1, off1, ch1, frames)
+            }
+        };
+        out
+    }
+
+    machine load_c2(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        hot_pcs: @[u64],
+        n_hot: u64,
+        excl: @mutable [u64; 256],
+        ex_cnt: u64,
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        p0: |exec|::CodePlacement, off0: u64,
+        p1: |exec|::CodePlacement, off1: u64,
+        hits: u64,
+        frames: u64
+    ) -> CliChiJitStats
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let r2: |chi_cache|::Vr4300ChiCachedResult = blocks? |chi_cache|::compile_or_load_cached_vr4300_chi_cluster(
+            session, cache_dir, @$rdram, hot_pcs, n_hot, @excl[..], ex_cnt, CLI_CHI_MAX_BLOCKS_PER_CLUSTER
+        );
+        let out: CliChiJitStats = match move r2 {
+            |chi_cache|::Vr4300ChiCachedResult::Failed { .. } -> {
+                let s: CliChiJitStats = run_pool_frames(console, rdram, hidden, rom_z64, sram, tbl, @p0, off0, @p1, off1, @p0, 0u64, @p0, 0u64, hits, frames);
+                let rt0: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p0);
+                let rt1: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p1);
+                with_retired(s, rt0 && rt1)
+            },
+            |chi_cache|::Vr4300ChiCachedResult::Ready { meta as m2, placement as p2, entry_offset as off2, cache_hit as h2, cache_key as _ } -> {
+                _ = |n64_core|::console_append_chi_cluster(console, tbl, @$rdram, @m2);
+                mutable ex3: u64 = ex_cnt;
+                |chi_host|::append_cluster_pcs_to_excl(excl, @mutable ex3, @m2);
+                let ch2: u64 = hits +% (match h2 { true -> 1u64, false -> 0u64 });
+                blocks? load_c3(console, rdram, hidden, rom_z64, sram, session, cache_dir, hot_pcs, n_hot, excl, ex3, tbl, move p0, off0, move p1, off1, move p2, off2, ch2, frames)
+            }
+        };
+        out
+    }
+
+    machine load_c3(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        hot_pcs: @[u64],
+        n_hot: u64,
+        excl: @mutable [u64; 256],
+        ex_cnt: u64,
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        p0: |exec|::CodePlacement, off0: u64,
+        p1: |exec|::CodePlacement, off1: u64,
+        p2: |exec|::CodePlacement, off2: u64,
+        hits: u64,
+        frames: u64
+    ) -> CliChiJitStats
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let r3: |chi_cache|::Vr4300ChiCachedResult = blocks? |chi_cache|::compile_or_load_cached_vr4300_chi_cluster(
+            session, cache_dir, @$rdram, hot_pcs, n_hot, @excl[..], ex_cnt, CLI_CHI_MAX_BLOCKS_PER_CLUSTER
+        );
+        let out: CliChiJitStats = match move r3 {
+            |chi_cache|::Vr4300ChiCachedResult::Failed { .. } -> {
+                let s: CliChiJitStats = run_pool_frames(console, rdram, hidden, rom_z64, sram, tbl, @p0, off0, @p1, off1, @p2, off2, @p0, 0u64, hits, frames);
+                let rt0: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p0);
+                let rt1: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p1);
+                let rt2: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p2);
+                with_retired(s, rt0 && rt1 && rt2)
+            },
+            |chi_cache|::Vr4300ChiCachedResult::Ready { meta as m3, placement as p3, entry_offset as off3, cache_hit as h3, cache_key as _ } -> {
+                _ = |n64_core|::console_append_chi_cluster(console, tbl, @$rdram, @m3);
+                let ch3: u64 = hits +% (match h3 { true -> 1u64, false -> 0u64 });
+                let s: CliChiJitStats = run_pool_frames(console, rdram, hidden, rom_z64, sram, tbl, @p0, off0, @p1, off1, @p2, off2, @p3, off3, ch3, frames);
+                let rt0: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p0);
+                let rt1: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p1);
+                let rt2: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p2);
+                let rt3: bool8 = |chi_host|::retire_vr4300_chi_cluster(move p3);
+                with_retired(s, rt0 && rt1 && rt2 && rt3)
+            }
+        };
+        out
+    }
+
+    machine run_pool_frames(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        cache_hits: u64,
+        frames: u64
+    ) -> CliChiJitStats
+        reaches |vm|::OsPageMemory
+    {
+        mutable st_buf: [u64; 1792];
+        frame_lp(console, rdram, hidden, rom_z64, sram, tbl, @mutable st_buf, p0, off0, p1, off1, p2, off2, p3, off3, 0u64, frames);
+        |n64_core|::console_flush_chi_cluster_state(console, tbl, @mutable st_buf[..]);
+        CliChiJitStats {
+            active: true,
+            clusters: tbl.cluster_count,
+            blocks: tbl.block_count,
+            cache_hits: cache_hits,
+            dispatches: tbl.total_dispatches,
+            insts: tbl.total_insts,
+            retired_clean: true
+        }
+    }
+
+    machine frame_lp(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        idx: u64,
+        total: u64
+    )
+        requires idx <= total
+        terminates by total - idx
+        reaches |vm|::OsPageMemory
+    {
+        transition idx < total { false -> {}, true -> one_frame(console, rdram, hidden, rom_z64, sram, tbl, st_buf, p0, off0, p1, off1, p2, off2, p3, off3, idx, total) }
+    }
+
+    machine one_frame(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        idx: u64,
+        total: u64
+    )
+        requires idx < total
+        terminates by total - idx
+        reaches |vm|::OsPageMemory
+    {
+        let start_f: u64 = console.io.vi_completed_frames;
+        mutable poll_path: |vr4300_lifter|::MaskedPollPath = |vr4300_lifter|::MaskedPollPath { .. };
+        step_frame_batches(console, rdram, hidden, rom_z64, sram, tbl, st_buf, @mutable poll_path, p0, off0, p1, off1, p2, off2, p3, off3, start_f, CLI_CHI_STEPS_PER_FRAME);
+        frame_lp(console, rdram, hidden, rom_z64, sram, tbl, st_buf, p0, off0, p1, off1, p2, off2, p3, off3, idx + 1u64, total);
+    }
+
+    machine step_frame_batches(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        poll_path: @mutable |vr4300_lifter|::MaskedPollPath,
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        start_f: u64,
+        rem_steps: u64
+    )
+        terminates by rem_steps
+        reaches |vm|::OsPageMemory
+    {
+        transition rem_steps == 0u64 {
+            true -> {},
+            false -> run_batch(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, start_f, rem_steps)
+        }
+    }
+
+    machine run_batch(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        poll_path: @mutable |vr4300_lifter|::MaskedPollPath,
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        start_f: u64,
+        rem_steps: u64
+    )
+        requires rem_steps > 0u64
+        terminates by rem_steps
+        reaches |vm|::OsPageMemory
+    {
+        let batch_n: u64 = match rem_steps > 256u64 { true -> 256u64, false -> rem_steps };
+        let was_halted: bool8 = |n64_core|::console_prepare_chi_batch(console);
+        let done_b: u64 = inner_loop(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, was_halted, 0u64, batch_n);
+        |n64_core|::console_flush_chi_cluster_state(console, tbl, @mutable st_buf[..]);
+        let stop_f: bool8 = |n64_core|::console_sync_rcp_after_chi_batch(
+            console, rdram, hidden, start_f,
+            match console.has_fatal_fault {
+                true -> |silicon_fault|::StepDisposition::GuestHardwareCrash { fault: console.last_fault },
+                false -> |silicon_fault|::StepDisposition::Completed
+            }
+        );
+        let adv: u64 = match done_b > 0u64 { true -> done_b, false -> 1u64 };
+        let next_rem: u64 = match adv <= rem_steps { true -> rem_steps - adv, false -> 0u64 };
+        transition stop_f || (next_rem == 0u64) {
+            true -> {},
+            false -> step_frame_batches(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, start_f, next_rem)
+        }
+    }
+
+    machine inner_loop(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        poll_path: @mutable |vr4300_lifter|::MaskedPollPath,
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        was_halted: bool8,
+        done: u64,
+        lim: u64
+    ) -> u64
+        requires done <= lim && lim <= 256u64
+        terminates by lim - done
+        reaches |vm|::OsPageMemory
+    {
+        transition done < lim {
+            false -> done,
+            true -> inner_step(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, was_halted, done, lim)
+        }
+    }
+
+    machine inner_step(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        poll_path: @mutable |vr4300_lifter|::MaskedPollPath,
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        was_halted: bool8,
+        done: u64,
+        lim: u64
+    ) -> u64
+        requires done < lim && lim <= 256u64
+        terminates by lim - done
+        reaches |vm|::OsPageMemory
+    {
+        let rem: u64 = lim - done;
+        let arg: u64 = |n64_core|::console_prepare_chi_cluster_call(console, tbl, @$rdram, rem, @mutable st_buf[..]);
+        let executed: u64 = match arg != 0u64 {
+            true -> {
+                let offs: [u64; 4] = [off0, off1, off2, off3];
+                let s: u64 = |chi_host|::invoke_vr4300_chi_pool4(p0, p1, p2, p3, @offs, arg, @mutable st_buf[..], rdram);
+                |n64_core|::console_commit_chi_cluster_call(console, tbl, @mutable st_buf[..], s);
+                s
+            },
+            false -> 0u64
+        };
+        let next_done: u64 = match executed <= rem { true -> done + executed, false -> lim };
+        transition executed > 0u64 {
+            true -> inner_loop(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, was_halted, next_done, lim),
+            false -> inner_fallback(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, was_halted, done, lim)
+        }
+    }
+
+    machine inner_fallback(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        tbl: @mutable |chi_hook|::N64ChiClusterTable,
+        st_buf: @mutable [u64; 1792],
+        poll_path: @mutable |vr4300_lifter|::MaskedPollPath,
+        p0: @|exec|::CodePlacement, off0: u64,
+        p1: @|exec|::CodePlacement, off1: u64,
+        p2: @|exec|::CodePlacement, off2: u64,
+        p3: @|exec|::CodePlacement, off3: u64,
+        was_halted: bool8,
+        done: u64,
+        lim: u64
+    ) -> u64
+        requires done < lim && lim <= 256u64
+        terminates by lim - done
+        reaches |vm|::OsPageMemory
+    {
+        let rem: u64 = lim - done;
+        |n64_core|::console_flush_chi_cluster_state(console, tbl, @mutable st_buf[..]);
+        let fb: |n64_core|::ChiFallbackStepResult = |n64_core|::console_step_scheduled_for_chi(console, rdram, hidden, rom_z64, sram, rem, was_halted, poll_path);
+        let step_n: u64 = match (fb.executed > 0u64) && (fb.executed <= rem) { true -> fb.executed, false -> 1u64 };
+        transition fb.stop_batch {
+            true -> done + step_n,
+            false -> inner_loop(console, rdram, hidden, rom_z64, sram, tbl, st_buf, poll_path, p0, off0, p1, off1, p2, off2, p3, off3, was_halted, done + step_n, lim)
+        }
+    }
+
+    machine step_fallback_frames(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> {},
+            false -> step_one_fb(console, rdram, hidden, rom_z64, sram, remaining)
+        }
+    }
+
+    machine step_one_fb(
+        console: @'mem mutable |n64_core|::N64Console,
+        rdram: @'mem mutable [u8],
+        hidden: @'mem mutable [u8],
+        rom_z64: @'mem [u8],
+        sram: @'mem mutable [u8],
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        _ = |n64_core|::run_n64_until_frame(console, rdram, hidden, rom_z64, sram, CLI_CHI_STEPS_PER_FRAME);
+        step_fallback_frames(console, rdram, hidden, rom_z64, sram, remaining - 1u64);
+    }
+}

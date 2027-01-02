@@ -1,0 +1,873 @@
+// Verified BLAKE3 On-Disk Native Provider Cache for VR4300 Chi Clusters (`provider_cache.omg`).
+//
+// Caches compiled `(native_image, OMGCMPD\0 description)` pairs on disk under a
+// deterministic content-addressed key derived from `(schema_version, host_target,
+// block_pcs[0..n], block_hashes[0..n], block_words[0..n])`.
+//
+// Security & Zero-`Unsafe` Guarantee:
+//   - Warm cache loads pass `(code_bytes, desc_bytes)` straight through
+//     `|native_host|::install_verified`, which cryptographically verifies the
+//     `OMGCMPD\0` BLAKE3 digest AND Mach-O64/ELF64 container structure BEFORE
+//     mapping hardware W^X executable memory!
+//   - Any truncated, corrupted, or tampered cache file is rejected FAIL-CLOSED
+//     and transparently falls back to in-process compilation (`CompilerInvocation`),
+//     then atomically rewrites the cache via `<path>.tmp` + `Filesystem::rename`.
+//   - ZERO `Unsafe`, ZERO `dlopen`, ZERO `ProgramLaunch`.
+
+use {omega}/compiler/chi.omg as chi;
+use {omega}/compiler/compiler.omg as compiler;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {system}/executable_installation/executable_installation.omg as exec;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/provider/native_image.omg as native_img;
+use {system}/virtual_memory/pages.omg as pages;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_mips}/tiers/vr4300_chi_cluster.omg as chi_cl;
+use {silicon_chi_native}/host_provider.omg as native_host;
+use vr4300_chi_cluster_host.omg as cl_host;
+
+const CACHE_FILE_MAGIC: u64 = 0x4E36_3443_4849_0003u64; // "N64CHI\0\3"
+const CACHE_HDR_BYTES: u64 = 32u64;
+const CACHE_MAX_IMAGE_BYTES: u64 = 3_145_728u64;
+const CACHE_MAX_DESC_BYTES: u64 = 1_048_576u64;
+const CACHE_MAX_FILE_BYTES: u64 = 4_194_304u64;
+
+public data Vr4300ChiCachedResult {
+    case Failed(stage: u8);
+    case Ready(
+        meta: |chi_cl|::Vr4300ChiClusterMeta,
+        placement: |exec|::CodePlacement,
+        entry_offset: u64,
+        cache_hit: bool8,
+        cache_key: u64
+    );
+}
+
+// Compute deterministic 64-bit FNV-1a content key for a decoded VR4300 Chi cluster.
+public machine compute_vr4300_chi_cache_key(
+    meta: @|chi_cl|::Vr4300ChiClusterMeta,
+    target_tag: u64
+) -> u64
+    reaches none
+{
+    mutable h: u64 = 0xCBF2_9CE4_8422_2325u64;
+    h = (h ^ CACHE_FILE_MAGIC) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ target_tag) *% 0x0000_0100_0000_01B3u64;
+    let n: u64 = match meta.block_count <= 64u64 { true -> meta.block_count, false -> 64u64 };
+    h = (h ^ n) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ (match meta.uses_cop1 { true -> 1u64, false -> 0u64 })) *% 0x0000_0100_0000_01B3u64;
+    mix_blocks(meta, 0u64, n, h)
+
+    machine mix_blocks(m: @|chi_cl|::Vr4300ChiClusterMeta, i: u64, n: u64, acc: u64) -> u64
+        requires i <= n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> acc, true -> m1(m, i, n, acc) }
+    }
+    machine m1(m: @|chi_cl|::Vr4300ChiClusterMeta, i: u64, n: u64, acc: u64) -> u64
+        requires i < n && n <= 64u64
+        terminates by n - i
+        reaches none
+    {
+        mutable h: u64 = (acc ^ m.block_pcs[i]) *% 0x0000_0100_0000_01B3u64;
+        h = (h ^ m.block_hashes[i]) *% 0x0000_0100_0000_01B3u64;
+        h = (h ^ (m.block_words[i] as u64)) *% 0x0000_0100_0000_01B3u64;
+        mix_blocks(m, i + 1u64, n, h)
+    }
+}
+
+machine put_le64(buf: @mutable [u8], off: u64, v: u64)
+    requires off <= buf.length && (buf.length - off) >= 8u64
+    reaches none
+{
+    buf[off] = (v & 0xFFu64) as u8;
+    buf[off + 1u64] = ((v >> 8u64) & 0xFFu64) as u8;
+    buf[off + 2u64] = ((v >> 16u64) & 0xFFu64) as u8;
+    buf[off + 3u64] = ((v >> 24u64) & 0xFFu64) as u8;
+    buf[off + 4u64] = ((v >> 32u64) & 0xFFu64) as u8;
+    buf[off + 5u64] = ((v >> 40u64) & 0xFFu64) as u8;
+    buf[off + 6u64] = ((v >> 48u64) & 0xFFu64) as u8;
+    buf[off + 7u64] = ((v >> 56u64) & 0xFFu64) as u8;
+}
+
+machine get_le64(buf: @[u8], off: u64) -> u64
+    requires off <= buf.length && (buf.length - off) >= 8u64
+    reaches none
+{
+    (buf[off] as u64)
+        | ((buf[off + 1u64] as u64) <<% 8u64)
+        | ((buf[off + 2u64] as u64) <<% 16u64)
+        | ((buf[off + 3u64] as u64) <<% 24u64)
+        | ((buf[off + 4u64] as u64) <<% 32u64)
+        | ((buf[off + 5u64] as u64) <<% 40u64)
+        | ((buf[off + 6u64] as u64) <<% 48u64)
+        | ((buf[off + 7u64] as u64) <<% 56u64)
+}
+
+machine hex_nibble(v: u64) -> u8
+    reaches none
+{
+    let n: u64 = v & 15u64;
+    transition n < 10u64 { true -> (48u64 +% n) as u8, false -> (87u64 +% n) as u8 }
+}
+
+// Build `<cache_dir>/n64chi_<16hex>.omgp` path into `out[0..512]`. Returns length (`0` on invalid dir).
+public machine format_vr4300_chi_cache_path(
+    cache_dir: @[u8],
+    key: u64,
+    out: @mutable [u8; 512]
+) -> u64
+    ensures result <= 512u64
+    reaches none
+{
+    let ok: bool8 = (cache_dir.length > 0u64) && (cache_dir.length <= 460u64) && |byte_obs|::no_nul(cache_dir);
+    transition !ok {
+        true -> 0u64,
+        false -> build_p(cache_dir, key, out)
+    }
+
+    machine build_p(dir: @[u8], key: u64, out: @mutable [u8; 512]) -> u64
+        requires dir.length > 0u64 && dir.length <= 460u64
+        ensures result <= 512u64
+        reaches none
+    {
+        cp_dir(dir, out, 0u64, dir.length);
+        let p0: u64 = match dir[dir.length - 1u64] == 47u8 {
+            true -> dir.length,
+            false -> {
+                out[dir.length] = 47u8; // '/'
+                dir.length + 1u64
+            }
+        };
+        // "n64chi_" (7 bytes)
+        out[p0] = 110u8; out[p0 + 1u64] = 54u8; out[p0 + 2u64] = 52u8;
+        out[p0 + 3u64] = 99u8; out[p0 + 4u64] = 104u8; out[p0 + 5u64] = 105u8; out[p0 + 6u64] = 95u8;
+        write_hex(out, p0 + 7u64, key, 0u64);
+        let p1: u64 = p0 + 23u64;
+        // ".omgp" (5 bytes)
+        out[p1] = 46u8; out[p1 + 1u64] = 111u8; out[p1 + 2u64] = 109u8; out[p1 + 3u64] = 103u8; out[p1 + 4u64] = 112u8;
+        p1 + 5u64
+    }
+
+    machine cp_dir(src: @[u8], dst: @mutable [u8; 512], i: u64, n: u64)
+        requires i <= n && n <= src.length && n <= 460u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> c1(src, dst, i, n) }
+    }
+    machine c1(src: @[u8], dst: @mutable [u8; 512], i: u64, n: u64)
+        requires i < n && n <= src.length && n <= 460u64
+        terminates by n - i
+        reaches none
+    {
+        dst[i] = src[i];
+        cp_dir(src, dst, i + 1u64, n);
+    }
+
+    machine write_hex(dst: @mutable [u8; 512], base: u64, v: u64, i: u64)
+        requires i <= 16u64 && base <= 480u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        transition i < 16u64 { false -> {}, true -> h1(dst, base, v, i) }
+    }
+    machine h1(dst: @mutable [u8; 512], base: u64, v: u64, i: u64)
+        requires i < 16u64 && base <= 480u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        let sh: u64 = (15u64 - i) *% 4u64;
+        dst[base + i] = hex_nibble(v >>% sh);
+        write_hex(dst, base, v, i + 1u64);
+    }
+}
+
+machine copy_bytes_slice(dst: @mutable [u8], dst_off: u64, src: @[u8])
+    requires dst_off <= dst.length && src.length <= dst.length - dst_off
+    reaches none
+{
+    lp(dst, dst_off, src, 0u64)
+    machine lp(d: @mutable [u8], off: u64, s: @[u8], i: u64)
+        requires i <= s.length && off <= d.length && s.length <= d.length - off
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length { false -> {}, true -> c1(d, off, s, i) }
+    }
+    machine c1(d: @mutable [u8], off: u64, s: @[u8], i: u64)
+        requires i < s.length && off <= d.length && s.length <= d.length - off
+        terminates by s.length - i
+        reaches none
+    {
+        d[off + i] = s[i];
+        lp(d, off, s, i + 1u64);
+    }
+}
+
+// Atomic write of `<path>.tmp` + `Filesystem::rename` (zero partial writes).
+machine write_cache_file_atomic(
+    path: @[u8],
+    contents: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_p: bool8 = (path.length > 0u64) && (path.length <= 500u64) && |byte_obs|::no_nul(path);
+    transition !ok_p {
+        true -> false,
+        false -> blocks? do_write(path, contents)
+    }
+
+    machine do_write(path: @[u8], contents: @[u8]) -> bool8
+        requires path.length > 0u64 && path.length <= 500u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable tmp_buf: [u8; 512];
+        copy_bytes_slice(@mutable tmp_buf[..], 0u64, path);
+        tmp_buf[path.length] = 46u8;
+        tmp_buf[path.length + 1u64] = 116u8;
+        tmp_buf[path.length + 2u64] = 109u8;
+        tmp_buf[path.length + 3u64] = 112u8;
+        let tmp_sl: @[u8] = @tmp_buf[0u64..path.length + 4u64];
+        let wrote: bool8 = match |byte_obs|::no_nul(tmp_sl) {
+            false -> false,
+            true -> blocks? write_raw(tmp_sl as + |fs_paths|::Path, contents)
+        };
+        let renamed: bool8 = match wrote && |byte_obs|::no_nul(tmp_sl) && |byte_obs|::no_nul(path) {
+            false -> false,
+            true -> match blocks? |fs|::Filesystem::rename(tmp_sl as + |fs_paths|::Path, path as + |fs_paths|::Path) {
+                |fs|::UnitResult::Ok -> true,
+                |fs|::UnitResult::Error { .. } -> false
+            }
+        };
+        renamed
+    }
+
+    machine write_raw(valid_path: @[u8] in |fs_paths|::Path, contents: @[u8]) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |fs|::OpenOptions = |fs|::OpenOptions {
+            read: false, write: true, append: false, truncate: true, create: true, create_new: false
+        };
+        let res: |fs|::OpenResult = blocks? |fs|::Filesystem::open_with(valid_path, opts);
+        transition res {
+            |fs|::OpenResult::Error { .. } -> false,
+            |fs|::OpenResult::Ok { file } -> blocks? pump_and_close(file, contents)
+        }
+    }
+
+    machine pump_and_close(file: |fs|::File, contents: @[u8]) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let ok: bool8 = blocks? pump(file, contents, 0u64);
+        _ = blocks? |fs|::Filesystem::close(file);
+        ok
+    }
+
+    machine pump(file: |fs|::File, contents: @[u8], off: u64) -> bool8
+        requires off <= contents.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition off < contents.length { false -> true, true -> blocks? w1(file, contents, off) }
+    }
+    machine w1(file: |fs|::File, contents: @[u8], off: u64) -> bool8
+        requires off < contents.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let rem: u64 = contents.length - off;
+        let io: |fs|::IoResult = blocks? |fs|::Filesystem::write(file, @contents[off..contents.length]);
+        transition io {
+            |fs|::IoResult::Error { .. } -> false,
+            |fs|::IoResult::Ok { count } -> blocks? adv_w(file, contents, off, rem, count)
+        }
+    }
+    machine adv_w(file: |fs|::File, contents: @[u8], off: u64, rem: u64, count: u64) -> bool8
+        requires off < contents.length && rem == (contents.length - off)
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition (count == 0u64) || (count > rem) {
+            true -> false,
+            false -> blocks? pump(file, contents, off + count)
+        }
+    }
+}
+
+// Install a verified `(code_sl, desc_sl)` pair via `install_verified` (BLAKE3 + Mach-O64/ELF64).
+machine install_verified_pair(
+    meta: |chi_cl|::Vr4300ChiClusterMeta,
+    code_sl: @[u8],
+    desc_sl: @[u8],
+    flat_scratch: @mutable [u8],
+    cache_hit: bool8,
+    cache_key: u64
+) -> Vr4300ChiCachedResult
+    reaches |vm|::OsPageMemory
+{
+    let res: Vr4300ChiCachedResult = match |native_host|::install_verified(100u64, code_sl, desc_sl, flat_scratch) {
+        |native_img|::VerifiedNativeInstallResult::Rejected { error as _ } -> Vr4300ChiCachedResult::Failed { stage: 5u8 },
+        |native_img|::VerifiedNativeInstallResult::Ok { placement, layout as img_layout } ->
+            match |native_host|::find_main_export(code_sl, img_layout) {
+                |native_img|::NativeExportLookupResult::Rejected { error as _ } -> {
+                    _ = |cl_host|::retire_vr4300_chi_cluster(move placement);
+                    Vr4300ChiCachedResult::Failed { stage: 6u8 }
+                },
+                |native_img|::NativeExportLookupResult::Ok { offset } ->
+                    match |exec|::resolve_installed_entry(@placement, offset) {
+                        |exec|::InstalledEntryResult::Rejected { error as _ } -> {
+                            _ = |cl_host|::retire_vr4300_chi_cluster(move placement);
+                            Vr4300ChiCachedResult::Failed { stage: 7u8 }
+                        },
+                        |exec|::InstalledEntryResult::Ok { entry as _ } ->
+                            Vr4300ChiCachedResult::Ready {
+                                meta: meta,
+                                placement: move placement,
+                                entry_offset: offset,
+                                cache_hit: cache_hit,
+                                cache_key: cache_key
+                            }
+                    }
+            }
+    };
+    move res
+}
+
+// Try loading and BLAKE3-verifying a cached provider from `cache_path` (strictly fail-closed).
+public machine try_load_verified_cached_provider(
+    cache_path: @[u8],
+    meta: |chi_cl|::Vr4300ChiClusterMeta,
+    expected_key: u64,
+    file_buf: @mutable [u8],
+    flat_scratch: @mutable [u8]
+) -> Vr4300ChiCachedResult
+    requires file_buf.length >= CACHE_MAX_FILE_BYTES && flat_scratch.length >= CACHE_MAX_IMAGE_BYTES
+    blocks?
+    reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let n_read: u64 = match (cache_path.length > 0u64) && |byte_obs|::no_nul(cache_path) {
+        false -> 0u64,
+        true -> match blocks? |fs|::Filesystem::read_all(cache_path as + |fs_paths|::Path, file_buf, CACHE_MAX_FILE_BYTES) {
+            |fs|::IoResult::Ok { count } -> match count <= CACHE_MAX_FILE_BYTES { true -> count, false -> 0u64 },
+            _ -> 0u64
+        }
+    };
+    let res: Vr4300ChiCachedResult = match n_read > CACHE_HDR_BYTES {
+        false -> Vr4300ChiCachedResult::Failed { stage: 10u8 },
+        true -> {
+            let magic: u64 = get_le64(@$file_buf, 0u64);
+            let fkey: u64 = get_le64(@$file_buf, 8u64);
+            let clen: u64 = get_le64(@$file_buf, 16u64);
+            let dlen: u64 = get_le64(@$file_buf, 24u64);
+            let hdr_ok: bool8 = (magic == CACHE_FILE_MAGIC)
+                && (fkey == expected_key)
+                && (clen > 0u64) && (clen <= CACHE_MAX_IMAGE_BYTES)
+                && (dlen > 0u64) && (dlen <= CACHE_MAX_DESC_BYTES)
+                && ((CACHE_HDR_BYTES +% clen +% dlen) == n_read)
+                && (clen <= file_buf.length - CACHE_HDR_BYTES)
+                && (dlen <= file_buf.length - (CACHE_HDR_BYTES + clen));
+            match hdr_ok {
+                false -> Vr4300ChiCachedResult::Failed { stage: 11u8 },
+                true -> {
+                    let code_sl: @[u8] = @file_buf[CACHE_HDR_BYTES..(CACHE_HDR_BYTES + clen)];
+                    let desc_sl: @[u8] = @file_buf[(CACHE_HDR_BYTES + clen)..(CACHE_HDR_BYTES + clen + dlen)];
+                    install_verified_pair(meta, code_sl, desc_sl, @mutable flat_scratch[0u64..CACHE_MAX_IMAGE_BYTES], true, expected_key)
+                }
+            }
+        }
+    };
+    move res
+}
+
+machine rel_alloc_u8(a: |pages|::ZeroedAllocation<u8>)
+    reaches |vm|::OsPageMemory
+{
+    match move a {
+        |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage),
+        _ -> {}
+    };
+}
+
+// Compile OR load from verified BLAKE3 on-disk provider cache (`<cache_dir>/n64chi_<key>.omgp`).
+// Warm hit installs directly through `|native_host|::install_verified` in < 1-2 ms!
+// Cache miss or tampered cache file falls back fail-closed to in-process compilation and
+// atomically writes the verified `(image, OMGCMPD\0)` pair back to disk.
+public machine compile_or_load_cached_vr4300_chi_cluster(
+    session: |compiler|::CompilerSession,
+    cache_dir: @[u8],
+    rdram: @[u8],
+    seed_pcs: @[u64],
+    seed_count: u64,
+    exclude_pcs: @[u64],
+    exclude_count: u64,
+    max_blocks: u64
+) -> Vr4300ChiCachedResult
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let blk_cap: u64 = match max_blocks <= 64u64 { true -> max_blocks, false -> 64u64 };
+    mutable cluster_pcs: [u64; 64];
+    let c_cnt: u64 = |chi_cl|::collect_vr4300_hot_chi_pcs_excluding(rdram, seed_pcs, seed_count, exclude_pcs, exclude_count, @mutable cluster_pcs[..], blk_cap);
+    let outcome: Vr4300ChiCachedResult = match (c_cnt == 0u64) || (session.session_token == 0u64) {
+        true -> Vr4300ChiCachedResult::Failed { stage: 1u8 },
+        false -> blocks? alloc_and_run(session, cache_dir, rdram, @cluster_pcs[..], c_cnt)
+    };
+    move outcome
+
+    machine alloc_and_run(
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        rdram: @[u8],
+        cluster_pcs: @[u64],
+        c_cnt: u64
+    ) -> Vr4300ChiCachedResult
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let a_sc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(CACHE_MAX_FILE_BYTES);
+        let a_im: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(CACHE_MAX_FILE_BYTES);
+        let res: Vr4300ChiCachedResult = match move a_sc {
+            |pages|::ZeroedAllocation::Ready { storage as s_sc } -> match move a_im {
+                |pages|::ZeroedAllocation::Ready { storage as s_im } -> {
+                    mutable b_sc: |pages|::PageBuffer<u8> = move s_sc;
+                    mutable b_im: |pages|::PageBuffer<u8> = move s_im;
+                    let sc: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_sc);
+                    let im: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_im);
+                    let r: Vr4300ChiCachedResult = blocks? run_cached(session, cache_dir, rdram, cluster_pcs, c_cnt, sc, im);
+                    |pages|::release_plain::<u8>(move b_im);
+                    |pages|::release_plain::<u8>(move b_sc);
+                    move r
+                },
+                _ -> {
+                    |pages|::release_plain::<u8>(move s_sc);
+                    Vr4300ChiCachedResult::Failed { stage: 2u8 }
+                }
+            },
+            _ -> {
+                rel_alloc_u8(move a_im);
+                Vr4300ChiCachedResult::Failed { stage: 2u8 }
+            }
+        };
+        move res
+    }
+
+    machine run_cached(
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        rdram: @[u8],
+        cluster_pcs: @[u64],
+        c_cnt: u64,
+        sc: @mutable [u8],
+        im: @mutable [u8]
+    ) -> Vr4300ChiCachedResult
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let ok_sz: bool8 = (sc.length >= CACHE_MAX_FILE_BYTES) && (im.length >= CACHE_MAX_FILE_BYTES);
+        let res: Vr4300ChiCachedResult = match ok_sz {
+            false -> Vr4300ChiCachedResult::Failed { stage: 2u8 },
+            true -> blocks? emit_check_cache(session, cache_dir, rdram, cluster_pcs, c_cnt, sc, im)
+        };
+        move res
+    }
+
+    machine emit_check_cache(
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        rdram: @[u8],
+        cluster_pcs: @[u64],
+        c_cnt: u64,
+        sc: @mutable [u8],
+        im: @mutable [u8]
+    ) -> Vr4300ChiCachedResult
+        requires sc.length >= CACHE_MAX_FILE_BYTES && im.length >= CACHE_MAX_FILE_BYTES
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        // Step 1: Emit `CHI\0` v1 wire module into `im[0..2M]` (< 0.2 ms) to obtain exact `meta` & content hashes!
+        let meta: |chi_cl|::Vr4300ChiClusterMeta = |chi_cl|::emit_vr4300_chi_cluster(
+            rdram, cluster_pcs, c_cnt,
+            @mutable sc[0u64..65536u64],
+            @mutable sc[65536u64..131072u64],
+            @mutable sc[131072u64..196608u64],
+            @mutable sc[196608u64..2097152u64],
+            @mutable sc[2097152u64..3670016u64],
+            @mutable sc[3670016u64..4194304u64],
+            @mutable im[0u64..2097152u64]
+        );
+        let can_use: bool8 = meta.ok && (meta.bytes_written > 0u64) && (meta.bytes_written <= 2097152u64);
+        transition !can_use {
+            true -> Vr4300ChiCachedResult::Failed { stage: 3u8 },
+            false -> blocks? lookup_or_compile(session, cache_dir, rdram, cluster_pcs, c_cnt, meta, sc, im)
+        }
+    }
+
+    machine lookup_or_compile(
+        session: |compiler|::CompilerSession,
+        cache_dir: @[u8],
+        rdram: @[u8],
+        cluster_pcs: @[u64],
+        c_cnt: u64,
+        meta: |chi_cl|::Vr4300ChiClusterMeta,
+        sc: @mutable [u8],
+        im: @mutable [u8]
+    ) -> Vr4300ChiCachedResult
+        requires sc.length >= CACHE_MAX_FILE_BYTES && im.length >= CACHE_MAX_FILE_BYTES
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let env: |compiler|::TargetEnvironment = |native_host|::host_target_environment();
+        let arch_t: u64 = match env.architecture {
+            |compiler|::TargetArchitecture::X86_64 -> 1u64,
+            |compiler|::TargetArchitecture::Arm64 -> 2u64,
+            |compiler|::TargetArchitecture::Wasm32 -> 3u64,
+            |compiler|::TargetArchitecture::Wasm64 -> 4u64
+        };
+        let os_t: u64 = match env.operating_system {
+            |compiler|::TargetOperatingSystem::Linux -> 1u64,
+            |compiler|::TargetOperatingSystem::MacOs -> 2u64,
+            |compiler|::TargetOperatingSystem::Windows -> 3u64,
+            |compiler|::TargetOperatingSystem::Wasi -> 4u64,
+            |compiler|::TargetOperatingSystem::Freestanding -> 5u64
+        };
+        let target_tag: u64 = (arch_t <<% 8u64) | os_t;
+        let key: u64 = compute_vr4300_chi_cache_key(@meta, target_tag);
+        mutable path_buf: [u8; 512];
+        let plen: u64 = format_vr4300_chi_cache_path(cache_dir, key, @mutable path_buf);
+        transition (plen > 0u64) && (plen <= 512u64) {
+            false -> blocks? compile_on_miss(session, rdram, cluster_pcs, c_cnt, @path_buf[0u64..0u64], key, sc, im),
+            true -> blocks? lookup_with_path(session, rdram, cluster_pcs, c_cnt, meta, @path_buf[0u64..plen], key, sc, im)
+        }
+    }
+
+    machine lookup_with_path(
+        session: |compiler|::CompilerSession,
+        rdram: @[u8],
+        cluster_pcs: @[u64],
+        c_cnt: u64,
+        meta: |chi_cl|::Vr4300ChiClusterMeta,
+        cpath: @[u8],
+        key: u64,
+        sc: @mutable [u8],
+        im: @mutable [u8]
+    ) -> Vr4300ChiCachedResult
+        requires sc.length >= CACHE_MAX_FILE_BYTES && im.length >= CACHE_MAX_FILE_BYTES
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let hit_res: Vr4300ChiCachedResult = blocks? try_load_verified_cached_provider(cpath, meta, key, sc, im);
+        let final_res: Vr4300ChiCachedResult = match move hit_res {
+            Vr4300ChiCachedResult::Ready { meta as hm, placement, entry_offset, cache_hit, cache_key } ->
+                Vr4300ChiCachedResult::Ready {
+                    meta: hm,
+                    placement: move placement,
+                    entry_offset: entry_offset,
+                    cache_hit: cache_hit,
+                    cache_key: cache_key
+                },
+            Vr4300ChiCachedResult::Failed { stage as _ } ->
+                blocks? compile_on_miss(session, rdram, cluster_pcs, c_cnt, cpath, key, sc, im)
+        };
+        move final_res
+    }
+
+    machine compile_on_miss(
+        session: |compiler|::CompilerSession,
+        rdram: @[u8],
+        cluster_pcs: @[u64],
+        c_cnt: u64,
+        cpath: @[u8],
+        key: u64,
+        sc: @mutable [u8],
+        im: @mutable [u8]
+    ) -> Vr4300ChiCachedResult
+        requires sc.length >= CACHE_MAX_FILE_BYTES && im.length >= CACHE_MAX_FILE_BYTES
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let meta2: |chi_cl|::Vr4300ChiClusterMeta = |chi_cl|::emit_vr4300_chi_cluster(
+            rdram, cluster_pcs, c_cnt,
+            @mutable sc[0u64..65536u64],
+            @mutable sc[65536u64..131072u64],
+            @mutable sc[131072u64..196608u64],
+            @mutable sc[196608u64..2097152u64],
+            @mutable sc[2097152u64..3670016u64],
+            @mutable sc[3670016u64..4194304u64],
+            @mutable im[0u64..2097152u64]
+        );
+        let ok_w: bool8 = meta2.ok && (meta2.bytes_written > 0u64) && (meta2.bytes_written <= 2097152u64);
+        let out: Vr4300ChiCachedResult = match ok_w {
+            false -> Vr4300ChiCachedResult::Failed { stage: 3u8 },
+            true -> {
+                let req: |compiler|::CompileChiRequest = |compiler|::compile_chi_request(
+                    session, |chi|::ChiArtifact::WireBytes { bytes: @im[0u64..meta2.bytes_written] }
+                );
+                mutable diags: [|compiler|::CompileDiagnostic; 1] = [
+                    |compiler|::CompileDiagnostic {
+                        severity: |compiler|::CompileDiagnosticSeverity::Error,
+                        origin: |chi|::ChiOrigin::None,
+                        ..
+                    }
+                ];
+                mutable dtext: [u8; 256];
+                let cres: |compiler|::CompileProviderResult = |compiler|::compile_chi_to_provider(
+                    req, @mutable sc[0u64..CACHE_MAX_IMAGE_BYTES], @mutable sc[CACHE_MAX_IMAGE_BYTES..CACHE_MAX_FILE_BYTES],
+                    @mutable diags[..], @mutable dtext[..]
+                );
+                let nsz: u64 = cres.native_bytes_written;
+                let dsz: u64 = cres.description_bytes_written;
+                let comp_ok: bool8 = (cres.status in |compiler|::CompileStatus::Succeeded)
+                    && (nsz > 0u64) && (nsz <= CACHE_MAX_IMAGE_BYTES)
+                    && (dsz > 0u64) && (dsz <= CACHE_MAX_DESC_BYTES)
+                    && ((CACHE_HDR_BYTES +% nsz +% dsz) <= CACHE_MAX_FILE_BYTES);
+                match comp_ok {
+                    false -> Vr4300ChiCachedResult::Failed { stage: 4u8 },
+                    true -> {
+                        match (cpath.length > 0u64) && ((CACHE_HDR_BYTES + nsz + dsz) <= im.length) {
+                            true -> {
+                                put_le64(im, 0u64, CACHE_FILE_MAGIC);
+                                put_le64(im, 8u64, key);
+                                put_le64(im, 16u64, nsz);
+                                put_le64(im, 24u64, dsz);
+                                copy_bytes_slice(im, CACHE_HDR_BYTES, @sc[0u64..nsz]);
+                                copy_bytes_slice(im, CACHE_HDR_BYTES + nsz, @sc[CACHE_MAX_IMAGE_BYTES..(CACHE_MAX_IMAGE_BYTES + dsz)]);
+                                _ = blocks? write_cache_file_atomic(cpath, @im[0u64..(CACHE_HDR_BYTES + nsz + dsz)]);
+                            },
+                            false -> {}
+                        };
+                        install_verified_pair(
+                            meta2,
+                            @sc[0u64..nsz],
+                            @sc[CACHE_MAX_IMAGE_BYTES..(CACHE_MAX_IMAGE_BYTES + dsz)],
+                            @mutable im[0u64..CACHE_MAX_IMAGE_BYTES],
+                            false,
+                            key
+                        )
+                    }
+                }
+            }
+        };
+        move out
+    }
+}
+
+public data ProviderCacheSelfTestReport [copy] {
+    passed: bool8;
+    cold_ok: bool8;
+    warm_hit: bool8;
+    tamper_rejected: bool8;
+    recovery_ok: bool8;
+    retired_clean: bool8;
+}
+
+// End-to-end live verification of the BLAKE3-verified on-disk provider cache:
+//   1. Cold compile -> disk cache write (`cache_hit == false`)
+//   2. Warm reload via `install_verified` (`cache_hit == true`, BLAKE3 + Mach-O64/ELF64)
+//   3. Flip 1 byte in cached native payload -> `try_load_verified_cached_provider` REJECTS FAIL-CLOSED
+//   4. Transparent fallback recompile & overwrite -> exact execution + 0 leaked W^X pages.
+public machine verify_vr4300_chi_provider_cache(
+    session: |compiler|::CompilerSession,
+    cache_dir: @[u8],
+    rdram: @mutable [u8]
+) -> ProviderCacheSelfTestReport
+    requires rdram.length >= 4_194_304u64
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    // Stage a deterministic 6-instruction VR4300 loop at 0x8000_1200 (phys 0x1200)
+    // ADDU $a0,$a0,$v0; XOR $a1,$a1,$a0; ADDU $a0,$a0,$a1; SUBU $v0,$v0,$v1; BNE $v0,$zero,-4; NOP
+    put_be32(rdram, 0x1200u64, 0x0082_2021u32);
+    put_be32(rdram, 0x1204u64, 0x00A4_2826u32);
+    put_be32(rdram, 0x1208u64, 0x0085_2021u32);
+    put_be32(rdram, 0x120Cu64, 0x0043_1023u32);
+    put_be32(rdram, 0x1210u64, 0x1440_FFFBu32);
+    put_be32(rdram, 0x1214u64, 0x0000_0000u32);
+    let seeds: [u64; 1] = [0xFFFF_FFFF_8000_1200u64];
+    let empty_excl: [u64; 0] = [];
+
+    // 1. Cold compile -> writes cache file (overwrite any prior file first by deleting or just testing warm+tamper)
+    let r_cold: Vr4300ChiCachedResult = blocks? compile_or_load_cached_vr4300_chi_cluster(
+        session, cache_dir, @$rdram, @seeds[..], 1u64, @empty_excl[..], 0u64, 4u64
+    );
+    let out: ProviderCacheSelfTestReport = match move r_cold {
+        Vr4300ChiCachedResult::Failed { .. } -> ProviderCacheSelfTestReport { .. },
+        Vr4300ChiCachedResult::Ready { meta as m1, placement as p1, entry_offset as off1, cache_hit as _, cache_key as key1 } -> {
+            let v1: u64 = exec_loop(@p1, off1, rdram);
+            let ret1: bool8 = |cl_host|::retire_vr4300_chi_cluster(move p1);
+            let cold_ok: bool8 = v1 != 0u64;
+
+            // 2. Warm load -> MUST hit cache (`cache_hit == true`) and produce identical state!
+            let r_warm: Vr4300ChiCachedResult = blocks? compile_or_load_cached_vr4300_chi_cluster(
+                session, cache_dir, @$rdram, @seeds[..], 1u64, @empty_excl[..], 0u64, 4u64
+            );
+            match move r_warm {
+                Vr4300ChiCachedResult::Failed { .. } -> ProviderCacheSelfTestReport { cold_ok: cold_ok, retired_clean: ret1, .. },
+                Vr4300ChiCachedResult::Ready { meta as _, placement as p2, entry_offset as off2, cache_hit as hit2, cache_key as _ } -> {
+                    let v2: u64 = exec_loop(@p2, off2, rdram);
+                    let ret2: bool8 = |cl_host|::retire_vr4300_chi_cluster(move p2);
+                    let warm_ok: bool8 = hit2 && (v2 == v1);
+
+                    // 3. Tamper 1 byte inside cached native code payload on disk -> MUST be rejected fail-closed!
+                    mutable pbuf: [u8; 512];
+                    let plen: u64 = format_vr4300_chi_cache_path(cache_dir, key1, @mutable pbuf);
+                    let tamp_rej: bool8 = match plen > 0u64 {
+                        false -> false,
+                        true -> blocks? tamper_and_check(@pbuf[0u64..plen], m1, key1)
+                    };
+
+                    // 4. Transparent recompile recovery from tampered cache file!
+                    let r_rec: Vr4300ChiCachedResult = blocks? compile_or_load_cached_vr4300_chi_cluster(
+                        session, cache_dir, @$rdram, @seeds[..], 1u64, @empty_excl[..], 0u64, 4u64
+                    );
+                    match move r_rec {
+                        Vr4300ChiCachedResult::Failed { .. } -> ProviderCacheSelfTestReport {
+                            cold_ok: cold_ok, warm_hit: warm_ok, tamper_rejected: tamp_rej, retired_clean: ret1 && ret2, ..
+                        },
+                        Vr4300ChiCachedResult::Ready { meta as _, placement as p3, entry_offset as off3, cache_hit as hit3, cache_key as _ } -> {
+                            let v3: u64 = exec_loop(@p3, off3, rdram);
+                            let ret3: bool8 = |cl_host|::retire_vr4300_chi_cluster(move p3);
+                            let rec_ok: bool8 = !hit3 && (v3 == v1);
+                            let clean: bool8 = ret1 && ret2 && ret3;
+                            ProviderCacheSelfTestReport {
+                                passed: cold_ok && warm_ok && tamp_rej && rec_ok && clean,
+                                cold_ok: cold_ok,
+                                warm_hit: warm_ok,
+                                tamper_rejected: tamp_rej,
+                                recovery_ok: rec_ok,
+                                retired_clean: clean
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    out
+
+    machine put_be32(b: @mutable [u8], off: u64, w: u32)
+        requires off <= b.length && (b.length - off) >= 4u64
+        reaches none
+    {
+        b[off] = ((w >> 24u32) & 0xFFu32) as u8;
+        b[off + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        b[off + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        b[off + 3u64] = (w & 0xFFu32) as u8;
+    }
+
+    machine exec_loop(p: @|exec|::CodePlacement, off: u64, rdram: @mutable [u8]) -> u64
+        reaches |vm|::OsPageMemory
+    {
+        mutable st: [u64; 1792];
+        st[2] = 100u64;
+        st[3] = 1u64;
+        st[4] = 0x1234u64;
+        st[5] = 0x5678u64;
+        st[1616] = 0xFFFF_FFFF_FFFF_FFFFu64;
+        let done: u64 = |cl_host|::invoke_vr4300_chi_cluster(p, off, @mutable st[..], rdram, 600u64 <<% 16u64);
+        transition done == 600u64 { true -> st[4] ^ st[5], false -> 0u64 }
+    }
+
+    machine tamper_and_check(cpath: @[u8], meta: |chi_cl|::Vr4300ChiClusterMeta, key: u64) -> bool8
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let a1: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(CACHE_MAX_FILE_BYTES);
+        let a2: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(CACHE_MAX_IMAGE_BYTES);
+        let ok: bool8 = match move a1 {
+            |pages|::ZeroedAllocation::Ready { storage as s1 } -> match move a2 {
+                |pages|::ZeroedAllocation::Ready { storage as s2 } -> {
+                    mutable b1: |pages|::PageBuffer<u8> = move s1;
+                    mutable b2: |pages|::PageBuffer<u8> = move s2;
+                    let fb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b1);
+                    let sc: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b2);
+                    let rej: bool8 = blocks? do_tamper(cpath, meta, key, fb, sc);
+                    |pages|::release_plain::<u8>(move b2);
+                    |pages|::release_plain::<u8>(move b1);
+                    rej
+                },
+                _ -> {
+                    |pages|::release_plain::<u8>(move s1);
+                    false
+                }
+            },
+            _ -> {
+                rel_alloc_u8(move a2);
+                false
+            }
+        };
+        ok
+    }
+
+    machine do_tamper(cpath: @[u8], meta: |chi_cl|::Vr4300ChiClusterMeta, key: u64, fb: @mutable [u8], sc: @mutable [u8]) -> bool8
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let can: bool8 = (fb.length >= CACHE_MAX_FILE_BYTES) && (sc.length >= CACHE_MAX_IMAGE_BYTES) && |byte_obs|::no_nul(cpath);
+        transition !can {
+            true -> false,
+            false -> blocks? flip_and_try(cpath, meta, key, fb, sc)
+        }
+    }
+
+    machine flip_and_try(cpath: @[u8], meta: |chi_cl|::Vr4300ChiClusterMeta, key: u64, fb: @mutable [u8], sc: @mutable [u8]) -> bool8
+        requires fb.length >= CACHE_MAX_FILE_BYTES && sc.length >= CACHE_MAX_IMAGE_BYTES
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n: u64 = match |byte_obs|::no_nul(cpath) {
+            false -> 0u64,
+            true -> match blocks? |fs|::Filesystem::read_all(cpath as + |fs_paths|::Path, fb, CACHE_MAX_FILE_BYTES) {
+                |fs|::IoResult::Ok { count } -> match count <= CACHE_MAX_FILE_BYTES { true -> count, false -> 0u64 },
+                _ -> 0u64
+            }
+        };
+        let rejected: bool8 = match n > 128u64 {
+            false -> false,
+            true -> {
+                // Flip 1 byte inside the native Mach-O64/ELF64 code image (byte offset 64)!
+                fb[64] = fb[64] ^ 0xFFu8;
+                let wrote: bool8 = blocks? write_cache_file_atomic(cpath, @fb[0u64..n]);
+                match wrote {
+                    false -> false,
+                    true -> {
+                        let chk: Vr4300ChiCachedResult = blocks? try_load_verified_cached_provider(cpath, meta, key, fb, sc);
+                        match move chk {
+                            Vr4300ChiCachedResult::Failed { stage as _ } -> true,
+                            Vr4300ChiCachedResult::Ready { placement, .. } -> {
+                                _ = |cl_host|::retire_vr4300_chi_cluster(move placement);
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        rejected
+    }
+}
