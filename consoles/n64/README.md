@@ -42,6 +42,10 @@ provider between preparation and commit. Choose the path by its state buffer.
   lines to the board. Each dirty bit marks one 16-byte line. Both
   directions clear the lowest set bit from a local copy of each mask,
   so offsets stay relative to the original group of 64 lines.
+  The separate RDRAM bitmap covers 2,048 pages of 4 KiB each. Skip
+  groups of four empty words. For each set bit, advance that page’s
+  code generation and mark its 32 KiB RDRAM chunk dirty. Clear each
+  consumed word once, including the last word at the end of RDRAM.
   The grant covers every continuation. It is capped at 65,535 steps
   and leaves two COP0 Count ticks before Compare. Recheck the timer
   at the next entry, including when Count has wrapped. Use Silicon's
