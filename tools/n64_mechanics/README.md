@@ -69,6 +69,25 @@ Use `loaded` to inspect the populated console with a seated Game Pak and open do
 
 For an independent camera, `loaded` also writes `alternate.png` using the [800 × 800 view](https://github.com/KevinDaCruz/antunes-front/blob/c87df4c2bfb15190f00d478a599d624f963086c3/public/products/nintendo-64.webp). Use the three visible port faces, two cap centres and two cartridge walls at the deck as in the original view. The first registration gave 2.39 px RMS and 3.98 px worst error. Compare the width of the vent row and the two short outlets against the unobstructed grille. The controller in the photograph hides P1. Neither view supplies a calibrated scale for the slot ends.
 
+### Measure cartridge exposure
+
+The single-sample `loaded` run prints eight `GAME_PAK` lines, one per
+flute and fitted or switch-holdout camera. [Cartridge height](view/cartridge_height.omg)
+uses [Fabrica’s edge probe](https://github.com/CathedralOS/Fabrica/blob/22c625f/source/rendering/diagnostics/edge_probe.omg)
+on the original RGBA buffer after each successful camera render. Both
+fits use the base of the cartridge. Neither uses its top shoulder.
+See the [photo readings](../n64_cad_compile/cartridge/README.md#separate-exposed-height-from-insertion-depth)
+for the frozen comparison spans and the earlier experiment at different
+port heights.
+
+Each shoulder and deck sample averages the last descending red crossing
+at X ±3 within a fixed 25-row window (thresholds 169 and 104). Four
+crossings mean one per column. More can indicate a seam, slope or
+reflection above the shoulder. Inspect the actual image for these.
+A missing edge is reported explicitly. Positive `excess_px` means more
+cartridge shows than in that photograph. Keep the two camera scales
+separate. This is a visual diagnostic, with no mechanical pass threshold.
+
 ### Check the switches without fitting to them
 
 Use `loaded` and inspect the four `HOLDOUT` rows. The [landmarks](landmarks.omg)
