@@ -42,6 +42,10 @@ provider between preparation and commit. Choose the path by its state buffer.
   lines to the board. Each dirty bit marks one 16-byte line. Both
   directions clear the lowest set bit from a local copy of each mask,
   so offsets stay relative to the original group of 64 lines.
+  The grant covers every continuation. It is capped at 65,535 steps
+  and leaves two COP0 Count ticks before Compare. Recheck the timer
+  at the next entry, including when Count has wrapped. Use Silicon's
+  `fixed_compare_grant` for the same calculation on custom paths.
   Pair the hook with a cluster emitter that records `CHI_W_LAST_DELAY`.
   The last completed instruction can be a delay slot even when there
   is no pending branch. On a fault before slot completion, the hook
