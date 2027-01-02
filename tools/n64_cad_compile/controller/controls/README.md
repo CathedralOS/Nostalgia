@@ -119,6 +119,38 @@ dimensions against a physical sample.
   the height allowance in direction zero. The [camera holdouts](../../../n64_mechanics/README.md#check-features-outside-the-control-fit)
   are unchanged. A matched outline alone cannot detect these errors.
 
+### Measure the fixed stick surround
+
+The bearing and tilt stops constrain the two edges of this part. The
+centreline of the skirt edge is Y = 33.94 at radius 15.85 mm. Its plane
+falls by 0.108 per mm toward the centre grip. The entry corners of the
+octagon sit on a level ring at radius 10.03 and Y = 39.08. The earlier
+quarter ellipse was vertical at the skirt and horizontal at the octagon.
+In the grey oblique photograph the outer lip is distinct and the surface
+continues rising towards the opening. The [reassembled
+controller](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/6.jpg)
+shows the same broad band meeting the eight flats. Inspect the low side
+and both registered views with the controls at rest.
+
+Use [Fabrica's annular crown](https://github.com/CathedralOS/Fabrica/blob/main/source/geometry/solid_kernel/README.md#turn-a-shaft-or-an-annular-guide)
+to connect these constraints. With no inclination the meridian has radius
+19.92975 and centre height 21.85809 mm. The tilt diminishes in proportion
+to the remaining rise. These are proposed design dimensions. The photos
+constrain appearance and neither determines this radius. The grey projected
+centre of the fixed skirt still lies about 11 px low with measured control
+heights. The same view places the moving cap centre about 2 px low.
+
+Run `n64_inspect optics` on the installed geometry. At 56 directions
+halfway between tessellation rays, sample seven radii from 10.80 to
+15.30 mm. Undo the inclination and test radial distance against the
+design circle within 0.05 mm. This omits the final transition to the
+polygon and the skirt roll. The old [elliptic
+profile](https://github.com/CathedralOS/Nostalgia/blob/32fc1aeb/tools/n64_cad_compile/controller/controls/stick.omg)
+misses by 1.181 mm. The new part misses by at most 0.022 mm on those
+392 rays. Recheck the actual moving stack separately. At 0.450 rad
+the minimum reported upper clearance is 0.172 mm and the head clears by
+2.264 mm. The overtravel check reaches the stop by 0.512 rad.
+
 ### Keep the lower pin clear until the upper stop
 
 The workbench limits the length of the two axial tilts to 0.45 rad.
