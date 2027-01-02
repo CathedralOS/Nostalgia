@@ -873,6 +873,34 @@ triangles are unchanged in the prior STL. All 506 check outcomes remain
 unchanged. The brow, shoulder interface, arches and raised rear marking
 still obstruct straight pull. Resolve or tool these features separately.
 
+### Inside the brow above the cable
+
+At X = 4 mm the inside of the old upper wall moved from Z = −74.043 to
+−74.648 mm between Y = 20.5 and 23.5. The narrow mouth trapped the core
+by 0.605 mm. The reinforcement ran out while the outside was nearly
+vertical. Continue the taper through the tangent ring with a 5.75 mm
+reach, 4 mm runout and 0.02 slope at 90% weight. Blend it in above
+Y = 19.5 and out before the shoulder pivots. The same two cavity points
+now read −74.007 and −73.779 mm. A shorter 4 mm reach left another
+reversal just above Y = 23.
+
+[BROW_CORE](../feature_checks.omg) casts inward along +Z from Z = −85
+at integer X from −26 to 26. Sample Y = 20…25 every 0.5 mm. For |X| < 4
+start at Y = 21.5 above the 3.8 mm radius cable bore. Use the same wall
+span and one-degree draft limits as `WING_CORE`. All 53 columns had
+reverse draft on the earlier part. All 562 rays pass on the revised one.
+Verify the separate seated, axial and lift checks on the grommet.
+
+On the isolated change, both upper first-hit profiles agreed to 0.001 mm
+at 10,152 hits using the same rays over X = −39…39 in 1 mm steps and
+Y = 10…35 in 0.125 mm steps. The lower STL stayed byte-identical. The
+upper gained 288.2 mm³ (0.30 g at 1.04 g/cm³) and 32 welded vertices.
+Its triangle count stayed at 31,734. The base wall bound changed from
+1.779 to 1.800 mm. The projected pair sum dropped from 111.084 to
+71.154 mm², the blocked centroid count from 2,532 to 2,210. The same
+26 checks still fail. See the [side-action study](../README.md#side-action-study)
+before drawing conclusions about the remaining undercuts.
+
 ## Parting through the arches
 
 The common elevation grid in [controller_compile.omg](../../controller_compile.omg)
