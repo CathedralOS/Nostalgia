@@ -637,6 +637,83 @@ desk. Manufacturing variation and loaded contact area need a real
 support test. See the [rest pose](../../../../consoles/n64/hardware/enclosure/controller/README.md#bench-placement)
 and the [held-out cameras](../../../n64_mechanics/README.md).
 
+## Center palm beneath the crown
+
+The center grip has to rise toward the tip and broaden toward the screw.
+The old longitudinal rise check on the **upper** and the two lower
+transverse pairs near the fastener both passed on `fb595ade`. Meanwhile
+the underside from Z = 51 to 71 mm rose 3.388 mm on its axis. On the
+[historical lower](../../qualification/shape/metrology.omg) it rose
+5.250 mm. At Z = 57 mm the underside rose 3.628 mm from the center
+to |X| = 7, compared with 2.583 mm on the archive. The stem was too
+pointed in cross section and too flat along its length.
+
+Take the **lowest** Y on the finished lower at each X,Z in millimetres.
+Use the raw `ee3d767e` lower frame independently. The two archival halves
+do not share a verified assembled Y datum. Subtract the starting height
+of each chord before comparing and average left and right reference
+values. [CENTER_PALM](../feature_checks.omg) retains the 0.75 mm rise
+budget from the other grips. Check both sides of the new lower
+individually. This gives 16 transverse chords from X = 0, four
+longitudinal chords at X = ±3, and one central chord. The screw
+axis is at Z = 44.6 mm, clear of these chords.
+
+| Z, mm | Target rise to ±5 | Target rise to ±7 |
+| ---: | ---: | ---: |
+| 51 | 0.982 | 2.187 |
+| 57 | 1.132 | 2.583 |
+| 63 | 1.351 | 3.134 |
+| 69 | 1.803 | 4.462 |
+
+For X = ±3 the targets are 1.643 mm from Z = 51 to 61 and 4.020 mm
+from 61 to 71. The central chord uses 5.250 mm from 51 to 71.
+To reproduce the negative control, keep the new probes and substitute
+only the [lower cage](../lower_cage.omg) from `fb595ade`. The command
+`n64_cad_compile controller` reports `CENTER_PALM_FAILED` while
+`GRIP_PROFILES_OK` and `PALM_ROLL_OK` still hold.
+
+The revised floor starts lower around Z = 48 and turns upward sooner.
+The flanking guides broaden the low part of each section, and the end
+guides return toward the common rim. The fastener, rim and upper cage
+are unchanged. Regenerate **both** assets. Subdivision across the rim
+can move the upper as well.
+
+To sample between the acceptance chords, average mirrored lower
+heights in each model before differencing. Take integer stations only.
+For transverse runs use the rise from X = 0 to |X| = 1…8 and leave
+out the 8 tested absolute X,Z pairs. Above Z = 68 stop at |X| = 7
+near the steep outer wall. Skip the screw region Z = 41…49. For
+longitudinal runs use |X| = 0…4. The angle uses the arctangent of the
+rise over each 1 mm interval. These grids use additional sections of
+the same uncalibrated mesh.
+
+| RMS difference from archive | Samples | Prior | Revised |
+| --- | ---: | ---: | ---: |
+| Transverse rise, Z 24…40, mm | 136 | 0.303 | 0.167 |
+| Transverse rise, Z 50…71, mm | 165 | 0.670 | 0.260 |
+| Rise from Z 51 to each Z 52…70, mm | 95 | 0.981 | 0.064 |
+| Angle of chords between Z 50 and 71, degrees | 105 | 5.754 | 2.640 |
+
+The central rise reaches 5.225 mm. Maximum transverse error on the
+extra sections falls from 1.17 mm at X = ±7, Z = 60 to 1.09 mm on the
+steeper flank at X = ±7, Z = 71. The archived heights there differ by
+0.62 mm left to right. The revised lower misses the average rise on
+this chord by −1.090 mm. A trial narrowing the sidewall more closely
+matched that chord but increased the lower tip outline error to
+0.684 mm, beyond the 0.65 mm budget.
+
+Of the 506 checks in `qualify`, the same 26 fail. The raw center outline
+RMS (6102) moves from 0.231 to 0.239 mm on the upper and from 0.280 to
+0.279 on the lower. The 6105 center turns remain above 8° at 8.48°
+and 10.92°. Lower blocked pull witnesses (5104) fall from six to three.
+The pair gains 66 welded vertices and 62 triangles. The bench support
+pose remains 0.222 rad with 11.282 mm lift and the palm contacts lie
+1.797 mm beyond the screw recesses on the installed assembly.
+
+The archive lacks dimensional traceability.
+Keep the existing 1 mm silhouette checks, the draft warnings and the
+separate tooling and support reviews.
+
 ## Center grip crown
 
 The plan outline and the axial slope both passed while the upper grip was
